@@ -2719,13 +2719,7 @@ impl WindowManager {
             .is_some_and(|at| at.elapsed() < DISPLAY_SETTLE)
     }
 
-    /// Takes a window that was fullscreen from its start out of the layout.
-    ///
-    /// A game opens fullscreen, or switches to it straight after its window
-    /// appears, and drops out of it for a moment whenever it changes the
-    /// display mode. A tile handed to it then pulls the game into a quarter of
-    /// the screen. A window that was tiled first and went fullscreen later, a
-    /// video in a browser, is not touched and goes back to its tile.
+    /// Whether the window is managed and sits among its workspace's floating windows.
     fn is_floating(&self, id: WindowId) -> bool {
         self.core
             .locate_window(id)
@@ -2736,6 +2730,13 @@ impl WindowManager {
             })
     }
 
+    /// Takes a window that was fullscreen from its start out of the layout.
+    ///
+    /// A game opens fullscreen, or switches to it straight after its window
+    /// appears, and drops out of it for a moment whenever it changes the
+    /// display mode. A tile handed to it then pulls the game into a quarter of
+    /// the screen. A window that was tiled first and went fullscreen later, a
+    /// video in a browser, is not touched and goes back to its tile.
     fn float_for_life(&mut self, hwnd: Hwnd) {
         if self.core.is_paused {
             // The model refuses every change while paused, and the window
@@ -12043,6 +12044,7 @@ alt + j : focus down
 
         wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(2));
         wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(2));
+        assert!(wm.state().is_managed(WindowId(2)), "it came back");
         assert!(
             !wm.is_floating(WindowId(2)),
             "the game floated again after the user had tiled it"
