@@ -646,9 +646,14 @@ pub struct WindowManager {
     /// [`DISPLAY_SETTLE`]. A window that goes fullscreen within that time is a
     /// game switching its display mode at start, and floats for its whole life.
     appeared: HashMap<Hwnd, std::time::Instant>,
-    /// Set while a command the user gave runs, from a key or from `mochic`.
-    /// Mochi's own focus moves wait while a fullscreen window is in front; the
-    /// user's do not.
+    /// The windows that were fullscreen from their start. Kept until the
+    /// window is destroyed, so a game that is minimized and restored is still
+    /// floated when it comes back.
+    floats_for_life: HashSet<Hwnd>,
+    /// Set while the user moves the focus: a command from a key or from
+    /// `mochic`, the mouse with focus follows mouse, or a scratchpad they
+    /// started. Mochi's own focus moves wait while a fullscreen window is in
+    /// front; the user's do not.
     asked_by_user: bool,
     /// Bumped on every display change, so that only the last one of a burst
     /// redraws the browser engine windows. See [`Redraw`].
@@ -813,6 +818,7 @@ impl WindowManager {
             unmanaged_by_user: HashSet::new(),
             fullscreen: BTreeMap::new(),
             appeared: HashMap::new(),
+            floats_for_life: HashSet::new(),
             asked_by_user: false,
             display_changes: 0,
             redraw_owed: HashSet::new(),
@@ -1360,6 +1366,9 @@ impl WindowManager {
                 self.routed.insert(info.hwnd);
                 // Back in the layout, so a later minimize must read as the user's even without a restore event.
                 self.minimized.remove(&info.hwnd);
+                if self.floats_for_life.contains(&info.hwnd) {
+                    self.float_for_life(info.hwnd);
+                }
                 // Before the changes are applied: a window that appears
                 // fullscreen joins the model with its monitor held, rather than
                 // being pulled into a tile first and let go of after.
@@ -2257,6 +2266,8 @@ impl WindowManager {
                     // own account.
                     self.routed.remove(&hwnd);
                     self.minimized.remove(&hwnd);
+                    self.appeared.remove(&hwnd);
+                    self.floats_for_life.remove(&hwnd);
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
                     self.min_size_checks.remove(&hwnd);
@@ -2646,6 +2657,9 @@ impl WindowManager {
     /// an ignored or elevated game, is read from its shape; the desktop and the
     /// shell cover a monitor too and are left out.
     fn fullscreen_in_front(&self) -> Option<Hwnd> {
+        if !self.core.fullscreen_passthrough {
+            return None;
+        }
         let front = self.platform.foreground_window()?;
         if self.core.is_managed(window_id(front)) {
             return self.fullscreen.contains_key(&front).then_some(front);
@@ -2659,11 +2673,15 @@ impl WindowManager {
         {
             return None;
         }
-        let class = self.platform.window_info(front).ok()?.class;
+        let info = self.platform.window_info(front).ok()?;
         let shell = crate::platform::types::SHELL_CLASSES
             .iter()
-            .any(|c| c.eq_ignore_ascii_case(&class));
-        (!shell).then_some(front)
+            .any(|c| c.eq_ignore_ascii_case(&info.class));
+        let kept_tiled = self
+            .core
+            .rules
+            .keeps_fullscreen_tiled(&core_window(&info).info());
+        (!shell && !kept_tiled).then_some(front)
     }
 
     /// Reads whether a managed window is fullscreen and follows the change.
@@ -2709,7 +2727,13 @@ impl WindowManager {
     /// the screen. A window that was tiled first and went fullscreen later, a
     /// video in a browser, is not touched and goes back to its tile.
     fn float_for_life(&mut self, hwnd: Hwnd) {
+        if self.core.is_paused {
+            // The model refuses every change while paused, and the window
+            // keeps its stamp until the settle runs out.
+            return;
+        }
         self.appeared.remove(&hwnd);
+        self.floats_for_life.insert(hwnd);
         match self.core.float_window(window_id(hwnd)) {
             Ok(changes) => {
                 tracing::info!(%hwnd, "fullscreen from its start, floating from now on");
@@ -3437,7 +3461,10 @@ impl WindowManager {
             return;
         }
         tracing::debug!(%hwnd, "focus follows mouse");
+        // The user moved the mouse there, with a setting they turned on.
+        let was = std::mem::replace(&mut self.asked_by_user, true);
         self.focus_hwnd(hwnd);
+        self.asked_by_user = was;
     }
 
     // -----------------------------------------------------------------
@@ -3917,7 +3944,9 @@ impl WindowManager {
         let (_, was_paused) = self.before_game_mode.take().unwrap_or((Gate::All, false));
         tracing::info!(game_mode = false, why, "leaving game mode");
         if self.core.is_paused != was_paused {
-            let (response, _) = self.handle_command(Command::TogglePause);
+            // Not `handle_command`: a reloaded file leaves game mode too, and
+            // that is not the user moving the focus.
+            let (response, _) = self.run_command(Command::TogglePause);
             if !response.is_ok() {
                 return response;
             }
@@ -3986,7 +4015,7 @@ impl WindowManager {
         // Tiling follows the keys. Going through the command keeps the pause
         // notification, the visuals and the model in step with `toggle-pause`.
         if self.core.is_paused != paused {
-            let (response, _) = self.handle_command(Command::TogglePause);
+            let (response, _) = self.run_command(Command::TogglePause);
             if !response.is_ok() {
                 return response;
             }
@@ -4751,7 +4780,11 @@ impl WindowManager {
         }
         tracing::info!(hwnd = %info.hwnd, title = %info.title, name = %self.scratchpads[index].config.name, "the scratchpad window opened");
         self.take_into_scratchpad(index, info.hwnd);
+        // The user started it with a key and is waiting for it, so it takes
+        // the keyboard even over a fullscreen window.
+        let was = std::mem::replace(&mut self.asked_by_user, true);
         let response = self.summon_scratchpad(index);
+        self.asked_by_user = was;
         if let Some(message) = response.error_message() {
             tracing::warn!(hwnd = %info.hwnd, message, "could not show the scratchpad window");
         }
@@ -11946,6 +11979,95 @@ alt + j : focus down
             platform.rect_of(Hwnd(2)),
             wm.state().rect_for_window(WindowId(2)),
             "the window did not go back to its tile"
+        );
+    }
+
+    #[test]
+    fn a_window_that_opened_fullscreen_still_floats_after_a_minimize() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+
+        // Switching away from a game that owns the display minimizes it.
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(2));
+        assert!(!wm.state().is_managed(WindowId(2)));
+        let released = wm
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the minimize never gave the monitor back");
+        wm.on_event(released);
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(2));
+        assert!(wm.state().is_managed(WindowId(2)), "it came back");
+
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            None,
+            "the game was pulled into a tile after it came back from a minimize"
+        );
+    }
+
+    #[test]
+    fn a_scratchpad_the_user_started_takes_the_keyboard_over_a_fullscreen_window() {
+        let (mut wm, platform) = scratch_manager(vec![process_window(1, "Game", 10)]);
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        assert!(wm.fullscreen.contains_key(&Hwnd(1)));
+
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .push(process_window(5, "scratch", 50));
+        platform.focused.lock().unwrap().clear();
+        wm.on_window_event(WindowEventKind::Created, Hwnd(5));
+
+        assert_eq!(
+            platform.focused.lock().unwrap().last(),
+            Some(&Hwnd(5)),
+            "the scratchpad the user asked for opened without the keyboard"
+        );
+    }
+
+    #[test]
+    fn focus_follows_mouse_still_moves_the_focus_past_a_fullscreen_window() {
+        let (mut wm, platform) = two_screens();
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.core.focus_follows_mouse =
+            Some(mochi_core::model::FocusFollowsMouseImplementation::Mochi);
+        platform.focused.lock().unwrap().clear();
+
+        wm.on_mouse_focus(Hwnd(3));
+
+        assert_eq!(
+            *platform.focused.lock().unwrap(),
+            vec![Hwnd(3)],
+            "the mouse the user moved was held back by the fullscreen window"
+        );
+    }
+
+    #[test]
+    fn with_fullscreen_passthrough_off_a_new_window_takes_the_focus() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        wm.core.fullscreen_passthrough = false;
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(9, "Game"));
+        goes_fullscreen(&platform, Hwnd(9), main_screen().size);
+
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        platform.focused.lock().unwrap().clear();
+        wm.on_window_event(WindowEventKind::Created, Hwnd(3));
+
+        assert!(
+            platform.focused.lock().unwrap().contains(&Hwnd(3)),
+            "the focus was held although fullscreen windows are not left alone"
         );
     }
 
