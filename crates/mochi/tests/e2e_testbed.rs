@@ -1815,6 +1815,10 @@ fn a_fullscreen_window_is_left_alone_until_it_leaves_fullscreen() {
         .map(|w| w.style)
         .unwrap_or_default();
 
+    // A window that goes fullscreen within moments of opening is a game and
+    // floats for good. This one is a video that goes fullscreen later.
+    std::thread::sleep(Duration::from_secs(4));
+
     steps.step("the window goes borderless fullscreen", || {
         mochi_testbed::set_style(hwnd, style & !WS_CAPTION).map_err(|e| e.to_string())?;
         mochi_testbed::set_rect(hwnd, screen).map_err(|e| e.to_string())?;
@@ -1860,6 +1864,80 @@ fn a_fullscreen_window_is_left_alone_until_it_leaves_fullscreen() {
                 tile_of(hwnd)
             )
         })
+    });
+
+    steps.step("stop leaves both windows visible", || {
+        daemon.stop();
+        wait_for(Duration::from_secs(5), || {
+            all_infos().iter().all(|w| w.visible && !w.cloaked)
+        })
+        .map_err(|_| "a window stayed hidden after stop".to_owned())
+    });
+
+    drop(other);
+    drop(game);
+    steps.finish(&log);
+}
+
+#[test]
+fn a_window_opening_while_a_fullscreen_window_is_in_front_leaves_it_there() {
+    skip_unless_allowed!("a_window_opening_while_a_fullscreen_window_is_in_front_leaves_it_there");
+
+    let mut daemon = Daemon::start("fullscreen-front");
+    let log = daemon.log();
+    let game = TestWindows::spawn(1, 0).expect("could not spawn the test window");
+    let hwnd = game.handles()[0];
+    let screen = mochi_testbed::monitor_at(0)
+        .expect("no monitor to go fullscreen on")
+        .rect;
+
+    let mut steps = Steps::default();
+
+    steps.step("the daemon adopts the window", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 1)
+            .map_err(|_| format!("state shows {} windows", managed_count()))?;
+        wait_for_tiling(&game, 1).map(|_| ())
+    });
+
+    let style = mochi_testbed::window_info(hwnd)
+        .map(|w| w.style)
+        .unwrap_or_default();
+
+    steps.step("the window goes borderless fullscreen in front", || {
+        mochi_testbed::set_style(hwnd, style & !WS_CAPTION).map_err(|e| e.to_string())?;
+        mochi_testbed::set_rect(hwnd, screen).map_err(|e| e.to_string())?;
+        wait_for(STEP, || fullscreen_monitor_of(hwnd).is_some())
+            .map_err(|_| "the daemon never saw the window go fullscreen".to_owned())?;
+        mochi_testbed::bring_to_front(hwnd, STEP).map_err(|e| e.to_string())
+    });
+
+    // Shown without being activated, as a chat or a launcher pops up while a
+    // game runs. Anything that takes the foreground from here on is Mochi.
+    let other = TestWindows::spawn(1, 0).expect("could not spawn the second window");
+
+    steps.step("the new window is managed behind it", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 2)
+            .map_err(|_| format!("state shows {} windows", managed_count()))?;
+        wait_until_still(&other);
+        // Long enough for a focus move the new window caused to have landed.
+        std::thread::sleep(Duration::from_millis(800));
+        Ok(())
+    });
+
+    steps.step("the fullscreen window keeps the foreground", || {
+        let front = mochi_testbed::foreground_window();
+        check(
+            front == hwnd,
+            format!("the foreground moved from {hwnd} to {front}"),
+        )
+    });
+
+    steps.step("the fullscreen window keeps the whole screen", || {
+        let now = mochi_testbed::window_rect(hwnd).map_err(|e| e.to_string())?;
+        check(
+            now == screen,
+            format!("the fullscreen window was moved from {screen} to {now}"),
+        )
     });
 
     steps.step("stop leaves both windows visible", || {

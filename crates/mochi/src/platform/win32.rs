@@ -860,6 +860,47 @@ fn z_order_args(z: ZOrder) -> (Option<HWND>, SET_WINDOW_POS_FLAGS) {
 const MOVE_FLAGS: SET_WINDOW_POS_FLAGS =
     SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_FRAMECHANGED.0);
 
+/// Whether `h` has taken its monitor over, the way a game or a video in F11
+/// does. The desktop and the shell's own surfaces cover a monitor too and are
+/// not counted.
+fn covers_its_monitor(h: HWND) -> bool {
+    let mut r = RECT::default();
+    // SAFETY: GetWindowRect fails cleanly for a handle that is not a window.
+    if unsafe { GetWindowRect(h, &raw mut r) }.is_err() {
+        return false;
+    }
+    // SAFETY: MonitorFromWindow answers null for a handle that is not a window.
+    let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return false;
+    }
+    let Ok(info) = monitor_info(monitor) else {
+        return false;
+    };
+    let shape = WindowShape {
+        style: unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32,
+        rect: rect(r),
+    };
+    let class = window_class(h);
+    super::is_fullscreen(shape, info.size, None)
+        && !super::types::SHELL_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&class))
+}
+
+/// Whether two windows are on the same monitor. A minimized window counts
+/// where it was before it was minimized.
+fn on_one_monitor(a: HWND, b: HWND) -> bool {
+    // SAFETY: MonitorFromWindow answers the nearest monitor for any handle.
+    let (first, second) = unsafe {
+        (
+            MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST),
+            MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    first == second
+}
+
 /// Whether [`take_foreground`] also pulls the window to the top of the z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Raise {
@@ -872,6 +913,12 @@ enum Raise {
 /// Windows only lets the foreground thread give focus away. Attaching our input
 /// queue to both the outgoing and the incoming thread borrows that right for the
 /// duration of the call. Returns whether `SetForegroundWindow` accepted it.
+///
+/// A refused focus is still raised, so the window at least comes into view,
+/// except over a window that covers its monitor. There the raise put the
+/// target over a running game while the game kept the keyboard: an elevated
+/// game refuses the attach, so the focus is refused, and the raise alone drew
+/// a browser window over it.
 fn take_foreground(target: HWND, raise: Raise) -> bool {
     let current = unsafe { GetCurrentThreadId() };
     let target_thread = unsafe { GetWindowThreadProcessId(target, None) };
@@ -881,6 +928,12 @@ fn take_foreground(target: HWND, raise: Raise) -> bool {
     } else {
         unsafe { GetWindowThreadProcessId(foreground, None) }
     };
+    // Only a window that would come up on the fullscreen window's own monitor
+    // could cover it; one on another monitor is raised as before.
+    let over_fullscreen = !foreground.is_invalid()
+        && foreground != target
+        && covers_its_monitor(foreground)
+        && on_one_monitor(foreground, target);
 
     let attached_foreground = foreground_thread != 0
         && foreground_thread != current
@@ -890,11 +943,16 @@ fn take_foreground(target: HWND, raise: Raise) -> bool {
         && target_thread != foreground_thread
         && unsafe { AttachThreadInput(current, target_thread, true) }.as_bool();
 
-    if raise == Raise::Yes && unsafe { IsIconic(target) }.as_bool() {
+    // Over a fullscreen window nothing is restored or raised before the focus
+    // is accepted: a restore alone puts the window on screen in front.
+    if raise == Raise::Yes && !over_fullscreen && unsafe { IsIconic(target) }.as_bool() {
         let _ = set_show_state(target, SW_RESTORE);
     }
     let ok = unsafe { SetForegroundWindow(target) }.as_bool();
-    if raise == Raise::Yes {
+    if raise == Raise::Yes && over_fullscreen && ok && unsafe { IsIconic(target) }.as_bool() {
+        let _ = set_show_state(target, SW_RESTORE);
+    }
+    if raise == Raise::Yes && (ok || !over_fullscreen) {
         let _ = unsafe { BringWindowToTop(target) };
     }
 
