@@ -164,9 +164,9 @@
     "code": "{\n  \"mcpServers\": {\n    \"mochi\": {\n      \"command\": \"C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\Programs\\\\Mochi\\\\bin\\\\mochic.exe\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
   },
   "new": {
-    "version": "0.1.32",
+    "version": "0.1.33",
     "items": [
-      "Log lines carry no time any more, and a damaged record of hidden windows is set aside under a number instead of the time it was found."
+      "A window that opens while a fullscreen window is in front stays behind it, and a window that opened fullscreen stays out of the tiles after it leaves fullscreen."
     ]
   },
   "requirements": [
