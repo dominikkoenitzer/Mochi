@@ -12115,6 +12115,91 @@ alt + j : focus down
     }
 
     #[test]
+    fn an_unmanaged_window_a_rule_keeps_tiled_does_not_hold_the_focus() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        wm.core
+            .rules
+            .fullscreen_passthrough_ignore_rules
+            .push(titled("Player"));
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(9, "Player"));
+        goes_fullscreen(&platform, Hwnd(9), main_screen().size);
+
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        platform.focused.lock().unwrap().clear();
+        wm.on_window_event(WindowEventKind::Created, Hwnd(3));
+
+        assert!(
+            platform.focused.lock().unwrap().contains(&Hwnd(3)),
+            "a window the rules keep tiled held the focus like a fullscreen game"
+        );
+    }
+
+    #[test]
+    fn a_game_that_goes_fullscreen_during_a_pause_floats_after_it() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        assert!(wm.state().is_managed(WindowId(2)));
+
+        // Game mode starts before the game has taken the screen.
+        wm.handle_command(Command::TogglePause);
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(2));
+        wm.handle_command(Command::TogglePause);
+        assert!(!wm.state().is_paused);
+
+        // It drops out of fullscreen for a moment as it sets the display mode.
+        leaves_fullscreen(&platform, Hwnd(2));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(2));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(2));
+
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            None,
+            "a game that went fullscreen during a pause was pulled into a tile"
+        );
+    }
+
+    #[test]
+    fn a_reload_that_leaves_game_mode_does_not_take_the_focus_off_the_game() {
+        let (mut wm, platform) = manager(vec![window(1, "Game"), window(2, "Editor")]);
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        assert!(wm.fullscreen.contains_key(&Hwnd(1)));
+
+        // Game mode, entered with every key bound and tiling running. Set up
+        // by hand so that no keyboard hook is installed.
+        wm.before_game_mode = Some((Gate::All, false));
+        wm.handle_command(Command::TogglePause);
+
+        // A chat opens behind the game while tiling is paused.
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(3));
+        platform.focused.lock().unwrap().clear();
+
+        // What a reloaded hotkey file without the toggle does.
+        assert!(
+            wm.leave_game_mode("the reloaded file cannot toggle it")
+                .is_ok()
+        );
+        assert!(!wm.state().is_paused);
+        assert!(wm.state().is_managed(WindowId(3)), "the chat was picked up");
+        assert!(
+            platform.focused.lock().unwrap().is_empty(),
+            "a reload moved the focus off the game: {:?}",
+            platform.focused.lock().unwrap()
+        );
+        assert_eq!(platform.desktop_focus.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_monocle_window_mochi_put_over_the_monitor_is_not_fullscreen() {
         // An auto-hidden taskbar and no padding: the monocle tile IS the
         // monitor, and a captionless window placed there is where Mochi put it.
