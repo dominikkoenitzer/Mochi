@@ -2726,6 +2726,16 @@ impl WindowManager {
     /// display mode. A tile handed to it then pulls the game into a quarter of
     /// the screen. A window that was tiled first and went fullscreen later, a
     /// video in a browser, is not touched and goes back to its tile.
+    fn is_floating(&self, id: WindowId) -> bool {
+        self.core
+            .locate_window(id)
+            .is_some_and(|(monitor, workspace)| {
+                self.core.workspace(monitor, workspace).is_ok_and(|target| {
+                    target.floating_windows().position(|w| w.id == id).is_some()
+                })
+            })
+    }
+
     fn float_for_life(&mut self, hwnd: Hwnd) {
         if self.core.is_paused {
             // The model refuses every change while paused, and the window
@@ -3651,7 +3661,17 @@ impl WindowManager {
             Command::PromoteFocus => self.run_op(CoreState::promote_focus),
 
             // --- window state ------------------------------------------
-            Command::ToggleFloat => self.run_op(CoreState::toggle_float),
+            Command::ToggleFloat => {
+                let toggled = self.core.focused_window_id();
+                let response = self.run_op(CoreState::toggle_float);
+                // A game the user tiled by hand stays tiled after a minimize.
+                if let Some(id) = toggled
+                    && !self.is_floating(id)
+                {
+                    self.floats_for_life.remove(&handle(id));
+                }
+                response
+            }
             Command::ToggleFloatOverride => {
                 // Not an operation on the model's geometry: nothing already on
                 // screen moves, the next window to appear is the one that
@@ -12005,6 +12025,27 @@ alt + j : focus down
             platform.rect_of(Hwnd(2)),
             None,
             "the game was pulled into a tile after it came back from a minimize"
+        );
+    }
+
+    #[test]
+    fn a_game_the_user_tiled_by_hand_stays_tiled_after_a_minimize() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert!(wm.is_floating(WindowId(2)));
+
+        assert!(wm.core.focus_window(WindowId(2)).is_ok());
+        assert!(wm.handle_command(Command::ToggleFloat).0.is_ok());
+        assert!(!wm.is_floating(WindowId(2)), "the toggle did not tile it");
+
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(2));
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(2));
+        assert!(
+            !wm.is_floating(WindowId(2)),
+            "the game floated again after the user had tiled it"
         );
     }
 
