@@ -642,6 +642,14 @@ pub struct WindowManager {
     /// nothing about these windows, so nothing goes into the crash record. It
     /// only stops touching the monitor while the window is on screen there.
     fullscreen: BTreeMap<Hwnd, usize>,
+    /// When each window appeared while Mochi was running, kept for
+    /// [`DISPLAY_SETTLE`]. A window that goes fullscreen within that time is a
+    /// game switching its display mode at start, and floats for its whole life.
+    appeared: HashMap<Hwnd, std::time::Instant>,
+    /// Set while a command the user gave runs, from a key or from `mochic`.
+    /// Mochi's own focus moves wait while a fullscreen window is in front; the
+    /// user's do not.
+    asked_by_user: bool,
     /// Bumped on every display change, so that only the last one of a burst
     /// redraws the browser engine windows. See [`Redraw`].
     display_changes: u64,
@@ -804,6 +812,8 @@ impl WindowManager {
             drag_start: None,
             unmanaged_by_user: HashSet::new(),
             fullscreen: BTreeMap::new(),
+            appeared: HashMap::new(),
+            asked_by_user: false,
             display_changes: 0,
             redraw_owed: HashSet::new(),
             min_size_checks: HashSet::new(),
@@ -1697,7 +1707,9 @@ impl WindowManager {
             // would only ever follow a layout change.
             let targets = self.visuals_targets();
             self.visuals.update(&targets);
-        } else if self.keyboard_was_left_behind(&changes) {
+        } else if self.keyboard_was_left_behind(&changes)
+            && (self.asked_by_user || self.fullscreen_in_front().is_none())
+        {
             // Nothing was named to focus and the keyboard is somewhere the user
             // is no longer looking. Handing it to the desktop is the only thing
             // that makes the model and the real foreground agree again.
@@ -1869,6 +1881,13 @@ impl WindowManager {
 
     fn focus_hwnd(&mut self, hwnd: Hwnd) {
         if self.foreground == Some(hwnd) {
+            return;
+        }
+        if !self.asked_by_user
+            && let Some(front) = self.fullscreen_in_front()
+            && front != hwnd
+        {
+            tracing::debug!(%hwnd, %front, "a fullscreen window is in front, the focus stays with it");
             return;
         }
         match self.platform.focus(hwnd) {
@@ -2620,6 +2639,33 @@ impl WindowManager {
         })
     }
 
+    /// The foreground window, when it has taken its monitor over.
+    ///
+    /// A managed one counts when Mochi holds its monitor for it, so a window
+    /// in monocle or one a rule keeps tiled does not. One Mochi does not manage,
+    /// an ignored or elevated game, is read from its shape; the desktop and the
+    /// shell cover a monitor too and are left out.
+    fn fullscreen_in_front(&self) -> Option<Hwnd> {
+        let front = self.platform.foreground_window()?;
+        if self.core.is_managed(window_id(front)) {
+            return self.fullscreen.contains_key(&front).then_some(front);
+        }
+        let shape = self.platform.window_shape(front)?;
+        if !self
+            .core
+            .monitors()
+            .iter()
+            .any(|m| crate::platform::is_fullscreen(shape, m.size, None))
+        {
+            return None;
+        }
+        let class = self.platform.window_info(front).ok()?.class;
+        let shell = crate::platform::types::SHELL_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&class));
+        (!shell).then_some(front)
+    }
+
     /// Reads whether a managed window is fullscreen and follows the change.
     ///
     /// Returns true while it is. Runs while paused as well, so that coming out
@@ -2635,6 +2681,9 @@ impl WindowManager {
             Some(monitor) => {
                 tracing::info!(%hwnd, monitor, "a window went fullscreen, leaving its monitor alone");
                 self.fullscreen.insert(hwnd, monitor);
+                if self.just_appeared(hwnd) {
+                    self.float_for_life(hwnd);
+                }
                 if let Some(old) = before {
                     self.defer_monitor_retile(old);
                 }
@@ -2643,6 +2692,31 @@ impl WindowManager {
             None => self.release_fullscreen(hwnd, "left fullscreen"),
         }
         now.is_some()
+    }
+
+    /// Whether the window appeared less than [`DISPLAY_SETTLE`] ago.
+    fn just_appeared(&self, hwnd: Hwnd) -> bool {
+        self.appeared
+            .get(&hwnd)
+            .is_some_and(|at| at.elapsed() < DISPLAY_SETTLE)
+    }
+
+    /// Takes a window that was fullscreen from its start out of the layout.
+    ///
+    /// A game opens fullscreen, or switches to it straight after its window
+    /// appears, and drops out of it for a moment whenever it changes the
+    /// display mode. A tile handed to it then pulls the game into a quarter of
+    /// the screen. A window that was tiled first and went fullscreen later, a
+    /// video in a browser, is not touched and goes back to its tile.
+    fn float_for_life(&mut self, hwnd: Hwnd) {
+        self.appeared.remove(&hwnd);
+        match self.core.float_window(window_id(hwnd)) {
+            Ok(changes) => {
+                tracing::info!(%hwnd, "fullscreen from its start, floating from now on");
+                self.apply_changes(changes);
+            }
+            Err(e) => tracing::debug!(%hwnd, error = %e, "could not float a fullscreen window"),
+        }
     }
 
     /// Gives a monitor back after its fullscreen window left, a beat later.
@@ -2919,6 +2993,10 @@ impl WindowManager {
         }
         if !self.is_candidate(&info) {
             return;
+        }
+        if !restoring {
+            self.appeared.retain(|_, at| at.elapsed() < DISPLAY_SETTLE);
+            self.appeared.insert(hwnd, std::time::Instant::now());
         }
         self.manage(&info);
     }
@@ -3436,7 +3514,15 @@ impl WindowManager {
         response
     }
 
+    /// Runs a command the user gave, from a bound key or from `mochic`.
     fn handle_command(&mut self, command: Command) -> (Response, Flow) {
+        let was = std::mem::replace(&mut self.asked_by_user, true);
+        let out = self.run_command(command);
+        self.asked_by_user = was;
+        out
+    }
+
+    fn run_command(&mut self, command: Command) -> (Response, Flow) {
         use mochi_client as wire;
 
         if self.core.unmanaged_window_operation_behaviour
@@ -11727,6 +11813,140 @@ alt + j : focus down
             "a window that opened fullscreen was pulled into a tile"
         );
         assert_eq!(wm.fullscreen.get(&Hwnd(2)), Some(&0));
+    }
+
+    /// Lets the monitor go after `hwnd` left fullscreen and runs the retile
+    /// that follows, with the moves before it forgotten.
+    fn give_back_after_fullscreen(wm: &mut WindowManager, platform: &FakePlatform, hwnd: Hwnd) {
+        leaves_fullscreen(platform, hwnd);
+        wm.on_window_event(WindowEventKind::LocationChange, hwnd);
+        let deferred = wm
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the monitor was never given back");
+        assert!(matches!(deferred, Event::RetileMonitor(_)), "{deferred:?}");
+        platform.clear_history();
+        wm.on_event(deferred);
+    }
+
+    #[test]
+    fn a_window_opening_behind_a_fullscreen_window_does_not_take_the_focus() {
+        let (mut wm, platform) = manager(vec![window(1, "Game"), window(2, "Editor")]);
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        assert!(wm.fullscreen.contains_key(&Hwnd(1)));
+
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        platform.focused.lock().unwrap().clear();
+        wm.on_window_event(WindowEventKind::Created, Hwnd(3));
+
+        assert!(wm.state().is_managed(WindowId(3)), "it joins the model");
+        assert!(
+            platform.focused.lock().unwrap().is_empty(),
+            "a new window was pulled over the fullscreen one: {:?}",
+            platform.focused.lock().unwrap()
+        );
+        assert_eq!(platform.desktop_focus.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_window_opening_behind_a_fullscreen_window_mochi_does_not_manage_waits() {
+        // An elevated game: Mochi never managed it, and only its shape says it
+        // has the screen.
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(9, "Game"));
+        goes_fullscreen(&platform, Hwnd(9), main_screen().size);
+        assert!(!wm.state().is_managed(WindowId(9)));
+
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        platform.focused.lock().unwrap().clear();
+        wm.on_window_event(WindowEventKind::Created, Hwnd(3));
+
+        assert!(wm.state().is_managed(WindowId(3)), "it joins the model");
+        assert!(
+            platform.focused.lock().unwrap().is_empty(),
+            "a new window was pulled over the fullscreen one: {:?}",
+            platform.focused.lock().unwrap()
+        );
+        assert_eq!(platform.desktop_focus.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_user_still_moves_the_focus_past_a_fullscreen_window() {
+        let (mut wm, platform) = two_screens();
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform.focused.lock().unwrap().clear();
+
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+
+        assert_eq!(
+            *platform.focused.lock().unwrap(),
+            vec![Hwnd(3)],
+            "a key the user pressed was held back by the fullscreen window"
+        );
+    }
+
+    #[test]
+    fn a_window_that_opens_fullscreen_stays_out_of_the_layout_after() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+
+        // A display mode change at start drops the game out of fullscreen for
+        // a moment.
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            None,
+            "the game was pulled into a tile when it left fullscreen"
+        );
+        assert!(wm.state().is_managed(WindowId(2)), "it stays in the model");
+    }
+
+    #[test]
+    fn a_window_that_goes_fullscreen_as_it_opens_stays_out_of_the_layout_after() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        assert!(platform.rect_of(Hwnd(2)).is_some(), "it was tiled first");
+
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(2));
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            None,
+            "the game was pulled into a tile when it left fullscreen"
+        );
+    }
+
+    #[test]
+    fn a_window_that_goes_fullscreen_long_after_it_opened_goes_back_to_its_tile() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().push(window(2, "Browser"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        let long_ago = std::time::Instant::now()
+            .checked_sub(DISPLAY_SETTLE * 2)
+            .expect("the machine has been up for longer than that");
+        wm.appeared.insert(Hwnd(2), long_ago);
+
+        // A video put into fullscreen and back.
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(2));
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            wm.state().rect_for_window(WindowId(2)),
+            "the window did not go back to its tile"
+        );
     }
 
     #[test]
