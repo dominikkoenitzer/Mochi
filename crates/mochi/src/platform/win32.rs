@@ -888,6 +888,19 @@ fn covers_its_monitor(h: HWND) -> bool {
             .any(|c| c.eq_ignore_ascii_case(&class))
 }
 
+/// Whether two windows are on the same monitor. A minimized window counts
+/// where it was before it was minimized.
+fn on_one_monitor(a: HWND, b: HWND) -> bool {
+    // SAFETY: MonitorFromWindow answers the nearest monitor for any handle.
+    let (first, second) = unsafe {
+        (
+            MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST),
+            MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    first == second
+}
+
 /// Whether [`take_foreground`] also pulls the window to the top of the z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Raise {
@@ -915,8 +928,12 @@ fn take_foreground(target: HWND, raise: Raise) -> bool {
     } else {
         unsafe { GetWindowThreadProcessId(foreground, None) }
     };
-    let over_fullscreen =
-        !foreground.is_invalid() && foreground != target && covers_its_monitor(foreground);
+    // Only a window that would come up on the fullscreen window's own monitor
+    // could cover it; one on another monitor is raised as before.
+    let over_fullscreen = !foreground.is_invalid()
+        && foreground != target
+        && covers_its_monitor(foreground)
+        && on_one_monitor(foreground, target);
 
     let attached_foreground = foreground_thread != 0
         && foreground_thread != current
