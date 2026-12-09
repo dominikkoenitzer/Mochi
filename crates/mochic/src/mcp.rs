@@ -402,15 +402,20 @@ fn move_window_to_workspace(daemon: &dyn Daemon, p: &MoveParams) -> Outcome {
     };
     let mut sent = Sent::default();
     let mut switched = Switched::default();
-    // Put back what focusing the window switched: its monitor's workspace, then the monitor.
+    // Undo what focusing switched, workspace then monitor; both run, the first failure wins.
     let put_back = |sent: &mut Sent, switched: &Switched| -> std::result::Result<(), String> {
-        if let Some(index) = switched.workspace {
-            sent.act(daemon, Command::FocusWorkspace { index })?;
+        let mut failure = None;
+        if let Some(index) = switched.workspace
+            && let Err(e) = sent.act(daemon, Command::FocusWorkspace { index })
+        {
+            failure = Some(e);
         }
-        if let Some(index) = switched.monitor {
-            sent.act(daemon, Command::FocusMonitor { index })?;
+        if let Some(index) = switched.monitor
+            && let Err(e) = sent.act(daemon, Command::FocusMonitor { index })
+        {
+            failure.get_or_insert(e);
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     };
     if let Some(hwnd) = p.window
         && let Err(e) = focus(daemon, hwnd, &mut sent, &mut switched)
@@ -421,10 +426,15 @@ fn move_window_to_workspace(daemon: &dyn Daemon, p: &MoveParams) -> Outcome {
         }
         return Err(e);
     }
-    sent.act(daemon, command)?;
-    if !p.follow {
-        put_back(&mut sent, &switched)?;
-    }
+    // Without follow the screen goes back even when the move fails; the move's error wins.
+    let moved = sent.act(daemon, command);
+    let restored = if p.follow {
+        Ok(())
+    } else {
+        put_back(&mut sent, &switched)
+    };
+    moved?;
+    restored?;
     Ok(json!({
         "ok": true,
         "window": p.window,
@@ -891,6 +901,8 @@ mod tests {
         why: Value,
         /// A command the daemon refuses, by its wire name, and with what.
         refuse: Option<(&'static str, &'static str)>,
+        /// One command the daemon refuses, by its full value, and with what.
+        refuse_exactly: Option<(Command, &'static str)>,
         sent: Mutex<Vec<Command>>,
     }
 
@@ -926,6 +938,11 @@ mod tests {
                 && command.name() == name
             {
                 return Err(mochi_client::Error::Daemon(message.to_owned()));
+            }
+            if let Some((refused, message)) = &self.refuse_exactly
+                && command == refused
+            {
+                return Err(mochi_client::Error::Daemon((*message).to_owned()));
             }
             Ok(match command {
                 Command::State => {
@@ -1318,6 +1335,58 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_move_still_shows_the_old_workspace_again() {
+        // Monitor 0 shows workspace 1; 0x20 sits on its workspace 0.
+        let fake = Fake {
+            refuse: Some(("send-to-workspace", "no such workspace")),
+            ..Fake::with_states([
+                desktop(0, 1, 0, 0x40),
+                desktop(0, 0, 0, 0x10),
+                desktop(0, 0, 1, 0x20),
+            ])
+        };
+        let p = MoveParams {
+            window: Some(0x20),
+            workspace: Some(1),
+            workspace_name: None,
+            follow: false,
+        };
+        let message = move_window_to_workspace(&fake, &p).unwrap_err();
+        assert!(message.contains("send-to-workspace"), "{message}");
+        let sent = fake.sent();
+        assert_eq!(
+            sent.last(),
+            Some(&Command::FocusWorkspace { index: 1 }),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_move_with_follow_puts_nothing_back() {
+        let fake = Fake {
+            refuse: Some(("move-to-workspace", "no such workspace")),
+            ..Fake::with_states([
+                desktop(0, 1, 0, 0x40),
+                desktop(0, 0, 0, 0x10),
+                desktop(0, 0, 1, 0x20),
+            ])
+        };
+        let p = MoveParams {
+            window: Some(0x20),
+            workspace: Some(1),
+            workspace_name: None,
+            follow: true,
+        };
+        assert!(move_window_to_workspace(&fake, &p).is_err());
+        let sent = fake.sent();
+        assert_eq!(
+            sent.last(),
+            Some(&Command::MoveToWorkspace { index: 1 }),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
     fn moving_a_window_from_the_other_monitor_gives_the_focus_back() {
         // The focus is on monitor 1, and monitor 0 shows workspace 1.
         let fake = Fake::with_states([
@@ -1347,6 +1416,34 @@ mod tests {
             ]
         );
         assert_eq!(answer["followed"], false);
+    }
+
+    #[test]
+    fn a_refused_workspace_put_back_still_gives_the_monitor_back() {
+        // The focus is on monitor 1, and monitor 0 shows workspace 1.
+        let fake = Fake {
+            refuse_exactly: Some((Command::FocusWorkspace { index: 1 }, "busy")),
+            ..Fake::with_states([
+                desktop(1, 1, 2, 0x50),
+                desktop(0, 0, 2, 0x30),
+                desktop(0, 0, 0, 0x10),
+            ])
+        };
+        let p = MoveParams {
+            window: Some(0x10),
+            workspace: Some(1),
+            workspace_name: None,
+            follow: false,
+        };
+        let message = move_window_to_workspace(&fake, &p).unwrap_err();
+        assert!(message.contains("focus-workspace"), "{message}");
+        assert!(message.contains("already sent"), "{message}");
+        let sent = fake.sent();
+        assert_eq!(
+            sent.last(),
+            Some(&Command::FocusMonitor { index: 1 }),
+            "{sent:?}"
+        );
     }
 
     #[test]
