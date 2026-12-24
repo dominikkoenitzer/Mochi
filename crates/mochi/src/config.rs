@@ -420,9 +420,17 @@ impl ConfigWatcher {
             })
             .context("could not create a file watcher")?;
 
-        watcher
-            .watch(&directory, RecursiveMode::NonRecursive)
-            .with_context(|| format!("could not watch {}", directory.display()))?;
+        // A missing folder means a missing file, which is fine; there is just nothing to watch.
+        if directory.is_dir() {
+            watcher
+                .watch(&directory, RecursiveMode::NonRecursive)
+                .with_context(|| format!("could not watch {}", directory.display()))?;
+        } else {
+            tracing::warn!(
+                directory = %directory.display(),
+                "the folder is not there, so the file is not watched"
+            );
+        }
 
         tracing::debug!(path = %path.display(), "watching the configuration");
         Ok(Self {
@@ -867,5 +875,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hotkey_file_whose_folder_is_not_there_does_not_stop_the_start() {
+        let dir = std::env::temp_dir().join(format!("mochi-nodir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(".config").join("mochi").join("hotkeys");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let watcher = ConfigWatcher::start_any(path, Vec::new(), tx);
+        assert!(watcher.is_ok(), "{:#}", watcher.err().unwrap());
     }
 }
