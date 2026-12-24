@@ -269,7 +269,10 @@ fn open(name: &str) -> Result<Pipe> {
         .write(true)
         .custom_flags(flags)
         .open(&path)
-        .with_context(|| format!("no subscriber pipe at {path}"))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("no subscriber pipe at {path}"),
+            _ => anyhow::anyhow!("could not open the subscriber pipe at {path}: {e}"),
+        })?;
     let event = unsafe { CreateEventW(None, true, false, None) }
         .context("could not create a write event")?;
     // SAFETY: a fresh event handle, owned by the `Pipe` from here on.
@@ -288,6 +291,17 @@ mod tests {
         let err = subs.add("mochi-test-no-such-pipe").unwrap_err();
         assert!(err.to_string().contains("no subscriber pipe"));
         assert!(subs.names().is_empty());
+    }
+
+    #[test]
+    fn a_pipe_that_is_already_subscribed_is_not_reported_missing() {
+        let name = format!("mochi-test-twice-{}", std::process::id());
+        let _subscription = create_pipe(&name).unwrap();
+        let mut subs = Subscribers::start().unwrap();
+        subs.add(&name).unwrap();
+        let err = subs.add(&name).unwrap_err().to_string();
+        assert!(!err.contains("no subscriber pipe"), "{err}");
+        assert_eq!(subs.names(), std::slice::from_ref(&name));
     }
 
     #[test]
