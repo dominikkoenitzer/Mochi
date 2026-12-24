@@ -9,7 +9,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
-use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -61,6 +63,8 @@ impl Subscription {
         match unsafe { ConnectNamedPipe(self.handle(), None) } {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+            // The daemon connected and left already: read what it wrote, then recycle.
+            Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {}
             Err(e) => return Err(std::io::Error::other(e)),
         }
         self.connected = true;
@@ -235,5 +239,26 @@ mod tests {
         // And an ordinary subscriber name is still fine.
         assert!(validate_pipe_name("mochi-bar").is_ok());
         assert!(validate_pipe_name("my-status-bar").is_ok());
+    }
+
+    #[test]
+    fn a_daemon_that_left_before_the_first_read_does_not_break_the_subscription() {
+        let name = format!("mochi-test-left-{}", std::process::id());
+        let mut sub = create_pipe(&name).expect("create");
+        {
+            let mut daemon = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("{PIPE_PREFIX}{name}"))
+                .expect("open as the daemon would");
+            protocol::write_message(
+                &mut daemon,
+                &Notification::new(crate::NotificationEvent::Stop),
+            )
+            .unwrap();
+        }
+        let got = sub
+            .next_notification()
+            .expect("a daemon that already hung up is not a pipe failure");
+        assert_eq!(got.map(|n| n.event), Some(crate::NotificationEvent::Stop));
     }
 }
