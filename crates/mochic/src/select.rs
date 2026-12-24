@@ -42,7 +42,7 @@ impl Filter {
         let text = |key: &str| window.get(key).and_then(Value::as_str).unwrap_or("");
         self.exe
             .as_deref()
-            .is_none_or(|exe| text("exe").eq_ignore_ascii_case(exe))
+            .is_none_or(|exe| text("exe").to_lowercase() == exe.to_lowercase())
             && self
                 .title
                 .as_ref()
@@ -159,6 +159,15 @@ mod tests {
 
     fn hwnds(found: &[Value]) -> Vec<i64> {
         found.iter().map(|w| w["hwnd"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_program_name_matches_in_any_case_beyond_ascii() {
+        let state = json!({ "monitors": [{ "workspaces": [{
+            "containers": [{ "windows": [window(9, "Überweisung.exe", "Bank")] }],
+        }] }] });
+        let filter = Filter::new(Some("überweisung.exe"), None).unwrap().unwrap();
+        assert_eq!(hwnds(&windows(&state, &filter)), [9]);
     }
 
     #[test]
