@@ -268,6 +268,8 @@ pub enum Event {
     /// minimum size again now that whatever was moving it has finished. Sent
     /// by the daemon to itself.
     MinSizeCheck(Hwnd),
+    /// A session end was cancelled after the windows had been put back for it.
+    SessionEndCancelled,
     /// Wind down.
     Shutdown(ShutdownReason),
 }

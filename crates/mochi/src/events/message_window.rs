@@ -118,9 +118,11 @@ unsafe extern "system" fn wndproc(
         msg::WM_ENDSESSION => {
             // Only when it really is ending; wparam is false for a session end
             // that something else cancelled, and then the windows are wanted
-            // back under management, which the next retile does.
+            // back under management, which the loop does on SessionEndCancelled.
             if wparam.0 != 0 {
                 crate::safety::restore_all();
+            } else {
+                emit(Event::SessionEndCancelled);
             }
             LRESULT(0)
         }

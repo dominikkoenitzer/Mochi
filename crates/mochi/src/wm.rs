@@ -1801,6 +1801,20 @@ impl WindowManager {
         self.apply_changes(owed);
     }
 
+    /// Takes off screen every scratchpad that does not hold the keyboard.
+    fn hide_idle_scratchpads(&mut self) {
+        let idle: Vec<Hwnd> = self
+            .scratchpads
+            .iter()
+            .filter_map(|pad| pad.hwnd)
+            .filter(|&hwnd| self.foreground != Some(hwnd) && !self.we_hid(hwnd))
+            .filter(|&hwnd| self.platform.is_on_screen(hwnd))
+            .collect();
+        for hwnd in idle {
+            self.hide_window(hwnd);
+        }
+    }
+
     /// Brings a window back, undoing whatever took it off screen.
     fn show_window(&mut self, hwnd: Hwnd) {
         // Read the record, do not take it. It is cleared further down, once
@@ -2201,6 +2215,17 @@ impl WindowManager {
             }
             Event::MinSizeCheck(hwnd) => {
                 self.recheck_min_size(hwnd);
+                Flow::Continue
+            }
+            Event::SessionEndCancelled => {
+                // The restore for the session end emptied the record; paused, the resume does this.
+                if !self.core.is_paused {
+                    // It cleared every fade behind the visuals' back; the retile sets them again.
+                    self.visuals.clear();
+                    self.hide_idle_scratchpads();
+                    self.hide_what_the_model_hides();
+                    self.retile();
+                }
                 Flow::Continue
             }
             Event::Shutdown(reason) => {
@@ -8888,6 +8913,28 @@ alt + j : focus down
     }
 
     #[test]
+    fn a_cancelled_session_end_takes_the_other_workspaces_off_screen_again() {
+        let (mut wm, platform) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert_eq!(wm.hidden().lock().unwrap().len(), 2);
+
+        // WM_QUERYENDSESSION: the hidden window puts every window back.
+        restore(platform.as_ref(), &wm.hidden());
+        assert!(wm.hidden().lock().unwrap().is_empty());
+
+        // WM_ENDSESSION with wparam 0: something cancelled the session end.
+        platform.cloaks.lock().unwrap().clear();
+        wm.on_event(Event::SessionEndCancelled);
+
+        assert_eq!(
+            wm.hidden().lock().unwrap().len(),
+            2,
+            "the windows of the workspace nobody is looking at stayed on screen"
+        );
+        assert!(platform.cloaks.lock().unwrap().iter().all(|(_, on)| *on));
+    }
+
+    #[test]
     fn the_restore_hook_puts_back_everything_that_was_hidden() {
         let (mut wm, platform) = manager(vec![window(1, "One"), window(2, "Two")]);
         wm.handle_command(Command::FocusWorkspace { index: 1 });
@@ -10464,6 +10511,21 @@ alt + j : focus down
         assert_eq!(wm.handle_command(Command::RestoreWindows).0, Response::Ok);
         assert_eq!(cloak_calls(&platform, Hwnd(2)).last(), Some(&false));
         assert!(!wm.we_hid(Hwnd(2)));
+    }
+
+    #[test]
+    fn a_cancelled_session_end_hides_the_scratchpad_again() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(1, "Editor", 10),
+            process_window(2, "scratch", 20),
+        ]);
+        toggle(&mut wm);
+        toggle(&mut wm);
+        restore(platform.as_ref(), &wm.hidden());
+        assert!(!wm.we_hid(Hwnd(2)));
+
+        wm.on_event(Event::SessionEndCancelled);
+        assert!(wm.we_hid(Hwnd(2)), "the scratchpad stayed on screen");
     }
 
     #[test]
