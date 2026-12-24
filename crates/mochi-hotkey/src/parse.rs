@@ -836,12 +836,13 @@ pub fn mode_fallback_reason(line: &str) -> Option<String> {
         return None;
     };
     let lower = name.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(':');
     let numbered = |prefix: &str| {
         lower
             .strip_prefix(prefix)
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
     };
-    let device = lower.trim_end_matches(':') == "con" || numbered("com") || numbered("lpt");
+    let device = lower == "con" || numbered("com") || numbered("lpt");
     (word.eq_ignore_ascii_case("mode") && !device).then(|| {
         format!(
             "the file has no `mode {name} {{ ... }}` block, or any other, so `{line}` is \
@@ -1906,6 +1907,14 @@ mode resize {
         assert!(mode_fallback_reason("mode compose").is_some());
         assert!(mode_fallback_reason("start wt").is_none());
         assert!(mode_fallback_reason("").is_none());
+    }
+
+    #[test]
+    fn a_device_written_with_its_colon_is_not_a_lost_mode_switch() {
+        for device in ["mode com1:", "MODE LPT2:", "mode con:"] {
+            assert!(mode_fallback_reason(device).is_none(), "{device}");
+        }
+        assert!(mode_fallback_reason("mode resize").is_some());
     }
 
     #[test]
