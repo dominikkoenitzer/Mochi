@@ -1086,6 +1086,20 @@ mod tests {
     }
 
     #[test]
+    fn a_powershell_line_with_a_quoted_path_reaches_it_as_one_argument() {
+        // Both PowerShells split their command line like the C runtime, so bare quotes vanish.
+        let line = r#"& "C:\a b\app.exe""#;
+        assert_eq!(
+            super::command_line(super::Shell::Pwsh, line),
+            r#"pwsh.exe -NoProfile -Command "& \"C:\a b\app.exe\"""#
+        );
+        assert_eq!(
+            super::command_line(super::Shell::Powershell, line),
+            r#"powershell.exe -NoProfile -Command "& \"C:\a b\app.exe\"""#
+        );
+    }
+
+    #[test]
     fn a_cmd_line_that_starts_with_a_quote_reaches_cmd_whole() {
         let line = r#""C:\a b\app.exe" --open "C:\c d\e.txt""#;
         assert_eq!(

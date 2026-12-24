@@ -32,13 +32,14 @@ impl Shell {
     /// The tail of the command line that runs `line`, for a shell that parses
     /// its own command line rather than an argument vector.
     ///
-    /// `cmd.exe` and `powershell.exe` both take everything after their switch
-    /// as text and apply their own quoting rules to it. Passing that text as a
-    /// normal argument makes the caller quote it first, and neither shell
-    /// unquotes it the way the C runtime would: `echo x > "C:\a b\c.txt"`
-    /// arrives with the quotes escaped and the redirect goes nowhere. They get
-    /// the line verbatim instead. `None` means the shell follows the usual
-    /// argument rules and [`Shell::args_for`] is right.
+    /// `cmd.exe` takes everything after its switch as text and applies its own
+    /// quoting rules to it. Passing that text as a normal argument makes the
+    /// caller quote it first, and cmd does not unquote it the way the C runtime
+    /// would: `echo x > "C:\a b\c.txt"` arrives with the quotes escaped and the
+    /// redirect goes nowhere. It gets the line verbatim instead. Both
+    /// PowerShells split their command line the way the C runtime does, so a
+    /// bare line would lose its quotes there. `None` means the shell follows
+    /// the usual argument rules and [`Shell::args_for`] is right.
     ///
     /// cmd gets the line inside one more pair of quotes, after `/S`. Bare
     /// after `/C`, a line that starts with a quote loses its first and its
@@ -49,8 +50,7 @@ impl Shell {
     pub fn raw_tail(self, line: &str) -> Option<String> {
         match self {
             Self::Cmd => Some(format!(r#"/S /C "{line}""#)),
-            Self::Powershell | Self::Pwsh => Some(format!("-NoProfile -Command {line}")),
-            Self::Bash => None,
+            Self::Powershell | Self::Pwsh | Self::Bash => None,
         }
     }
 
@@ -115,15 +115,9 @@ mod tests {
             Shell::Cmd.raw_tail(line).unwrap(),
             format!(r#"/S /C "{line}""#)
         );
-        assert_eq!(
-            Shell::Pwsh.raw_tail(line).unwrap(),
-            format!("-NoProfile -Command {line}")
-        );
-        assert_eq!(
-            Shell::Powershell.raw_tail(line).unwrap(),
-            format!("-NoProfile -Command {line}")
-        );
-        // bash takes an argument vector like any other program.
+        // bash and both PowerShells take an argument vector like any other program.
+        assert_eq!(Shell::Pwsh.raw_tail(line), None);
+        assert_eq!(Shell::Powershell.raw_tail(line), None);
         assert_eq!(Shell::Bash.raw_tail(line), None);
         assert_eq!(
             Shell::Bash.args_for(line),
