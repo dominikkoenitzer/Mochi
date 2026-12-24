@@ -1876,6 +1876,12 @@ fn field(label: &str, text: &str) -> String {
 /// `mochic`'s job, and it is the whole point of the command: `click-through
 /// overlay` is a perfectly true answer that helps nobody.
 fn advice(reason: &str, exe: &str) -> (String, Option<String>) {
+    // Quoted when it holds a space, so the pasted command gets it as one argument.
+    let exe = if exe.contains(char::is_whitespace) {
+        format!("\"{exe}\"")
+    } else {
+        exe.to_owned()
+    };
     let tile_it = || {
         Some(format!(
             "if this really is an application window, tell Mochi to tile it anyway: mochic manage-rule exe {exe}"
@@ -2286,6 +2292,18 @@ mod tests {
         assert!(out.contains("while it is fullscreen"), "{out}");
         assert!(out.contains("monitor 0 is not retiled"), "{out}");
         assert!(!out.contains("is tiling this window"), "{out}");
+    }
+
+    #[test]
+    fn a_fix_for_a_program_name_with_a_space_pastes_as_one_argument() {
+        for reason in ["tool window", "community rule"] {
+            let (_, fix) = super::advice(reason, "Code - Insiders.exe");
+            let fix = fix.unwrap();
+            assert!(
+                fix.contains(r#"mochic manage-rule exe "Code - Insiders.exe""#),
+                "{reason}: {fix}"
+            );
+        }
     }
 
     #[test]
