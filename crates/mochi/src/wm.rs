@@ -1437,7 +1437,7 @@ impl WindowManager {
         let (monitor, workspace) = self.destination(info, &window);
         let before = self.focus();
         match self.core.add_window_to(monitor, workspace, window) {
-            Ok(changes) => {
+            Ok(mut changes) => {
                 self.routed.insert(info.hwnd);
                 // Back in the layout, so a later minimize must read as the user's even without a restore event.
                 self.minimized.remove(&info.hwnd);
@@ -1449,6 +1449,9 @@ impl WindowManager {
                 // being pulled into a tile first and let go of after.
                 self.follow_fullscreen(info.hwnd);
                 self.note_arrival(info.hwnd);
+                // Floating it can have brought it into view after this change set was made.
+                let shown = self.core.visible_window_ids();
+                changes.hide.retain(|id| !shown.contains(id));
                 tracing::info!(
                     hwnd = %info.hwnd,
                     title = %info.title,
@@ -15041,5 +15044,19 @@ alt + j : focus down
         assert!(holds_a_tile(&wm, 1));
         report(&mut wm, WindowEventKind::LocationChange, 1);
         assert!(!is_maximized_here(&wm), "the others were hidden");
+    }
+
+    #[test]
+    fn a_game_that_opens_over_a_monocled_window_stays_on_screen() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Browser")], Hwnd(1));
+        wm.handle_command(Command::ToggleMonocle);
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+
+        wm.on_window_event(WindowEventKind::Shown, Hwnd(2));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(2));
+
+        assert!(wm.core.visible_window_ids().contains(&WindowId(2)));
+        assert!(!wm.we_hid(Hwnd(2)), "in view in the model and hidden");
     }
 }
