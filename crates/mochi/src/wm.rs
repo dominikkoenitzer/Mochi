@@ -2238,15 +2238,20 @@ impl WindowManager {
 
     /// Takes a window off screen the way the configuration asked for.
     fn hide_window(&mut self, hwnd: Hwnd) {
-        self.returning.remove(&hwnd);
+        let on_its_way = self.returning.remove(&hwnd);
         // Shown again, it is told again.
         if let Some(asked) = self.arrived_maximized.get_mut(&hwnd) {
             *asked = None;
         }
         // Off screen already: a second way would take the place of the first in
-        // the record, and only the second would be undone.
+        // the record, and only the second would be undone. A restore that is
+        // posted can still come, so that window is told again, the same way.
+        let mut behaviour = self.core.window_hiding_behaviour;
         if self.is_still_hidden(hwnd) {
-            return;
+            match record(&self.hidden).behaviour_of(hwnd) {
+                Some(first) if on_its_way && first != HidingBehaviour::Cloak => behaviour = first,
+                _ => return,
+            }
         }
         self.ask([hwnd]);
         // Read before the window is taken off screen. A hidden, cloaked or
@@ -2254,7 +2259,6 @@ impl WindowManager {
         // record that carries pid 0 and no class can never be matched against
         // the live window on the next start.
         let identity = self.platform.window_info(hwnd).ok();
-        let mut behaviour = self.core.window_hiding_behaviour;
         // Written down before the call: a Mochi that dies in between leaves a
         // record of a window that is still on screen, which costs nothing. The
         // other way round it leaves a hidden window nobody knows of.
@@ -15478,5 +15482,68 @@ alt + j : focus down
             "the pause brought the old workspace back"
         );
         assert!(wm.core.visible_window_ids().is_empty());
+    }
+
+    #[test]
+    fn a_window_still_on_its_way_back_is_told_to_hide_again() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let (mut wm, platform) = manager_focused_on(vec![window(1, "Slow")], Hwnd(1));
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            // The restore is posted, and its program takes longer than Mochi waits.
+            platform.stays_hidden.lock().unwrap().push(Hwnd(1));
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            assert!(wm.we_hid(Hwnd(1)), "{behaviour:?}: still owed");
+            platform.shows.lock().unwrap().clear();
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            // Windows carries out posted calls in order: only one sent after the restore wins over it.
+            let told = platform.shows.lock().unwrap().clone();
+            assert!(
+                told.iter()
+                    .any(|(h, s)| *h == Hwnd(1)
+                        && matches!(s, ShowState::Hide | ShowState::Minimize)),
+                "{behaviour:?}: the late restore puts it on screen"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_on_its_way_back_is_hidden_the_way_it_was_hidden_first() {
+        use HidingBehaviour::{Cloak, Hide, Minimize};
+        for (first, then, state) in [
+            (Hide, Cloak, ShowState::Hide),
+            (Hide, Minimize, ShowState::Hide),
+            (Minimize, Cloak, ShowState::Minimize),
+            (Minimize, Hide, ShowState::Minimize),
+        ] {
+            let (mut wm, platform) = manager_focused_on(vec![window(1, "Slow")], Hwnd(1));
+            wm.core.window_hiding_behaviour = first;
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            platform.stays_hidden.lock().unwrap().push(Hwnd(1));
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            wm.core.window_hiding_behaviour = then;
+            platform.shows.lock().unwrap().clear();
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            let told = platform.shows.lock().unwrap().clone();
+            assert!(
+                told.contains(&(Hwnd(1), state)),
+                "{first:?}, {then:?}: {told:?}"
+            );
+            assert_eq!(record(&wm.hidden).behaviour_of(Hwnd(1)), Some(first));
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_hidden_and_not_on_its_way_is_not_told_twice() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            platform.shows.lock().unwrap().clear();
+            // A second minimize raises no event, and the note it leaves would
+            // pass the next one the user makes off as Mochi's.
+            wm.hide_window(Hwnd(1));
+            assert_eq!(platform.shows.lock().unwrap().clone(), [], "{behaviour:?}");
+        }
     }
 }
