@@ -3769,6 +3769,11 @@ impl WindowManager {
             self.follow_external_maximize(hwnd);
             return;
         }
+        // Taken out of view while it was in the hand: focusing it would bring
+        // its workspace back, with every window there still hidden.
+        if !self.core.visible_window_ids().contains(&id) {
+            return;
+        }
 
         let resized = started.is_some_and(|(_, before)| {
             self.platform
@@ -15058,5 +15063,65 @@ alt + j : focus down
 
         assert!(wm.core.visible_window_ids().contains(&WindowId(2)));
         assert!(!wm.we_hid(Hwnd(2)), "in view in the model and hidden");
+    }
+
+    /// Two tiles on the main screen and one on the other, with window 1 in the
+    /// hand while its workspace is left.
+    fn left_with_a_tile_in_the_hand() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![
+                window(1, "One"),
+                window(2, "Two"),
+                window_on_portrait(3, "Three"),
+            ],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(1),
+        );
+        wm.on_window_event(WindowEventKind::MoveSizeStart, Hwnd(1));
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(1)) && wm.we_hid(Hwnd(2)));
+        (wm, platform)
+    }
+
+    /// Every window the model shows is on screen, and no other one is.
+    fn assert_the_screen_agrees(wm: &WindowManager) {
+        let shown = wm.core.visible_window_ids();
+        for id in wm.core.all_window_ids() {
+            assert_eq!(shown.contains(&id), !wm.we_hid(handle(id)), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_tile_let_go_after_its_workspace_was_left_strands_no_window() {
+        // Over the other screen, and over the tile its neighbour had.
+        for (x, y) in [(4000, 100), (3000, 1000), (100, 100)] {
+            let (mut wm, platform) = left_with_a_tile_in_the_hand();
+            platform.points_at(x, y);
+            wm.on_window_event(WindowEventKind::MoveSizeEnd, Hwnd(1));
+            assert_the_screen_agrees(&wm);
+            assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            assert_the_screen_agrees(&wm);
+        }
+    }
+
+    #[test]
+    fn a_floating_window_let_go_after_its_workspace_was_left_strands_no_window() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![
+                window(1, "One"),
+                window(2, "Two"),
+                window_on_portrait(3, "Three"),
+            ],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(1),
+        );
+        wm.handle_command(Command::ToggleFloat);
+        wm.on_window_event(WindowEventKind::MoveSizeStart, Hwnd(1));
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(2)));
+        platform.points_at(4000, 100);
+        wm.on_window_event(WindowEventKind::MoveSizeEnd, Hwnd(1));
+        assert_the_screen_agrees(&wm);
     }
 }
