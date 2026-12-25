@@ -4,6 +4,9 @@
 //! swapped for a logger with `--dry-run`, and so the tiling logic in
 //! `mochi-core` can be exercised without a desktop.
 
+use std::collections::BTreeMap;
+use std::sync::{PoisonError, RwLock};
+
 use anyhow::Result;
 use mochi_core::Rect;
 use mochi_core::layout::MinSize;
@@ -25,7 +28,7 @@ pub use types::{
     FRAME_HOST, Hwnd, MonitorInfo, NO_TILING, Unmanageable, WindowInfo, WindowShape, is_frame_host,
     is_fullscreen, is_manageable, is_manageable_with,
 };
-pub use win32::Win32Platform;
+pub use win32::{Win32Platform, is_button_held};
 
 /// Nothing on this system can cloak this window: the shell has no view for it
 /// and DWM only cloaks windows of the calling process.
@@ -41,6 +44,93 @@ impl std::fmt::Display for CloakUnsupported {
 }
 
 impl std::error::Error for CloakUnsupported {}
+
+/// The windows whose program did not answer when it was last asked.
+///
+/// A frozen program holds up every call that waits on its window, and the loop
+/// is one thread: while it waits, no key works and `mochic stop` is not heard.
+///
+/// What was written to a silent window waits in its queue, and its first answer
+/// can come before that queue has run. So it stays behind until it answers a
+/// second time: a direct call in between would overtake the ones before it.
+#[derive(Debug, Default)]
+pub struct Silent(RwLock<BTreeMap<Hwnd, Standing>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Silent,
+    Behind,
+}
+
+impl Silent {
+    /// Nobody is silent yet.
+    pub const fn new() -> Self {
+        Self(RwLock::new(BTreeMap::new()))
+    }
+
+    /// Asks each window again and keeps the answer.
+    pub fn ask(&self, windows: &[Hwnd], mut answers: impl FnMut(Hwnd) -> bool) {
+        for &hwnd in windows {
+            let silent = !answers(hwnd);
+            let mut list = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            if !silent {
+                if list.remove(&hwnd) == Some(Standing::Silent) {
+                    list.insert(hwnd, Standing::Behind);
+                }
+            } else if list.insert(hwnd, Standing::Silent) != Some(Standing::Silent) {
+                tracing::info!(%hwnd, "the program does not answer, mochi does not wait for it");
+            }
+        }
+    }
+
+    /// Whether this window did not answer the last time.
+    pub fn contains(&self, hwnd: Hwnd) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hwnd)
+            == Some(&Standing::Silent)
+    }
+
+    /// Whether what was posted to this window may still be waiting.
+    pub fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&hwnd)
+    }
+}
+
+/// Runs `call` on the connection that was kept, or on a new one, and keeps it.
+///
+/// The other end of a kept connection can be gone: Explorer restarts and every
+/// proxy into it is dead. Such a call connects again and is repeated, once. An
+/// error the other end gave as its answer (`is_dead` says no) is not repeated,
+/// and neither is a call on a connection that is new.
+///
+/// # Errors
+///
+/// What `connect` or the last `call` says.
+pub fn on_connection<C, T, E>(
+    kept: &mut Option<C>,
+    connect: impl Fn() -> std::result::Result<C, E>,
+    call: impl Fn(&C) -> std::result::Result<T, E>,
+    is_dead: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    if let Some(connection) = kept.take() {
+        let result = call(&connection);
+        if !result.as_ref().is_err_and(&is_dead) {
+            *kept = Some(connection);
+            return result;
+        }
+    }
+    let connection = connect()?;
+    let result = call(&connection);
+    if !result.as_ref().is_err_and(&is_dead) {
+        *kept = Some(connection);
+    }
+    result
+}
 
 /// Where a window should end up in the z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +218,11 @@ pub trait Platform: Send + Sync {
     /// The mouse position in virtual screen coordinates.
     fn cursor_position(&self) -> Result<(i32, i32)>;
 
+    /// Whether a mouse button is held down.
+    fn is_button_held(&self) -> bool {
+        false
+    }
+
     /// Whether Windows currently has the window maximized.
     ///
     /// Deliberately its own call rather than a field of [`WindowInfo`]: this is
@@ -203,6 +298,11 @@ pub trait Platform: Send + Sync {
     /// swept up here.
     fn is_on_screen(&self, hwnd: Hwnd) -> bool;
 
+    /// Whether the window is minimized. One flag read, for the same reason as
+    /// [`Platform::is_on_screen`]. A handle that is no longer a window answers
+    /// false.
+    fn is_minimized(&self, hwnd: Hwnd) -> bool;
+
     /// Whether the window carries the [`NO_TILING`] property.
     ///
     /// Its own call for the same reason as [`Platform::is_on_screen`]: it is
@@ -228,12 +328,35 @@ pub trait Platform: Send + Sync {
         Vec::new()
     }
 
+    /// Asks whether the programs behind these windows answer, and remembers it
+    /// until they are asked again.
+    ///
+    /// Asked before a write that would wait on the window's own thread. The
+    /// write then posts to a window that is silent instead of waiting for it.
+    /// Short for a healthy program, and bounded for a frozen one. The default
+    /// asks nobody, which is right for a platform whose writes never wait.
+    fn ask(&self, _windows: &[Hwnd]) {}
+
+    /// Whether the window did not answer when it was last asked.
+    ///
+    /// What was written to such a window has been posted, not done.
+    fn is_silent(&self, _hwnd: Hwnd) -> bool {
+        false
+    }
+
+    /// Whether what was posted to the window may not have run yet: it is
+    /// silent, or it has only just begun to answer again.
+    fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.is_silent(hwnd)
+    }
+
     // ---- writes ---------------------------------------------------------
 
     /// WRITE. Moves and resizes several windows in one `DeferWindowPos` batch.
     ///
-    /// A window of the browser engine leaves the batch: its move is posted to
-    /// its own thread, so it may not have landed yet when this returns.
+    /// A window of the browser engine and a silent one leave the batch: their
+    /// move is posted to their own thread, so it may not have landed yet when
+    /// this returns.
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()>;
 
     /// WRITE. Moves and resizes one window.
@@ -246,6 +369,7 @@ pub trait Platform: Send + Sync {
 
     /// WRITE. Calls `ShowWindow`. In and out of minimized or maximized, a window
     /// with a GPU child gets it posted, so the state can land after this returns.
+    /// A silent window gets every state posted.
     fn show(&self, hwnd: Hwnd, state: ShowState) -> Result<()>;
 
     /// WRITE. Brings a window to the foreground, thread-input dance included.
@@ -263,6 +387,9 @@ pub trait Platform: Send + Sync {
     fn close(&self, hwnd: Hwnd) -> Result<()>;
 
     /// WRITE. Sets per-window alpha, or clears it with `None`.
+    ///
+    /// A silent window is made opaque and keeps its layered style, which only
+    /// its own thread can take off. That is an error: it is still owed.
     fn set_transparency(&self, hwnd: Hwnd, alpha: Option<u8>) -> Result<()>;
 
     /// WRITE. Adds or removes `WS_EX_TOPMOST`.
@@ -294,4 +421,80 @@ pub fn new(
         Some(path) => std::sync::Arc::new(SimulatedMonitors::new(platform, path)?),
         None => platform,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hwnd, Silent, on_connection};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Failure {
+        Dead,
+        NoView,
+    }
+
+    /// Connection 0 is the one a restart of Explorer killed. Answers the
+    /// result, the connections the call ran on, and what is kept.
+    fn run(
+        kept: Option<u32>,
+        connects: bool,
+        answer: impl Fn(u32) -> Result<(), Failure>,
+    ) -> (Result<(), Failure>, Vec<u32>, Option<u32>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut kept = kept;
+        let result = on_connection(
+            &mut kept,
+            || if connects { Ok(1) } else { Err(Failure::Dead) },
+            |connection| {
+                calls.borrow_mut().push(*connection);
+                answer(*connection)
+            },
+            |e| *e == Failure::Dead,
+        );
+        (result, calls.into_inner(), kept)
+    }
+
+    #[test]
+    fn the_first_call_after_the_other_end_restarted_works() {
+        let dead_at_0 = |c| if c == 0 { Err(Failure::Dead) } else { Ok(()) };
+        assert_eq!(run(Some(0), true, dead_at_0), (Ok(()), vec![0, 1], Some(1)));
+    }
+
+    #[test]
+    fn a_call_is_repeated_once_and_only_on_a_kept_connection() {
+        let dead = |_| Err(Failure::Dead);
+        assert_eq!(
+            run(Some(0), true, dead),
+            (Err(Failure::Dead), vec![0, 1], None)
+        );
+        assert_eq!(run(None, true, dead), (Err(Failure::Dead), vec![1], None));
+        assert_eq!(
+            run(Some(0), false, dead),
+            (Err(Failure::Dead), vec![0], None),
+            "nothing to connect to yet"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_not_asked_for_twice() {
+        let no_view = |_| Err(Failure::NoView);
+        assert_eq!(
+            run(Some(0), true, no_view),
+            (Err(Failure::NoView), vec![0], Some(0))
+        );
+        assert_eq!(run(Some(0), true, |_| Ok(())), (Ok(()), vec![0], Some(0)));
+    }
+
+    #[test]
+    fn a_window_is_behind_until_its_second_answer() {
+        let (silent, hwnd) = (Silent::new(), Hwnd(1));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.is_behind(hwnd), "a healthy program");
+        silent.ask(&[hwnd], |_| false);
+        assert!(silent.contains(hwnd) && silent.is_behind(hwnd));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.contains(hwnd) && silent.is_behind(hwnd));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.contains(hwnd) && !silent.is_behind(hwnd));
+    }
 }

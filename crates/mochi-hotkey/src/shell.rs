@@ -65,7 +65,13 @@ impl Shell {
             Self::Bash => &["-c"],
         };
         let mut args: Vec<String> = flags.iter().map(|&flag| flag.to_owned()).collect();
-        args.push(line.to_owned());
+        // A quoted text alone is only a text to PowerShell, `&` runs it.
+        let call = matches!(self, Self::Powershell | Self::Pwsh) && starts_with_a_program(line);
+        args.push(if call {
+            format!("& {}", line.trim_start())
+        } else {
+            line.to_owned()
+        });
         args
     }
 
@@ -81,6 +87,23 @@ impl Shell {
 
     /// Every shell, in declaration order.
     pub const ALL: &'static [Self] = &[Self::Cmd, Self::Powershell, Self::Pwsh, Self::Bash];
+}
+
+/// Whether the line starts with a program in double quotes. Only one named by
+/// its ending counts: `"some text" | Set-Clipboard` is a line of its own.
+fn starts_with_a_program(line: &str) -> bool {
+    let Some((quoted, rest)) = line
+        .trim_start()
+        .strip_prefix('"')
+        .and_then(|line| line.split_once('"'))
+    else {
+        return false;
+    };
+    let quoted = quoted.to_ascii_lowercase();
+    (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        && [".exe", ".com", ".cmd", ".bat", ".ps1"]
+            .iter()
+            .any(|ending| quoted.ends_with(ending))
 }
 
 impl std::fmt::Display for Shell {
@@ -123,6 +146,35 @@ mod tests {
             Shell::Bash.args_for(line),
             vec!["-c".to_owned(), line.to_owned()]
         );
+    }
+
+    #[test]
+    fn a_quoted_program_is_run_by_powershell_and_not_printed() {
+        for shell in [Shell::Powershell, Shell::Pwsh] {
+            let passed = |line: &str| shell.args_for(line).pop().unwrap();
+            for line in [
+                r#""C:\Tools\app.exe" --new"#,
+                r#""C:\Program Files\App\App.EXE""#,
+                r#""$env:LOCALAPPDATA\app\run.ps1" "a b""#,
+            ] {
+                assert_eq!(passed(line), format!("& {line}"));
+            }
+            assert_eq!(passed(r#"  "C:\a.cmd" x"#), r#"& "C:\a.cmd" x"#);
+            for line in [
+                r#""some text" | Set-Clipboard"#,
+                r#""C:\a.exe".Length"#,
+                r#"& "C:\a.exe" x"#,
+                r#"start "C:\a.exe""#,
+                r#""C:\a.exe"#,
+                "wt",
+                "",
+            ] {
+                assert_eq!(passed(line), line);
+            }
+        }
+        // bash runs a quoted program as it is.
+        let line = r#""/c/a b/app.exe" x"#;
+        assert_eq!(Shell::Bash.args_for(line)[1], line);
     }
 
     #[test]

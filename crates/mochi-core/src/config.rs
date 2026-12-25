@@ -2257,11 +2257,52 @@ mod tests {
 
     #[test]
     fn applying_a_config_leaves_unset_keys_alone() {
+        let everything_unset = Config {
+            monitors: Some(vec![MonitorConfig {
+                workspaces: vec![WorkspaceConfig::default()],
+                ..MonitorConfig::default()
+            }]),
+            ..Config::default()
+        };
+        let area = Rect::new(0, 0, 1920, 1080);
+        let offset = Some(Offset::new(1, 2, 3, 4));
         let mut state = State::new();
-        state.default_container_padding = 42;
-        Config::default().apply_to(&mut state);
-        assert_eq!(state.default_container_padding, 42);
-        assert_eq!(state.window_hiding_behaviour, HidingBehaviour::Cloak);
+        state.add_monitor(crate::model::Monitor::new(1, area, area));
+        // Once before the values, for the rules and the workspace it brings.
+        everything_unset.apply_to(&mut state);
+
+        // None of these is the value the key has by itself.
+        state.window_hiding_behaviour = HidingBehaviour::Minimize;
+        state.cross_monitor_move_behaviour = MoveBehaviour::NoOp;
+        state.unmanaged_window_operation_behaviour = OperationBehaviour::NoOp;
+        state.window_container_behaviour = WindowContainerBehaviour::Append;
+        state.focus_follows_mouse = Some(FocusFollowsMouseImplementation::Mochi);
+        state.mouse_follows_focus = false;
+        state.fullscreen_passthrough = false;
+        state.float_override = true;
+        state.resize_delta = 41;
+        state.minimum_window_width = 42;
+        state.minimum_window_height = 43;
+        state.default_workspace_padding = 44;
+        state.default_container_padding = 45;
+        state.work_area_offset = offset;
+        let monitor = state.monitors_mut().get_mut(0).unwrap();
+        monitor.work_area_offset = offset;
+        monitor.window_based_work_area_offset = offset;
+        monitor.window_based_work_area_offset_limit = 46;
+        let workspace = monitor.workspaces_mut().get_mut(0).unwrap();
+        workspace.name = Some("mail".to_owned());
+        workspace.layout = Layout::Rows;
+        workspace.layout_rules = [(2, Layout::Columns)].into();
+        workspace.workspace_padding = Some(47);
+        workspace.container_padding = Some(48);
+        workspace.apply_window_based_work_area_offset =
+            !workspace.apply_window_based_work_area_offset;
+        workspace.float_override = !workspace.float_override;
+
+        let before = state.clone();
+        everything_unset.apply_to(&mut state);
+        assert_eq!(state, before);
     }
 
     #[test]

@@ -11,13 +11,18 @@ const name = unescape(/<meta property="og:site_name" content="([^"]*)">/.exec(ht
 // The page itself is retired: its address sends visitors to the app's entry in the portfolio.
 const PORTFOLIO = "https://portfolio-izanagi.vercel.app/projects/mochi";
 
-// A release file under a name that every release keeps: no version in the file name or in the tag.
-function stableAsset(url) {
-  const m = /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases\/(?:latest\/download|download\/([^/]+))\/([^/]+)$/.exec(url ?? "");
-  if (!m) return false;
-  const versioned = /\d+\.\d+/;
-  return !versioned.test(m[1] ?? "") && !versioned.test(m[2]);
-}
+// Where every address that leaves this site has to lead. The release files keep their names from release to
+// release, so none of them holds a version.
+const REPO = "dominikkoenitzer/Mochi";
+const RELEASE = `https://github.com/${REPO}/releases/latest/download`;
+const LEADS_TO = {
+  "/download/windows": `${RELEASE}/Mochi-Setup.exe`,
+  "/download/Mochi-Setup.exe": `${RELEASE}/Mochi-Setup.exe`,
+  "/download/v0.0.0/x.zip": `https://github.com/${REPO}/releases/download/v0.0.0/x.zip`,
+  "/install.ps1": `${RELEASE}/install.ps1`,
+  "/latest": `https://api.github.com/repos/${REPO}/releases/latest`,
+  "/schema.json": `https://raw.githubusercontent.com/${REPO}/main/schema.json`,
+};
 
 // Records what a visitor would see go wrong, and keeps every request on this machine.
 // Warnings the browser itself prints about the panel's probes, let through on /diag only: a test machine
@@ -66,14 +71,15 @@ test.describe("retired page", () => {
 });
 
 test.describe("links", () => {
-  test("every download address leads to a release file that keeps its name", async ({ request }) => {
+  test("every address that leaves the site leads where it says", async ({ request }) => {
     const linked = [...html.matchAll(/href="(\/download\/[^"#?]+)"/g)].map((m) => m[1]);
-    const paths = [...new Set([...Object.keys(platforms).map((k) => `/download/${k}`), ...linked])];
+    const offered = [...Object.keys(platforms).map((k) => `/download/${k}`), ...linked];
+    const paths = [...new Set([...Object.keys(LEADS_TO), ...offered])];
     const wrong = [];
     for (const path of paths) {
       const res = await request.get(path, { maxRedirects: 0 });
       const location = res.headers().location;
-      if (res.status() !== 307 || !stableAsset(location)) wrong.push(`${path}: ${res.status()} ${location ?? ""}`);
+      if (res.status() !== 307 || location !== LEADS_TO[path]) wrong.push(`${path}: ${res.status()} ${location ?? ""}`);
     }
     expect(wrong).toEqual([]);
   });

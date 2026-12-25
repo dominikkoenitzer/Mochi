@@ -10,7 +10,7 @@ use crate::win;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOWNLOAD: &str = "https://portfolio-izanagi.vercel.app/projects/mochi";
-const WAY_OUT: &str = "Pause (or alt + f12) turns tiling off and on, alt + shift + e stops Mochi and puts every window back.";
+const WAY_OUT: &str = "Pause (or alt + f12) turns tiling off and on, alt + shift + e stops Mochi and brings every window back on screen.";
 const RUN_BACKUP: &str = "RunBackup_Mochi";
 
 struct Payload {
@@ -111,13 +111,21 @@ fn install(options: Options, layout: &Layout) -> i32 {
             ),
         );
     };
-    if let Err(message) = stop_mochi(layout, Some(&payload), "open Mochi-Setup.exe again") {
-        return fail(options, "Mochi is still running", &message);
+    if plan::holds_on(&win::mochic_command_lines()) {
+        return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
     }
-    if let Err(message) = put_binaries(&layout.bin, &payload) {
-        return fail(options, "Mochi could not be installed", &message);
-    }
+    let ran = win::mochi_running();
+    let done = stop_mochi(layout, Some(&payload), "open Mochi-Setup.exe again")
+        .map_err(|message| ("Mochi is still running", message))
+        .and_then(|()| {
+            put_binaries(&layout.bin, &payload)
+                .map_err(|message| ("Mochi could not be installed", message))
+        });
+    // Before anything is started: `mochic start` refuses while it is held.
     drop(lock);
+    if let Err((instruction, message)) = done {
+        return fail(options, instruction, &start_again(ran, layout, message));
+    }
 
     let mut problems = Vec::new();
     let mut note = |result: Result<(), String>| {
@@ -142,11 +150,13 @@ fn install(options: Options, layout: &Layout) -> i32 {
         false,
     ));
     note(register_autostart(layout));
-    note(win::create_shortcut(
-        &layout.shortcut,
-        &layout.mochic(),
-        &layout.mochi(),
-    ));
+    for shortcut in layout.shortcuts() {
+        note(win::create_shortcut(
+            &shortcut,
+            &layout.mochic(),
+            &layout.mochi(),
+        ));
+    }
     let size = (payload.mochi.len() + payload.mochic.len()) as u64
         + current
             .as_deref()
@@ -159,15 +169,20 @@ fn install(options: Options, layout: &Layout) -> i32 {
         return i32::from(started.is_err() || !problems.is_empty());
     }
     match started {
-        Ok(()) if problems.is_empty() => {
+        Ok(None) if problems.is_empty() => {
             win::tell(
                 "Mochi is running",
-                "It starts with Windows from now on. alt + shift + e puts every window back.",
+                "It starts with Windows from now on. alt + shift + e brings every window back on screen.",
                 false,
             );
             0
         }
-        Ok(()) => {
+        Ok(Some(warning)) if problems.is_empty() => {
+            win::tell("Mochi is running without your settings", &warning, true);
+            0
+        }
+        Ok(warning) => {
+            problems.extend(warning);
             win::tell(
                 "Mochi is running, with a few things left undone",
                 &problems.join("\n"),
@@ -192,12 +207,21 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     if !options.quiet
         && !win::ask(
             "Remove Mochi?",
-            "Every window goes back to normal. Your mochi.json and hotkeys stay where they are.",
+            "Every window comes back on screen. Your mochi.json and hotkeys stay where they are.",
             "Remove",
         )
     {
         return 0;
     }
+
+    if plan::holds_on(&win::mochic_command_lines()) {
+        return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
+    }
+    // Before anything is touched, so that a refusal leaves Mochi as it was.
+    let left_hidden = match give_windows_back(layout) {
+        Ok(closing) => closing,
+        Err(message) => return fail(options, "Mochi is not removed", &message),
+    };
 
     let mut problems = Vec::new();
     let mut note = |result: Result<(), String>| {
@@ -205,14 +229,29 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
             problems.push(message);
         }
     };
-    // Before the stop: the login start and the watchdog would bring back a
-    // Mochi whose files are about to go.
-    note(unregister_autostart());
-    remove_watchdog();
-    if let Err(message) = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again") {
+    // The lock keeps the watchdog from bringing Mochi back while it stops. The
+    // login start and the watchdog go after that, so that an uninstall that
+    // gives up leaves both.
+    let Ok(lock) = hold_install_lock(&installed(layout).bin) else {
+        return fail(
+            options,
+            "A Mochi install is running",
+            "Let it finish, then uninstall Mochi again.",
+        );
+    };
+    let ran = win::mochi_running();
+    let stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
+    if let Err(message) = stopped {
+        drop(lock);
+        let message = start_again(ran, layout, message);
         return fail(options, "Mochi is still running", &message);
     }
-    note(remove_file(&layout.shortcut));
+    note(unregister_autostart());
+    remove_watchdog();
+    drop(lock);
+    for shortcut in layout.shortcuts() {
+        note(remove_file(&shortcut.path));
+    }
     note(remove_from_path(&layout.bin));
     for problem in remove_other_install(layout) {
         note(Err(problem));
@@ -234,13 +273,13 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     }
     let code = i32::from(!problems.is_empty());
     if !options.quiet {
+        let hidden = left_hidden;
         if problems.is_empty() {
-            win::tell(
-                "Mochi is removed",
-                "Your mochi.json and hotkeys are still in your user folder.",
-                false,
-            );
+            let kept = "Your mochi.json and hotkeys are still in your user folder.".to_owned();
+            let lines: Vec<String> = hidden.into_iter().chain([kept]).collect();
+            win::tell("Mochi is removed", &lines.join("\n"), false);
         } else {
+            problems.extend(hidden);
             win::tell(
                 "Mochi is removed, with a few things left behind",
                 &problems.join("\n"),
@@ -256,6 +295,103 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
         let _ = win::spawn_cmd(&args);
     }
     code
+}
+
+/// Has the windows a dead Mochi left hidden brought back, by starting Mochi
+/// and stopping it again. Mochi is the only one that can undo a cloak.
+///
+/// Answers the closing words about windows that are not back, if there are any,
+/// and an error when nothing may be removed.
+fn give_windows_back(layout: &Layout) -> Result<Option<String>, String> {
+    let installed = installed(layout);
+    let before = off_screen_record();
+    let there = installed.mochi().is_file() && installed.mochic().is_file();
+    match plan::give_back(win::mochi_running(), there, &before, owed(&before)) {
+        plan::GiveBack::Nothing => return Ok(None),
+        plan::GiveBack::Refuse => return Err(plan::WINDOWS_STILL_HIDDEN.to_owned()),
+        plan::GiveBack::StartAndStop => {}
+    }
+    let mochic = installed.mochic();
+    let answers = || matches!(win::run_hidden(&mochic, &["state"]), Ok((0, _)));
+    let started =
+        start_mochi(&installed).is_ok() && win::wait_for(Duration::from_secs(10), answers);
+    stop_mochi(&installed, payload().as_ref(), "uninstall Mochi again")?;
+    if !started {
+        return match plan::not_started(&before, owed(&before)) {
+            plan::NotStarted::GoOn => Ok(None),
+            plan::NotStarted::GoOnUnsure => Ok(Some(plan::MAYBE_HIDDEN.to_owned())),
+            plan::NotStarted::Refuse => Err(plan::MOCHI_DID_NOT_START.to_owned()),
+        };
+    }
+    // A window whose program was slow to answer comes back a moment later.
+    if !win::wait_for(Duration::from_secs(2), || {
+        owed(&off_screen_record()).hidden == 0
+    }) {
+        return Err(plan::WINDOWS_STILL_HIDDEN.to_owned());
+    }
+    let titles: Vec<String> = recorded_windows(&before)
+        .into_iter()
+        .filter(|(entry, window)| entry.off_screen && window.hidden)
+        .map(|(_, window)| window.title)
+        .collect();
+    Ok(plan::left_hidden(&titles))
+}
+
+/// The windows of the record that still exist, as they are right now.
+fn recorded_windows(record: &plan::Record) -> Vec<(plan::Recorded, win::Window)> {
+    let plan::Record::Entries(entries) = record else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| Some((entry.clone(), win::window(entry.hwnd)?)))
+        .filter(|(entry, window)| plan::is_recorded(entry, window.pid, &window.class))
+        .collect()
+}
+
+fn owed(record: &plan::Record) -> plan::Owed {
+    let windows = recorded_windows(record);
+    plan::Owed {
+        living: windows.len(),
+        hidden: windows
+            .iter()
+            .filter(|(entry, window)| entry.off_screen && window.hidden)
+            .count(),
+    }
+}
+
+fn off_screen_record() -> plan::Record {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let path = plan::record_path(local.as_deref(), &std::env::temp_dir());
+    match std::fs::read(path) {
+        Ok(bytes) => plan::read_record(&bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => plan::Record::Entries(Vec::new()),
+        Err(_) => plan::Record::Damaged,
+    }
+}
+
+/// The layout with the folder Mochi is really in, which install.ps1 may have
+/// been told.
+fn installed(layout: &Layout) -> Layout {
+    let mut installed = layout.clone();
+    if !installed.mochi().is_file()
+        && let Some(bin) = other_bin(layout)
+    {
+        installed.bin = bin;
+    }
+    installed
+}
+
+/// Starts the Mochi that ran before a setup that gave up. Answers why it gave
+/// up, and says so when Mochi did not come back. The install lock has to be
+/// let go of first.
+fn start_again(ran: bool, layout: &Layout, message: String) -> String {
+    if ran && !win::mochi_running() && start_mochi(&installed(layout)).is_err() {
+        return format!("{message}\nMochi is stopped now. Open it from the Start menu.");
+    }
+    message
 }
 
 /// Asks a running Mochi to stop and waits until it has. The installed mochic
@@ -523,7 +659,8 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn start_mochi(layout: &Layout) -> Result<(), String> {
+/// Starts Mochi. Answers what `mochic start` warned about, if anything.
+fn start_mochi(layout: &Layout) -> Result<Option<String>, String> {
     if win::is_elevated() {
         // Mochi must not inherit administrator rights, and Explorer opens the
         // Start menu entry at the user's normal ones.
@@ -536,13 +673,13 @@ fn start_mochi(layout: &Layout) -> Result<(), String> {
         win::open_with_explorer(&layout.shortcut)
             .map_err(|e| plan::could_not("start Mochi", &plan::io_reason(&e)))?;
         return if win::wait_for(Duration::from_secs(10), win::mochi_running) {
-            Ok(())
+            Ok(None)
         } else {
             Err("Mochi did not come up within 10 seconds.".into())
         };
     }
     match win::run_hidden(&layout.mochic(), &["start"]) {
-        Ok((0, _)) => Ok(()),
+        Ok((0, said)) => Ok(plan::start_warning(&said)),
         Ok((_, said)) => Err(plan::mochic_failed(
             plan::MochicStep::Start,
             &said,

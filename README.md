@@ -14,9 +14,11 @@ then double-click it.
 
 Know the way out before you click Install. The moment Mochi starts, every window
 on screen is rearranged into tiles. `Pause` turns tiling off and on again, or
-`alt + f12` on a keyboard without a Pause key. `alt + shift + e` stops Mochi and
-puts every window back. To start it again, open Mochi from the Start menu or run
-`mochic start`.
+`alt + f12` on a keyboard without a Pause key. Windows on other workspaces stay
+hidden while tiling is off. `alt + shift + e` stops Mochi and brings every
+window back on screen, at the size and place of its last tile. These keys do
+not reach a window that runs as administrator, so click another window first.
+To start it again, open Mochi from the Start menu or run `mochic start`.
 
 Windows may say "Windows protected your PC"; click More info, then Run anyway.
 No admin rights are needed. Setup installs Mochi for your user and starts it,
@@ -24,7 +26,8 @@ now and at every login. The PowerShell line and the zip are under
 [Other ways to install](docs/install.md).
 
 To update, download and open `Mochi-Setup.exe` again. It stops the running
-Mochi first and leaves your settings and hotkeys alone.
+Mochi first and leaves your settings and hotkeys alone. Close any program that
+has `mochic mcp` open before you start it.
 
 ## What it does
 
@@ -55,7 +58,7 @@ The keys the default hotkey file binds:
 | `alt + shift + space` | Float the window, or tile it again |
 | `alt + shift + q` | Close the window |
 | `Pause` or `alt + f12` | Turn tiling off and on |
-| `alt + shift + e` | Stop Mochi and put every window back |
+| `alt + shift + e` | Stop Mochi and bring every window back on screen |
 
 The rest of the file and how to change it are under [Hotkeys](docs/hotkeys.md).
 

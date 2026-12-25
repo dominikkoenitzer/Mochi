@@ -16,14 +16,20 @@ alt + shift + q         : close
 alt + shift + e         : stop
 ```
 
+Without the file, only `Pause`, `alt + f12` and `alt + shift + e` are bound. If
+another program drives Mochi and needs those keys, keep an empty `hotkeys` file
+or start Mochi with `--no-hotkeys`: either one binds no key at all.
+
 `Pause` turns tiling off and on. Off means Mochi stops touching windows and
 leaves them exactly where they are; on puts them back in their tiles. The daemon
 keeps running either way, which is why the key still works while it is off.
-`alt + f12` does the same on a keyboard with no Pause key.
+`alt + f12` does the same on a keyboard with no Pause key. While it is off,
+windows on other workspaces stay hidden and workspaces do not switch.
+`alt + shift + e` brings every window back on screen.
 
 `alt + shift + e` is the way out for good. It stops Mochi, puts every window it
-was hiding back, takes the borders down and unbinds the keys. Nothing about the
-desktop is left changed.
+was hiding back on screen, takes the borders down and unbinds the keys. The
+windows keep the size and place of their last tile.
 
 `alt` plus an arrow is deliberately left alone. `alt + left` and `alt + right`
 are Back and Forward in every browser, and `alt + up` is the parent folder in
@@ -41,8 +47,8 @@ the shipped resize mode, where `h`, `j`, `k` and `l` resize and `Esc` leaves.
 
 `mochic quickstart` writes a hotkey file when there is none, and the install
 script runs it for you. It binds about fifty keys, all of them Mochi commands,
-plus a resize mode (see [Modes](#modes)), and it doubles as the reference:
-every command worth a key appears in it at least once.
+plus a resize mode (see [Modes](#modes)). Stacking and the other commands it
+leaves out are in [cli.md](cli.md).
 
 Two things about it are worth knowing before Mochi is started for the first
 time.
@@ -120,6 +126,10 @@ alt + h : mochic focus left
 With the `mochic` prefix a command that does not parse is an error at load time
 instead of a shell line that fails later.
 
+A line for PowerShell that starts with a program in double quotes, such as
+`"C:\Program Files\App\app.exe" --new`, runs that program. PowerShell on its own
+would only print the text.
+
 ### Groups
 
 One bracket group on each side expands pairwise:
@@ -153,15 +163,20 @@ mode resize {
     l                   : resize-axis horizontal increase
     esc                 : mode default
     enter               : mode default
+    pause               : toggle-pause
+    alt + f12           : toggle-pause
+    alt + shift + e     : stop
 }
 ```
 
-The shipped file has exactly this block. While a mode is on, only its own keys
-are Mochi's. Every other key, including the ones bound outside the block, goes
-to the application as if Mochi were not there, so typing still types and
+The shipped file has exactly this block, with the way out in it so that it
+works in the mode too. While a mode is on, only its own keys are Mochi's.
+Every other key, including the ones bound outside the block, goes to the
+application as if Mochi were not there, so typing still types and
 `alt + h` is whatever the application makes of it. A command inside the block
-leaves the mode on, so `l` can be pressed as often as the window needs; a
-`mode` line inside it switches straight to the mode it names.
+leaves the mode on, so `l` can be pressed as often as the window needs, except
+`toggle-pause`, which goes back to `default`; a `mode` line inside it switches
+straight to the mode it names.
 
 The rules the parser holds a file to, each reported with its line number by
 `mochic check` and `mochic hotkeys`:
@@ -180,8 +195,9 @@ existed: there, `mode con` is the `cmd` command of that name, and
 `mochic check` says so when a line looks like a mode switch that lost its
 block. In a file that has modes, `cmd /c mode con` still reaches the builtin.
 
-Game mode, `mochic set-hotkeys disable` and every reload of the file go back
-to `default`, so none of them can leave the keyboard in a mode.
+A key bound to `toggle-pause`, game mode, `mochic set-hotkeys disable` and every
+reload of the file go back to `default`, so none of them can leave the keyboard
+in a mode.
 
 `mochic hotkeys` lists a block's keys with the mode in front, as in
 `resize: h`. Nothing on screen shows which mode is on; the log records every

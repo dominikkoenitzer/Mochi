@@ -90,6 +90,14 @@ jobs:
         run: |
           $flags = if ('${{ matrix.profile }}' -eq 'release') { '--release' } else { '' }
           cargo test --locked --workspace --all-features $flags
+      # The ignored tests that stand on their own: one times ten thousand
+      # layouts, one puts a bar on the desktop. Mochic's ignored ones are
+      # helpers that another test starts.
+      - name: Run the ones left out by default
+        shell: pwsh
+        run: |
+          $flags = if ('${{ matrix.profile }}' -eq 'release') { '--release' } else { '' }
+          cargo test --locked -p mochi-core -p mochi-render --lib $flags -- --ignored
       - name: No test windows left behind
         shell: pwsh
         run: |
@@ -132,7 +140,7 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Continue'
           Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:TEMP 'mochi-e2e/results.jsonl')
-          $output = cargo test --locked -p mochi --test e2e_testbed -- --test-threads 1 --nocapture 2>&1 | Out-String
+          $output = cargo test --locked -p mochi --test e2e_testbed -- --test-threads 1 --nocapture 2>&1 | Out-String -Width 4096
           $code = $LASTEXITCODE
           Write-Output $output
           $output | Out-File -FilePath e2e-output.txt -Encoding utf8
@@ -144,8 +152,14 @@ jobs:
           # requiring it is the difference between coverage and a badge.
           $ran = ([regex]::Matches($output, 'steps passed')).Count
           Write-Output "tests that really executed: $ran"
-          if ($ran -lt 25) {
-              throw "only $ran end-to-end tests executed; the rest skipped and reported as passed. $(
+          # Two tests need a runner that is an administrator. They say so by
+          # name when it is not, and only they may be missing.
+          $unelevated = @([regex]::Matches($output, 'not elevated, skipping\s+(an_elevated_(?:engine_)?window_is_left_alone_and_the_rest_tile_around_it)') |
+              ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+          $unelevated | ForEach-Object { Write-Output "skipped, the runner is not elevated: $_" }
+          $wanted = 38 - $unelevated.Count
+          if ($ran -lt $wanted) {
+              throw "only $ran of $wanted end-to-end tests executed; the rest skipped and reported as passed. $(
                   '')Check the runner has an interactive desktop."
           }
       # One line per step of every test that ran, from the results file the
@@ -379,6 +393,7 @@ jobs:
               INSTALL_BIN      = Join-Path $root 'bin'
               INSTALL_SETUP    = Join-Path $root 'Mochi-Setup.exe'
               INSTALL_SHORTCUT = Join-Path ([Environment]::GetFolderPath('Programs')) 'Mochi.lnk'
+              INSTALL_STOP_SHORTCUT = Join-Path ([Environment]::GetFolderPath('Programs')) 'Stop Mochi.lnk'
               USER_CONFIG      = Join-Path $env:USERPROFILE 'mochi.json'
               USER_HOTKEYS     = Join-Path $env:USERPROFILE '.config\mochi\hotkeys'
           }
@@ -522,6 +537,12 @@ jobs:
           if ($link.IconLocation -ne "$mochi,0") { throw "the Start menu entry shows the icon [$($link.IconLocation)], not $mochi,0" }
           if ($link.Description -cne 'Start Mochi') { throw "the Start menu entry is described as [$($link.Description)], not Start Mochi" }
           Write-Output "Start menu: $env:INSTALL_SHORTCUT starts mochic"
+          if (-not (Test-Path -LiteralPath $env:INSTALL_STOP_SHORTCUT -PathType Leaf)) { throw "the Start menu entry $env:INSTALL_STOP_SHORTCUT is missing" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:INSTALL_STOP_SHORTCUT)
+          if ($link.TargetPath -ne $conhost) { throw "the Start menu entry Stop Mochi runs [$($link.TargetPath)], not $conhost" }
+          if ($link.Arguments -cne "--headless `"$mochic`" stop") { throw "the Start menu entry Stop Mochi passes [$($link.Arguments)], not --headless `"$mochic`" stop" }
+          if ($link.Description -cne 'Stop Mochi') { throw "the Start menu entry Stop Mochi is described as [$($link.Description)], not Stop Mochi" }
+          Write-Output "Start menu: $env:INSTALL_STOP_SHORTCUT stops Mochi"
 
           # Apps & features: every value the setup writes, with its kind.
           $entryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mochi'
@@ -593,6 +614,132 @@ jobs:
           }
           Write-Output "a new cmd runs $mochic by name: $output"
 
+      # The decision install.ps1 takes before an uninstall, out of the script
+      # itself. The setup's own copy of the table is a unit test in plan.rs.
+      - name: Check what install.ps1 does about hidden windows
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $errors = $null
+          $script = [Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\scripts\install.ps1", [ref] $null, [ref] $errors)
+          if ($errors) { throw "install.ps1 does not parse: $errors" }
+          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep', 'Get-NotStartedStep', 'Test-HoldsOn'
+          $found = $script.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $node.Name }, $true)
+          if (@($found).Count -ne $wanted.Count) { throw "install.ps1 lacks one of $($wanted -join ', ')" }
+          foreach ($function in $found) { . ([scriptblock]::Create($function.Extent.Text)) }
+          $table = @(
+              @('no record or an empty one', $false, $true, 'entries', 0, 0, 'nothing'),
+              @('a damaged record', $false, $true, 'damaged', 0, 0, 'start'),
+              @('damaged and no Mochi', $false, $false, 'damaged', 0, 0, 'nothing'),
+              @('a hidden window', $false, $true, 'entries', 1, 1, 'start'),
+              @('a faded window', $false, $true, 'entries', 1, 0, 'start'),
+              @('Mochi runs', $true, $true, 'entries', 1, 1, 'nothing'),
+              @('a hidden window and no Mochi', $false, $false, 'entries', 1, 1, 'refuse'),
+              @('back already and no Mochi', $false, $false, 'entries', 1, 0, 'nothing')
+          )
+          foreach ($row in $table) {
+              $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -Hidden $row[5]
+              if ($step -ne $row[6]) { throw "$($row[0]): $step, expected $($row[6])" }
+          }
+          foreach ($row in @(@('entries', 1, 'refuse'), @('entries', 0, 'go on'), @('damaged', 0, 'unsure'))) {
+              $step = Get-NotStartedStep -State $row[0] -Hidden $row[1]
+              if ($step -ne $row[2]) { throw "no start, $($row[0]), $($row[1]) hidden: $step, expected $($row[2])" }
+          }
+          $lines = @(
+              @('"C:\Users\a b\bin\mochic.exe" mcp', $true),
+              @('C:\Mochi\mochic.exe mcp', $true),
+              @('mochic start', $false),
+              @('mochic subscribe mcp', $false),
+              @('"C:\tools\mcp mcp\mochic.exe" start', $false),
+              @('"C:\my mcp tools\mochic.exe" start', $false),
+              @('', $false),
+              @($null, $false)
+          )
+          foreach ($row in $lines) {
+              if ((Test-HoldsOn -CommandLines @($row[0])) -ne $row[1]) { throw "'$($row[0])' is judged wrong" }
+          }
+          if (Test-HoldsOn -CommandLines @()) { throw 'nobody runs and somebody holds on' }
+          $file = Join-Path $env:RUNNER_TEMP 'off-screen.json'
+          $one = '{ "hwnd": 1, "pid": 42, "class": "Editor", "behaviour": "Cloak", "faded": false }'
+          $two = '{ "hwnd": 2, "pid": 42, "class": "Editor", "behaviour": null, "faded": true }'
+          foreach ($case in @(@("[$one]", 1, 1), @("[$one, $two]", 2, 1), @('[]', 0, 0))) {
+              Set-Content -LiteralPath $file -Value $case[0] -Encoding ASCII
+              $record = Get-OffScreenRecord -Path $file
+              $off = @($record.Entries | Where-Object { $_.OffScreen })
+              if ($record.State -ne 'entries' -or @($record.Entries).Count -ne $case[1] -or $off.Count -ne $case[2]) { throw "misread $($case[0])" }
+          }
+          Set-Content -LiteralPath $file -Value '[{' -Encoding ASCII
+          if ((Get-OffScreenRecord -Path $file).State -ne 'damaged') { throw 'half a record is not seen as damaged' }
+          Remove-Item -LiteralPath $file
+          if ((Get-OffScreenRecord -Path $file).Entries.Count -ne 0) { throw 'a missing record has entries' }
+          $gone = [pscustomobject] @{ Hwnd = 0; ProcessId = 42; Class = 'Editor'; OffScreen = $true }
+          if ($null -ne (Get-RecordedWindow -Entry $gone)) { throw 'a window that is gone counts as living' }
+          Write-Output "$($table.Count) decisions and the record are read as expected"
+
+      # A program that keeps mochic mcp open: the uninstall says so and leaves
+      # everything as it is, the running Mochi included.
+      - name: An open mochic mcp stops the uninstall before it starts
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $mochic = Join-Path $env:INSTALL_BIN 'mochic.exe'
+          $info = [Diagnostics.ProcessStartInfo]::new($mochic, 'mcp')
+          $info.RedirectStandardInput = $true
+          $info.RedirectStandardOutput = $true
+          $server = [Diagnostics.Process]::Start($info)
+          $before = @(Get-Process mochi -ErrorAction SilentlyContinue).Count
+          $setup = Join-Path (Split-Path $env:INSTALL_BIN) 'Mochi-Setup.exe'
+          $info = [Diagnostics.ProcessStartInfo]::new($setup, '--uninstall --quiet')
+          $info.UseShellExecute = $true
+          $process = [Diagnostics.Process]::Start($info)
+          if (-not $process.WaitForExit(60000)) { throw 'the quiet uninstall was still running after a minute' }
+          $server.StandardInput.Close()
+          if (-not $server.WaitForExit(10000)) { $server.Kill() }
+          if ($process.ExitCode -eq 0) { throw 'the uninstall went on although mochic mcp was open' }
+          if (@(Get-Process mochi -ErrorAction SilentlyContinue).Count -ne $before) { throw 'the refused uninstall stopped Mochi' }
+          if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Mochi -ErrorAction SilentlyContinue)) { throw 'the refused uninstall removed the start at login' }
+          if (-not (Test-Path -LiteralPath $mochic)) { throw 'the refused uninstall removed mochic.exe' }
+          Write-Output 'refused, and nothing was changed'
+
+      # A crash with a window on a workspace out of view: the window is cloaked,
+      # and the uninstall below has to bring it back before Mochi goes.
+      - name: Leave a window hidden by a Mochi that was killed
+        if: env.DAEMON_STARTED == 'True'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'hidden-window.ps1'
+          Set-Content -LiteralPath $source -Value @'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object System.Windows.Forms.Form
+          $form.Text = 'Left hidden by Mochi'
+          $form.Add_Shown({ Set-Content -LiteralPath "$env:RUNNER_TEMP\hidden-window.txt" -Value $form.Handle.ToInt64() })
+          [System.Windows.Forms.Application]::Run($form)
+          '@
+          $info = [Diagnostics.ProcessStartInfo]::new('powershell.exe', "-NoProfile -ExecutionPolicy Bypass -File `"$source`"")
+          $info.UseShellExecute = $true
+          $process = [Diagnostics.Process]::Start($info)
+          "HIDDEN_WINDOW_PROCESS=$($process.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          function Wait-Until([string] $What, [scriptblock] $Check) {
+              for ($i = 0; $i -lt 100; $i++) { if (& $Check) { return }; Start-Sleep -Milliseconds 200 }
+              throw "$What did not happen within 20 seconds"
+          }
+          $number = "$env:RUNNER_TEMP\hidden-window.txt"
+          Wait-Until 'the test window' { (Test-Path -LiteralPath $number) -and (Get-Content -LiteralPath $number) }
+          $hwnd = [long] (Get-Content -LiteralPath $number)
+          $mochic = Join-Path $env:INSTALL_BIN 'mochic.exe'
+          Wait-Until 'managing the test window' { "$(& $mochic state)" -match "\b$hwnd\b" }
+          & $mochic focus-workspace 1
+          $record = Join-Path $env:LOCALAPPDATA 'mochi\off-screen.json'
+          Wait-Until 'hiding the test window' { (Test-Path -LiteralPath $record) -and ((Get-Content -LiteralPath $record -Raw) -match "\b$hwnd\b") }
+          Get-Process mochi | Stop-Process -Force
+          Wait-Until 'the end of Mochi' { -not (Get-Process mochi -ErrorAction SilentlyContinue) }
+          "HIDDEN_WINDOW=$hwnd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "window $hwnd is off screen and Mochi is dead"
+
       # Run exactly as Apps & features would: the QuietUninstallString from
       # the entry, which names the setup's copy in the install folder. That
       # copy cannot delete itself; a hidden cmd removes it and the folder a
@@ -607,7 +754,7 @@ jobs:
           if ("$command" -notmatch '^"([^"]+)"\s+(.+)$') { throw "cannot read the QuietUninstallString [$command]" }
           $exe, $arguments = $Matches[1], $Matches[2]
           if ($exe -ne $env:INSTALL_SETUP) { throw "the QuietUninstallString runs $exe, not the installed copy $env:INSTALL_SETUP" }
-          Write-Output "running $command (Mochi was running: $env:DAEMON_STARTED)"
+          Write-Output "running $command (the step before stopped Mochi)"
           $info = [Diagnostics.ProcessStartInfo]::new($exe, $arguments)
           $info.UseShellExecute = $true
           $process = [Diagnostics.Process]::Start($info)
@@ -623,6 +770,24 @@ jobs:
           while ((Test-Path -LiteralPath $env:INSTALL_ROOT) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
           Write-Output "the uninstall exited with 0"
 
+      - name: Check that the hidden window is back
+        if: env.HIDDEN_WINDOW != ''
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace Test -Name Native -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd);
+          [System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr hWnd, int attribute, out int value, int size);
+          '@
+          $handle = [IntPtr] [long] $env:HIDDEN_WINDOW
+          $cloaked = 0
+          $read = [Test.Native]::DwmGetWindowAttribute($handle, 14, [ref] $cloaked, 4)
+          $visible = [Test.Native]::IsWindowVisible($handle)
+          Stop-Process -Id $env:HIDDEN_WINDOW_PROCESS -Force
+          if ($read -ne 0 -or $cloaked -ne 0 -or -not $visible) { throw "the uninstall left the window hidden (visible: $visible, cloaked: $cloaked, read: $read)" }
+          Write-Output 'the window a dead Mochi had hidden is visible'
+
       - name: Check the uninstall
         shell: pwsh
         run: |
@@ -630,7 +795,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $bin = $env:INSTALL_BIN
           $left = @(
-              foreach ($path in (Join-Path $bin 'mochi.exe'), (Join-Path $bin 'mochic.exe'), $bin, $env:INSTALL_SETUP, $env:INSTALL_ROOT, $env:INSTALL_SHORTCUT) {
+              foreach ($path in (Join-Path $bin 'mochi.exe'), (Join-Path $bin 'mochic.exe'), $bin, $env:INSTALL_SETUP, $env:INSTALL_ROOT, $env:INSTALL_SHORTCUT, $env:INSTALL_STOP_SHORTCUT) {
                   if (Test-Path -LiteralPath $path) { $path }
               }
               $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
@@ -642,7 +807,7 @@ jobs:
               foreach ($process in @(Get-Process mochi, mochic -ErrorAction SilentlyContinue)) { "a running $($process.Name).exe (pid $($process.Id))" }
           )
           if ($left.Count -gt 0) { throw "the uninstall left behind: $($left -join '; ')" }
-          Write-Output 'files, PATH entry, Run value, Start menu entry, Apps & features entry and state key are gone, and no Mochi runs'
+          Write-Output 'files, PATH entry, Run value, Start menu entries, Apps & features entry and state key are gone, and no Mochi runs'
 
           # The rest of the user PATH is as it was, and of the same kind. The
           # one difference allowed is a trailing ';' the install appended to

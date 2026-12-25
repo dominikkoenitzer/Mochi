@@ -27,7 +27,7 @@
         & ([scriptblock]::Create((irm <url>))) -Uninstall
 
 .PARAMETER Version
-    Release tag to download, for example v0.1.33, or `latest` for the newest
+    Release tag to download, for example v0.1.34, or `latest` for the newest
     release. Without it the repository is built from source with cargo, or,
     when the script was downloaded on its own and has no checkout around it,
     the latest release is installed.
@@ -49,7 +49,7 @@
 
 .PARAMETER Uninstall
     Stop Mochi, remove its Run value, the MochiWatchdog task, the Start menu
-    shortcut, the binaries, the <InstallRoot>\bin directory Mochi created, and
+    shortcuts, the binaries, the <InstallRoot>\bin directory Mochi created, and
     the PATH entry unless -SkipPath is given. <InstallRoot> itself is left
     alone, it is a directory you named and it may be older than Mochi. In the
     default folder the copy of Mochi-Setup.exe and its Apps & features entry
@@ -59,7 +59,7 @@
     .\scripts\install.ps1
 
 .EXAMPLE
-    .\scripts\install.ps1 -Version v0.1.33
+    .\scripts\install.ps1 -Version v0.1.34
 
 .EXAMPLE
     .\scripts\install.ps1 -Version latest
@@ -318,7 +318,7 @@ function Resolve-ReleaseTag {
         $release = Invoke-RestMethod -Uri "$BaseUrl/latest" -UseBasicParsing
         return $release.tag_name
     } catch {
-        throw "could not find the latest Mochi release ($($_.Exception.Message)). Pass a tag such as -Version v0.1.33."
+        throw "could not find the latest Mochi release ($($_.Exception.Message)). Pass a tag such as -Version v0.1.34."
     }
 }
 
@@ -474,11 +474,12 @@ $RunValue = 'Mochi'
 $WatchdogTask = 'MochiWatchdog'
 
 function Get-ShortcutPath {
+    param([string] $Name = 'Mochi')
     $programs = [Environment]::GetFolderPath('Programs')
     if ([string]::IsNullOrWhiteSpace($programs)) {
         $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     }
-    return (Join-Path $programs 'Mochi.lnk')
+    return (Join-Path $programs "$Name.lnk")
 }
 
 # The same command scripts\autostart.ps1 -Enable writes, so that script reports
@@ -576,17 +577,22 @@ function Unregister-Autostart {
 # mochic.exe or powershell.exe directly would open a terminal window on every
 # click, because both are console programs.
 function New-StartMenuShortcut {
-    param([Parameter(Mandatory)][string] $Mochic)
-    $path = Get-ShortcutPath
+    param(
+        [Parameter(Mandatory)][string] $Mochic,
+        [string] $Name = 'Mochi',
+        [string] $Command = 'start',
+        [string] $Description = 'Start Mochi'
+    )
+    $path = Get-ShortcutPath -Name $Name
     if (-not $PSCmdlet.ShouldProcess($path, 'create shortcut')) { return }
     try {
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($path)
         $link.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
-        $link.Arguments = "--headless `"$Mochic`" start"
+        $link.Arguments = "--headless `"$Mochic`" $Command"
         $link.WorkingDirectory = Split-Path -Parent $Mochic
         $link.IconLocation = "$(Join-Path (Split-Path -Parent $Mochic) 'mochi.exe'),0"
-        $link.Description = 'Start Mochi'
+        $link.Description = $Description
         $link.Save()
         Write-Detail $path
     } catch {
@@ -595,9 +601,10 @@ function New-StartMenuShortcut {
 }
 
 function Remove-StartMenuShortcut {
-    $path = Get-ShortcutPath
+    param([string] $Name = 'Mochi')
+    $path = Get-ShortcutPath -Name $Name
     if (-not (Test-Path -LiteralPath $path)) {
-        Write-Detail 'no Start menu shortcut'
+        Write-Detail "no Start menu shortcut $Name"
         return
     }
     if ($PSCmdlet.ShouldProcess($path, 'remove')) {
@@ -616,7 +623,7 @@ function Test-Elevated {
 
 function Write-WayOut {
     Write-Detail 'Pause            turns tiling off and on (alt + f12 without a Pause key)'
-    Write-Detail 'alt + shift + e  stops Mochi and puts every window back'
+    Write-Detail 'alt + shift + e  stops Mochi and brings every window back on screen'
 }
 
 function Start-Mochi {
@@ -659,9 +666,35 @@ function Start-Mochi {
     }
 }
 
+# The processes of that name in this session. Another user's Mochi is theirs.
+function Get-OwnProcess {
+    param([Parameter(Mandatory)][string[]] $Name)
+    $session = (Get-Process -Id $PID).SessionId
+    Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
+}
+
+# A mochic mcp runs for as long as the program that started it, so its file can
+# be neither replaced nor removed. The rule is holds_on in crates/mochi-setup.
+# One whose command line cannot be read is waited for like any other.
+function Test-HoldsOn {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowNull()][AllowEmptyString()][string[]] $CommandLines)
+    foreach ($line in $CommandLines) {
+        if ("$line" -match '^\s*(?:"[^"]*"|[^"\s]\S*)\s+"?mcp"?(?:\s|$)') { return $true }
+    }
+    return $false
+}
+
+function Assert-MochicIsFree {
+    $session = (Get-Process -Id $PID).SessionId
+    $mochics = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'mochic.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+    if (Test-HoldsOn -CommandLines @($mochics | ForEach-Object { $_.CommandLine })) {
+        throw "Another program is using Mochi's mochic (it runs mochic mcp). Close that program first, then try again. Nothing was changed."
+    }
+}
+
 # Asked to stop, not killed: a stop puts back every window Mochi was hiding.
 function Stop-Mochi {
-    $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue)
+    $running = @(Get-OwnProcess -Name mochi)
     if ($running.Count -eq 0) {
         Write-Detail 'Mochi is not running'
         return
@@ -682,12 +715,19 @@ function Stop-Mochi {
     } finally {
         $ErrorActionPreference = $previous
     }
+    # A mochic that was talking to the daemon notices a moment later that it is
+    # gone, and holds its file until then.
     for ($i = 0; $i -lt 50; $i++) {
-        if (-not (Get-Process -Name mochi -ErrorAction SilentlyContinue)) {
+        if (-not (Get-OwnProcess -Name mochi, mochic)) {
             Write-Detail 'stopped, every window is back'
             return
         }
         Start-Sleep -Milliseconds 200
+    }
+    if (-not (Get-OwnProcess -Name mochi)) {
+        Start-Mochi -Mochic $mochic
+        $now = if (Get-OwnProcess -Name mochi) { 'Mochi runs again.' } else { 'Mochi is stopped now, open it from the Start menu.' }
+        throw "Something still uses mochic. Close it, then run this again. $now"
     }
     throw 'Mochi did not stop within 10 seconds. Press alt + shift + e, then run this again.'
 }
@@ -790,6 +830,7 @@ function Unlock-Install {
 
 function Install-Mochi {
     Lock-Install
+    Assert-MochicIsFree
     if ($Version) {
         Save-ReleaseAsset -Tag $Version
     } elseif (-not (Find-RepoRoot)) {
@@ -930,6 +971,7 @@ function Install-Mochi {
     }
     Write-Step 'Start menu shortcut'
     New-StartMenuShortcut -Mochic $mochic
+    New-StartMenuShortcut -Mochic $mochic -Name 'Stop Mochi' -Command 'stop' -Description 'Stop Mochi'
 
     Write-Step 'done'
     Write-Detail "binaries   $BinDir"
@@ -956,7 +998,174 @@ function Install-Mochi {
     }
 }
 
+# The windows a Mochi that is gone had taken off screen, read from the record
+# it keeps (recover.rs in crates/mochi). State is entries, or damaged for a
+# file that is no record.
+function Get-OffScreenRecord {
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @{ State = 'entries'; Entries = @() } }
+    try {
+        # Not from the pipeline: Windows PowerShell 5.1 hands an array on as one object.
+        $parsed = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)
+    } catch {
+        return @{ State = 'damaged'; Entries = @() }
+    }
+    if ($null -eq $parsed) { return @{ State = 'entries'; Entries = @() } }
+    $entries = @(
+        foreach ($entry in @($parsed)) {
+            $names = @($entry.PSObject.Properties.Name)
+            if ($names -notcontains 'hwnd') { continue }
+            [pscustomobject] @{
+                Hwnd      = [long] $entry.hwnd
+                ProcessId = $(if ($names -contains 'pid') { [long] $entry.pid } else { 0 })
+                Class     = $(if ($names -contains 'class') { "$($entry.class)" } else { '' })
+                OffScreen = ($names -contains 'behaviour') -and ($null -ne $entry.behaviour)
+            }
+        }
+    )
+    return @{ State = 'entries'; Entries = $entries }
+}
+
+# The window an entry names, or nothing when it is gone or the number belongs
+# to another window now. The rule is is_recorded in crates/mochi-setup.
+function Get-RecordedWindow {
+    param([Parameter(Mandatory)] $Entry)
+    if (-not ([System.Management.Automation.PSTypeName]'Mochi.Windows').Type) {
+        Add-Type -Namespace 'Mochi' -Name 'Windows' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindow(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsIconic(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint processId);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetClassName(System.IntPtr hWnd, System.Text.StringBuilder text, int count);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetWindowText(System.IntPtr hWnd, System.Text.StringBuilder text, int count);
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+public static extern int DwmGetWindowAttribute(System.IntPtr hWnd, int attribute, out int value, int size);
+'@
+    }
+    $handle = [IntPtr] $Entry.Hwnd
+    if (-not [Mochi.Windows]::IsWindow($handle)) { return }
+    $owner = [uint32] 0
+    [void] [Mochi.Windows]::GetWindowThreadProcessId($handle, [ref] $owner)
+    $text = New-Object System.Text.StringBuilder 512
+    [void] [Mochi.Windows]::GetClassName($handle, $text, $text.Capacity)
+    $class = $text.ToString()
+    $anonymous = ($Entry.ProcessId -eq 0) -and ($Entry.Class -eq '')
+    $same = ($Entry.Class -ceq $class) -and (($Entry.ProcessId -eq $owner) -or ($class -ceq 'ApplicationFrameWindow'))
+    if (-not ($anonymous -or $same)) { return }
+    [void] $text.Clear()
+    [void] [Mochi.Windows]::GetWindowText($handle, $text, $text.Capacity)
+    $cloaked = 0
+    # DWMWA_CLOAKED
+    $read = [Mochi.Windows]::DwmGetWindowAttribute($handle, 14, [ref] $cloaked, 4)
+    [pscustomobject] @{
+        Title  = $(if ($text.ToString().Trim()) { $text.ToString().Trim() } else { 'a window without a title' })
+        Hidden = (-not [Mochi.Windows]::IsWindowVisible($handle)) -or [Mochi.Windows]::IsIconic($handle) -or (($read -eq 0) -and ($cloaked -ne 0))
+    }
+}
+
+# What has to happen before an uninstall touches anything: nothing, start or
+# refuse. The same table as give_back in crates/mochi-setup, and the install
+# job of ci.yml goes through it.
+function Get-GiveBackStep {
+    param(
+        [Parameter(Mandatory)][bool] $Running,
+        [Parameter(Mandatory)][bool] $Installed,
+        [Parameter(Mandatory)][string] $State,
+        # How many recorded windows live, and how many of those Mochi took off
+        # screen are hidden right now.
+        [Parameter(Mandatory)][int] $Living,
+        [Parameter(Mandatory)][int] $Hidden
+    )
+    if ($Running) { return 'nothing' }
+    if ($Installed -and (($State -eq 'damaged') -or ($Living -gt 0))) { return 'start' }
+    if ($Hidden -gt 0) { return 'refuse' }
+    return 'nothing'
+}
+
+# What to do when that start fails: go on, go on and say that nobody knows, or
+# refuse. The same table as not_started in crates/mochi-setup.
+function Get-NotStartedStep {
+    param(
+        [Parameter(Mandatory)][string] $State,
+        [Parameter(Mandatory)][int] $Hidden
+    )
+    if ($Hidden -gt 0) { return 'refuse' }
+    if ($State -eq 'damaged') { return 'unsure' }
+    return 'go on'
+}
+
+# The recorded windows Mochi took off screen that are hidden right now.
+function Get-StillHidden {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries)
+    foreach ($entry in $Entries) {
+        if (-not $entry.OffScreen) { continue }
+        $window = Get-RecordedWindow -Entry $entry
+        if (($null -ne $window) -and $window.Hidden) { $window }
+    }
+}
+
+# Has the windows a dead Mochi left hidden brought back, by starting Mochi:
+# nothing else can undo a cloak. The stop that ends it is Stop-Mochi. Throws
+# when nothing may be removed.
+function Restore-HiddenWindows {
+    $path = Join-Path $env:LOCALAPPDATA 'mochi\off-screen.json'
+    $stillHidden = 'Some windows are still hidden, and starting Mochi brings them back.'
+    $record = Get-OffScreenRecord -Path $path
+    $living = @($record.Entries | Where-Object { $null -ne (Get-RecordedWindow -Entry $_) })
+    $hidden = @(Get-StillHidden -Entries $living)
+    $mochic = Join-Path $BinDir 'mochic.exe'
+    $installed = (Test-Path -LiteralPath $mochic) -and (Test-Path -LiteralPath (Join-Path $BinDir 'mochi.exe'))
+    $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue).Count -gt 0
+    $step = Get-GiveBackStep -Running $running -Installed $installed -State $record.State -Living $living.Count -Hidden $hidden.Count
+    if ($step -eq 'nothing') { return }
+    if ($step -eq 'refuse') { throw $stillHidden }
+
+    Write-Step 'bringing hidden windows back'
+    if (-not $PSCmdlet.ShouldProcess('Mochi', 'start it, so that it brings hidden windows back')) { return }
+    Start-Mochi -Mochic $mochic
+    $answered = $false
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($i = 0; $i -lt 50; $i++) {
+            & $mochic state 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $answered = $true; break }
+            Start-Sleep -Milliseconds 200
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    Stop-Mochi
+    if (-not $answered) {
+        $hidden = @(Get-StillHidden -Entries $living)
+        $next = Get-NotStartedStep -State $record.State -Hidden $hidden.Count
+        if ($next -eq 'refuse') { throw 'Mochi did not start, and it has to give windows back before it can be removed.' }
+        $leftHidden.Unsure = $next -eq 'unsure'
+        return
+    }
+
+    # A window whose program was slow to answer comes back a moment later.
+    for ($i = 0; $i -lt 10; $i++) {
+        $owed = @(Get-StillHidden -Entries (Get-OffScreenRecord -Path $path).Entries)
+        if ($owed.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($owed.Count -gt 0) { throw $stillHidden }
+    $leftHidden.Titles = @(Get-StillHidden -Entries $living | ForEach-Object { $_.Title })
+}
+
 function Uninstall-Mochi {
+    Assert-MochicIsFree
+    # Before anything is touched, so that a refusal leaves Mochi as it was.
+    $leftHidden = @{ Titles = @(); Unsure = $false }
+    Restore-HiddenWindows
+
     # First, while mochic is still there to ask, and before the files go: a
     # running mochi.exe cannot be deleted.
     Write-Step 'stopping Mochi'
@@ -967,6 +1176,7 @@ function Uninstall-Mochi {
 
     Write-Step 'Start menu shortcut'
     Remove-StartMenuShortcut
+    Remove-StartMenuShortcut -Name 'Stop Mochi'
 
     Write-Step "removing binaries from $BinDir"
     foreach ($binary in $Binaries) {
@@ -1013,6 +1223,12 @@ function Uninstall-Mochi {
     Write-Detail "config     $ConfigPath"
     Write-Detail "hotkeys    $(Get-HotkeyPath)"
     Write-Detail "log        $LogPath"
+    if ($leftHidden.Titles.Count -gt 0) {
+        Write-Step "still hidden, bring it back from the taskbar: $($leftHidden.Titles -join ', ')"
+    }
+    if ($leftHidden.Unsure) {
+        Write-Step 'Mochi did not start and its list of hidden windows is damaged, so a window may still be hidden'
+    }
 }
 
 if ($Uninstall) {

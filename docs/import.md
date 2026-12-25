@@ -46,7 +46,7 @@ cd Mochi
 
 This builds the release binaries, copies `mochi.exe` and `mochic.exe` to
 `%LOCALAPPDATA%\Programs\Mochi\bin`, puts that folder on the user PATH and adds
-a Start menu shortcut. Open a new shell afterwards so the PATH is picked up.
+two Start menu shortcuts. Open a new shell afterwards so the PATH is picked up.
 
 To install the latest release instead of building it, without a checkout:
 
@@ -182,7 +182,7 @@ or without a checkout:
 ```
 
 That stops Mochi and removes the `Mochi` Run value, the `MochiWatchdog` task,
-the Start menu shortcut, the binaries and the PATH entry. The Run value only
+the Start menu shortcuts, the binaries and the PATH entry. The Run value only
 goes when it runs `mochic`, so one of that name that starts something else is
 left alone. `mochi.json`, the hotkey file and the log stay until they are
 deleted by hand. Nothing that belongs to your old setup is touched by the

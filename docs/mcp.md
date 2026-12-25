@@ -31,7 +31,8 @@ when Mochi was installed does not see the new PATH, the same way an open
 terminal does not.
 
 The server starts whether Mochi is running or not, and runs until the client
-goes away. Stdout carries only the protocol. Everything else the server has to
+goes away. Close the client before you update or remove Mochi, because the setup
+cannot replace a `mochic.exe` that is in use. Stdout carries only the protocol. Everything else the server has to
 say goes to stderr.
 
 ## What it can and cannot do

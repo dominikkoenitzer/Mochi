@@ -393,3 +393,32 @@ fn a_window_without_a_minimum_takes_every_size_it_is_given() {
         );
     }
 }
+
+/// Mochi takes a window that opened maximized to its tile with this call when
+/// another window has the keyboard.
+#[test]
+fn a_window_that_opens_maximized_leaves_it_without_taking_the_keyboard() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_SHOWNOACTIVATE, ShowWindow};
+
+    if !desktop_available() {
+        return;
+    }
+    let beside = TestWindows::spawn(1, 0).expect("the window with the keyboard");
+    let front = beside.handles()[0];
+    let batch = TestWindows::spawn_with(&SpawnOptions {
+        maximized: true,
+        ..SpawnOptions::new(1, 0)
+    })
+    .expect("one maximized test window");
+    let window = batch.handles()[0];
+    let hwnd = HWND(window as isize as *mut std::ffi::c_void);
+    let zoomed = || unsafe { IsZoomed(hwnd) }.as_bool();
+    assert!(wait_until(zoomed), "it did not open maximized");
+
+    mochi_testbed::bring_to_front(front, DEADLINE).expect("the other window in front");
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    assert!(wait_until(|| !zoomed()), "it stayed maximized");
+    // Not that `front` still has it: the other tests open windows as well.
+    assert_ne!(mochi_testbed::foreground_window(), window);
+}

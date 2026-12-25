@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_LONG_PTR_INDEX, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTEXT, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -154,6 +154,8 @@ pub struct SpawnOptions {
     /// to `ShowWindow(SW_HIDE)`, so the path a real application actually takes
     /// when a workspace is switched has no coverage at all.
     pub taskbar: bool,
+    /// Open the windows maximized, without activating them.
+    pub maximized: bool,
 }
 
 impl Default for SpawnOptions {
@@ -171,6 +173,7 @@ impl Default for SpawnOptions {
             menu_bar: false,
             engine_class: false,
             taskbar: false,
+            maximized: false,
         }
     }
 }
@@ -264,6 +267,7 @@ impl TestWindows {
                 menu_bar: options.menu_bar,
                 engine_class: options.engine_class,
                 taskbar: options.taskbar,
+                maximized: options.maximized,
             };
 
             let (tx, rx) = mpsc::channel::<std::result::Result<i64, String>>();
@@ -492,6 +496,7 @@ struct WindowSpec {
     menu_bar: bool,
     engine_class: bool,
     taskbar: bool,
+    maximized: bool,
 }
 
 /// Per-window state, owned by the window: created before `CreateWindowExW`,
@@ -706,7 +711,11 @@ unsafe fn create_window(spec: &WindowSpec) -> Result<HWND> {
             // A normal frame, so DWM draws the Windows 11 caption, the rounded
             // corners and the invisible resize border that tiling has to
             // compensate for.
-            WS_OVERLAPPEDWINDOW,
+            if spec.maximized {
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE
+            } else {
+                WS_OVERLAPPEDWINDOW
+            },
             rect.left,
             rect.top,
             // A window that defends a minimum is not created below it; one

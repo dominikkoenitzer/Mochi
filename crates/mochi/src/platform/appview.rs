@@ -103,18 +103,19 @@ fn connect() -> Result<IApplicationViewCollection> {
 }
 
 fn with_collection<T>(
-    f: impl FnOnce(&IApplicationViewCollection) -> Result<T, ViewCloakError>,
+    f: impl Fn(&IApplicationViewCollection) -> Result<T, ViewCloakError>,
 ) -> Result<T, ViewCloakError> {
     COLLECTION.with(|slot| {
-        let collection = match slot.borrow().as_ref() {
-            Some(c) => c.clone(),
-            None => connect().map_err(ViewCloakError::Shell)?,
-        };
-        let result = f(&collection);
-        match &result {
-            Err(ViewCloakError::Shell(_)) => *slot.borrow_mut() = None,
-            _ => *slot.borrow_mut() = Some(collection),
-        }
+        // Taken out for the call: a call into the shell can pump messages, and
+        // one of them can lead back here.
+        let mut kept = slot.borrow_mut().take();
+        let result = super::on_connection(
+            &mut kept,
+            || connect().map_err(ViewCloakError::Shell),
+            f,
+            |e| matches!(e, ViewCloakError::Shell(_)),
+        );
+        *slot.borrow_mut() = kept;
         result
     })
 }

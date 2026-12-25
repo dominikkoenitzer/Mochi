@@ -245,6 +245,7 @@ mod imp {
                 // visible to any other window manager on the desktop, so only
                 // a test that knows the desktop is its own asks for it.
                 taskbar: false,
+                maximized: false,
             }),
             Command::List => {
                 print(&json!(mochi_testbed::list_windows()?));

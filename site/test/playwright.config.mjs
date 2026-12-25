@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 const PORT = 4173;
 
-// The four sizes of the screenshot sheet, plus 360 px for the smallest phones in use.
+// Phones, a tablet and two desks.
 const SIZES = [
   { name: "390", use: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: true } },
   { name: "360", use: { viewport: { width: 360, height: 780 }, deviceScaleFactor: 3, hasTouch: true } },
@@ -11,21 +11,14 @@ const SIZES = [
   { name: "2560", use: { viewport: { width: 2560, height: 1440 }, deviceScaleFactor: 1 } },
 ];
 const ENGINES = ["chromium", "firefox", "webkit"];
-const TEST_TIMEOUT = 60_000;
 
 export default defineConfig({
   testDir: ".",
   testMatch: "*.spec.mjs",
-  snapshotPathTemplate: "snapshots/{arg}-{projectName}-{platform}{ext}",
-  timeout: TEST_TIMEOUT,
+  timeout: 60_000,
   forbidOnly: !!process.env.CI,
   workers: process.env.CI ? 4 : 2,
   reporter: process.env.CI ? [["list"], ["html", { outputFolder: "report", open: "never" }]] : [["list"]],
-  expect: {
-    // A first screenshot needs two matching captures, and the slowest engine on a CI runner takes longer than the
-    // five second default for a tall phone page, so a screenshot may use the whole test's time.
-    toHaveScreenshot: { animations: "disabled", scale: "css", maxDiffPixelRatio: 0.01, timeout: TEST_TIMEOUT },
-  },
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,
     reducedMotion: "reduce",

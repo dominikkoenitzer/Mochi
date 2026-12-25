@@ -633,8 +633,12 @@ impl State {
         // layout gives it. `float_window` has always restored it here; this
         // path is the one a key is bound to and did not.
         let maximized = target.maximized_window().map(|window| window.id);
-        target.toggle_float();
+        let toggled = target.focused_window_id();
+        let floats = target.toggle_float();
         let id = target.focused_window_id();
+        if let Some(toggled) = toggled {
+            self.floats_by_hand.insert(toggled, floats);
+        }
         let mut changes = self.retiled(monitor, workspace);
         if let Some(maximized) = maximized
             && !self.workspace(monitor, workspace)?.is_maximized()
@@ -644,6 +648,18 @@ impl State {
         changes.merge(self.focus_changes(id));
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
+    }
+
+    /// Whether the user tiled this window by hand, which no float rule undoes.
+    #[must_use]
+    pub fn is_tiled_by_hand(&self, id: WindowId) -> bool {
+        self.floats_by_hand.get(&id) == Some(&false)
+    }
+
+    /// Drops what the user chose for a window that is gone: its handle can be
+    /// given to another one.
+    pub fn forget_choice(&mut self, id: WindowId) {
+        self.floats_by_hand.remove(&id);
     }
 
     /// Blows the focused container up to fill the workspace, or puts it back.
@@ -1401,6 +1417,7 @@ impl State {
         let before = self.visible_window_ids();
         let stack_it = self.window_container_behaviour == WindowContainerBehaviour::Append;
         let float_override = self.float_override;
+        let by_hand = self.floats_by_hand.get(&window.id).copied();
         let in_view = self
             .monitors()
             .get(monitor)
@@ -1408,7 +1425,8 @@ impl State {
 
         let target = self.workspace_mut(monitor, workspace)?;
         let id = window.id;
-        let floats = decision == RuleDecision::Float || float_override || target.float_override;
+        let floats = by_hand
+            .unwrap_or(decision == RuleDecision::Float || float_override || target.float_override);
         // A window opened on the workspace in front of the user has to be seen.
         // With a window maximized there it would go into the layout underneath
         // and be taken off screen the moment it appeared, which looks exactly
@@ -1514,6 +1532,51 @@ impl State {
         }
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
+    }
+
+    /// Files a floating window under the workspace in view on another monitor.
+    ///
+    /// For a window that already went there by itself: it keeps its place and
+    /// size, so nothing has to be moved or laid out. With `focus` the model's
+    /// focus goes with it, without it every focus stays where it was.
+    ///
+    /// Returns false when there was nothing to do: paused, not floating, or on
+    /// that monitor already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn refile_floating(&mut self, id: WindowId, to: usize, focus: bool) -> Result<bool> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        let floats = self
+            .workspace(from, workspace)?
+            .floating_windows()
+            .position(|window| window.id == id)
+            .is_some();
+        if self.is_paused || from == to || !floats {
+            return Ok(false);
+        }
+        self.workspace(to, target)?;
+        let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
+            return Ok(false);
+        };
+        let destination = self.workspace_mut(to, target)?;
+        if focus {
+            destination.add_floating_window(window);
+            self.monitors_mut().focus(to);
+        } else if destination.focused_window_id().is_none() {
+            // Alone there, it is what the keys find when they go to that screen.
+            destination.add_floating_window(window);
+        } else {
+            destination.floating_windows_mut().push(window);
+        }
+        Ok(true)
     }
 
     /// Drops a tiled window at a point on the virtual desktop.
@@ -2050,6 +2113,29 @@ mod tests {
         let changes = state.unstack().unwrap();
         assert_eq!(state.workspace(0, 0).unwrap().containers().len(), 2);
         assert!(changes.show.contains(&WindowId(2)));
+    }
+
+    #[test]
+    fn up_and_down_move_the_edge_they_name() {
+        for flipped in [false, true] {
+            for direction in [Direction::Up, Direction::Down] {
+                let mut state = with_windows(3);
+                state.change_layout(Layout::Rows).unwrap();
+                if flipped {
+                    state.flip_layout(Axis::Vertical).unwrap();
+                }
+                state.focus_window(WindowId(2)).unwrap();
+                let before = state.rect_for_window(WindowId(2)).unwrap();
+                state.resize_edge(direction, Sizing::Increase).unwrap();
+                let after = state.rect_for_window(WindowId(2)).unwrap();
+                let moved = (before.top - after.top, after.bottom - before.bottom);
+                let what = format!("{direction:?}, flipped {flipped}: {before:?} -> {after:?}");
+                match direction {
+                    Direction::Up => assert!(moved.0 > 0 && moved.1 == 0, "{what}"),
+                    _ => assert!(moved.0 == 0 && moved.1 > 0, "{what}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -3713,5 +3799,41 @@ mod tests {
             Some(WindowId(1)),
             "the daemon would cloak the window and then type into it: {changes:?}"
         );
+    }
+
+    #[test]
+    fn a_floating_window_is_refiled_under_the_workspace_in_view() {
+        let mut state = with_windows(2);
+        state.float_window(WindowId(1)).unwrap();
+        state.monitors_mut().get_mut(1).unwrap().focus_workspace(3);
+        assert!(state.refile_floating(WindowId(1), 1, true).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((1, 3)));
+        assert_eq!(focused(&state), Some(WindowId(1)));
+        assert_eq!(
+            state.workspace(0, 0).unwrap().focused_window_id(),
+            Some(WindowId(2))
+        );
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+    }
+
+    #[test]
+    fn refiling_without_the_focus_moves_no_focus() {
+        let mut state = with_windows(3);
+        state.float_window(WindowId(1)).unwrap();
+        state.focus_window(WindowId(2)).unwrap();
+        assert!(state.refile_floating(WindowId(1), 1, false).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((1, 0)));
+        assert_eq!(focused(&state), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn only_a_floating_window_is_refiled_and_never_while_paused() {
+        let mut state = with_windows(2);
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+        state.float_window(WindowId(1)).unwrap();
+        assert!(state.refile_floating(WindowId(1), 7, true).is_err());
+        state.is_paused = true;
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((0, 0)));
     }
 }

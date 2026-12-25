@@ -369,6 +369,9 @@ enum Command {
     Stop,
 }
 
+/// How long the last frame may take before its thread is left behind.
+const LAST_FRAME: Duration = Duration::from_millis(500);
+
 /// The thread behind the handle, so that dropping the last [`Animator`] stops
 /// the timer.
 struct Inner {
@@ -390,6 +393,16 @@ impl Drop for Inner {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = sender.send(Command::Stop);
+            }
+            // A frame waits on the programs it moves, and one of them can have
+            // frozen since. The windows still have to be given back.
+            let since = Instant::now();
+            while !handle.is_finished() {
+                if since.elapsed() > LAST_FRAME {
+                    tracing::warn!("the animation thread waits on a program that does not answer");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
             if handle.join().is_err() {
                 tracing::warn!("the animation thread panicked");
@@ -1144,5 +1157,34 @@ mod tests {
         // Drain whatever was already in flight, then expect silence.
         while rx.recv_timeout(Duration::from_millis(120)).is_ok() {}
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_frame_that_never_ends_does_not_hold_up_the_way_out() {
+        let (stuck, release) = std::sync::mpsc::channel::<()>();
+        let (entered, is_in) = std::sync::mpsc::channel();
+        let release = Mutex::new(release);
+        let animator = Animator::new(move |_: &[FrameUpdate]| {
+            let _ = entered.send(());
+            let _ = release.lock().unwrap().recv();
+        })
+        .unwrap();
+        let there = Rect::new(0, 0, 10, 10);
+        animator
+            .animate(vec![AnimationConfig::default().job(
+                WindowHandle(1),
+                there,
+                there,
+            )])
+            .unwrap();
+        is_in.recv().unwrap();
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(animator);
+            let _ = done.send(());
+        });
+        let left = is_done.recv_timeout(Duration::from_secs(5));
+        drop(stuck);
+        assert!(left.is_ok(), "the stop waited for a frozen window");
     }
 }

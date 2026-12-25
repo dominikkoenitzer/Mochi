@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, LPARAM,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LPARAM,
+    UNICODE_STRING, WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -27,7 +28,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CLOSE_BUTTON, TaskDialogIndirect,
@@ -36,8 +38,9 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, IDCANCEL, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MessageBoxW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, HWND_BROADCAST, IDCANCEL, IDOK,
+    IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL,
+    MessageBoxW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
 
@@ -172,19 +175,33 @@ pub fn any_mochi_running() -> bool {
 }
 
 fn running(names: &[&str]) -> bool {
+    !processes(names).is_empty()
+}
+
+/// The command line of every mochic.exe in this logon session, None for one
+/// that cannot be read.
+pub fn mochic_command_lines() -> Vec<Option<String>> {
+    processes(&["mochic.exe"])
+        .into_iter()
+        .map(command_line)
+        .collect()
+}
+
+/// The processes of this logon session with one of these file names.
+fn processes(names: &[&str]) -> Vec<u32> {
+    let mut found = Vec::new();
     unsafe {
         let mut session = 0;
         if ProcessIdToSessionId(GetCurrentProcessId(), &mut session).is_err() {
-            return false;
+            return found;
         }
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
+            return found;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = false;
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
             let len = entry
@@ -198,14 +215,103 @@ fn running(names: &[&str]) -> bool {
                 if ProcessIdToSessionId(entry.th32ProcessID, &mut theirs).is_ok()
                     && theirs == session
                 {
-                    found = true;
-                    break;
+                    found.push(entry.th32ProcessID);
                 }
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
-        found
+    }
+    found
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: i32,
+        information: *mut c_void,
+        length: u32,
+        written: *mut u32,
+    ) -> i32;
+}
+
+/// The command line a process was started with.
+fn command_line(pid: u32) -> Option<String> {
+    /// `ProcessCommandLineInformation`: a `UNICODE_STRING` and its text in one
+    /// buffer, readable with the least right there is.
+    const COMMAND_LINE: i32 = 60;
+    // SAFETY: the buffer is aligned for a pointer and its size is handed over;
+    // the string the call describes lies inside it, checked before the read.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // Room for the longest command line, 32767 characters.
+        let mut buffer = vec![0u64; 8 * 1024 + 16];
+        let bytes = (buffer.len() * size_of::<u64>()) as u32;
+        let mut written = 0;
+        let status = NtQueryInformationProcess(
+            process,
+            COMMAND_LINE,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &raw mut written,
+        );
+        let _ = CloseHandle(process);
+        if status < 0 {
+            return None;
+        }
+        let header = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        let (start, length) = (header.Buffer.0 as usize, usize::from(header.Length));
+        let from = buffer.as_ptr() as usize;
+        if start < from || start + length > from + bytes as usize {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(header.Buffer.0.cast_const(), length / 2);
+        Some(String::from_utf16_lossy(text))
+    }
+}
+
+/// What tells a living window from another one with the same number.
+pub struct Window {
+    pub pid: u32,
+    pub class: String,
+    pub title: String,
+    /// Not visible, cloaked or minimized.
+    pub hidden: bool,
+}
+
+/// Reads a window, or None when there is none with this number.
+pub fn window(hwnd: isize) -> Option<Window> {
+    let handle = HWND(hwnd as *mut c_void);
+    // SAFETY: plain reads that tolerate any handle, into buffers of their own.
+    unsafe {
+        if !IsWindow(Some(handle)).as_bool() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(handle, Some(&raw mut pid));
+        let mut class = [0u16; 257];
+        let class_length = GetClassNameW(handle, &mut class);
+        let mut title = [0u16; 512];
+        let title_length = GetWindowTextW(handle, &mut title);
+        let mut cloaked = 0u32;
+        let read = DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let text = |buffer: &[u16], length: i32| {
+            String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
+        };
+        Some(Window {
+            pid,
+            class: text(&class, class_length),
+            title: text(&title, title_length),
+            hidden: !IsWindowVisible(handle).as_bool()
+                || IsIconic(handle).as_bool()
+                || (read.is_ok() && cloaked != 0),
+        })
     }
 }
 
@@ -467,10 +573,15 @@ pub fn announce_environment_change() {
     }
 }
 
-/// The Start menu entry. It runs mochic through a headless console host:
+/// A Start menu entry. It runs mochic through a headless console host:
 /// a shortcut to mochic.exe itself would open a terminal window on every
 /// click, because mochic is a console program.
-pub fn create_shortcut(path: &Path, mochic: &Path, icon: &Path) -> Result<(), String> {
+pub fn create_shortcut(
+    shortcut: &crate::plan::Shortcut,
+    mochic: &Path,
+    icon: &Path,
+) -> Result<(), String> {
+    let path = shortcut.path.as_path();
     let fail = |e: windows_core::Error| {
         crate::plan::could_not(&format!("create {}", path.display()), &e.message())
     };
@@ -481,18 +592,15 @@ pub fn create_shortcut(path: &Path, mochic: &Path, icon: &Path) -> Result<(), St
         let host = system32().join("conhost.exe");
         link.SetPath(&HSTRING::from(host.as_os_str()))
             .map_err(fail)?;
-        link.SetArguments(&HSTRING::from(format!(
-            "--headless \"{}\" start",
-            mochic.display()
-        )))
-        .map_err(fail)?;
+        link.SetArguments(&HSTRING::from(shortcut.arguments.as_str()))
+            .map_err(fail)?;
         if let Some(dir) = mochic.parent() {
             link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))
                 .map_err(fail)?;
         }
         link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)
             .map_err(fail)?;
-        link.SetDescription(&HSTRING::from("Start Mochi"))
+        link.SetDescription(&HSTRING::from(shortcut.description))
             .map_err(fail)?;
         let file: IPersistFile = link.cast().map_err(fail)?;
         if let Some(dir) = path.parent() {
@@ -545,12 +653,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file"), b"").unwrap();
         let folder = dir.join("file").join("Programs");
-        let message = create_shortcut(
-            &folder.join("Mochi.lnk"),
-            &dir.join("mochic.exe"),
-            &dir.join("mochi.exe"),
-        )
-        .unwrap_err();
+        let shortcut = crate::plan::Shortcut {
+            path: folder.join("Mochi.lnk"),
+            arguments: "start".into(),
+            description: "Start Mochi",
+        };
+        let message = create_shortcut(&shortcut, &dir.join("mochic.exe"), &dir.join("mochi.exe"))
+            .unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         let start = format!("Could not create {}. ", folder.display());
         assert!(message.starts_with(&start), "{message}");

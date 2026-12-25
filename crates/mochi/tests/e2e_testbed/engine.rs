@@ -92,6 +92,7 @@ fn a_move_does_not_wait_for_a_busy_engine_window() {
          and can land in the middle of a minimize"
     );
     wait_for(STALL + STEP, || at_target(hwnd)).expect("the posted move never landed");
+    ran_to_the_end();
 }
 
 #[test]
@@ -120,6 +121,7 @@ fn a_state_change_does_not_wait_for_a_busy_engine_window() {
         wait_for(STALL + STEP, || is_iconic(hwnd) == iconic)
             .unwrap_or_else(|_| panic!("{state:?} never landed"));
     }
+    ran_to_the_end();
 }
 
 /// Hiding and showing are no transition Windows carries a child through, and a
@@ -143,6 +145,7 @@ fn hiding_and_showing_an_engine_window_have_landed_when_the_call_returns() {
             "{state:?} had not landed when the call returned"
         );
     }
+    ran_to_the_end();
 }
 
 /// The two calls of a redraw, on a maximized window.
@@ -169,6 +172,7 @@ fn a_redraw_keeps_a_maximized_engine_window_maximized() {
             .unwrap_or_else(|_| panic!("{state:?} never landed"));
     }
     assert!(zoomed(), "the redraw took the window out of maximized");
+    ran_to_the_end();
 }
 
 /// What a restored window goes through in one go when it comes back to its
@@ -218,6 +222,7 @@ fn a_restore_a_move_and_the_keyboard_land_in_order() {
     });
     wait_for(STEP, || mochi_testbed::foreground_window() == hwnd)
         .expect("the window did not get the keyboard");
+    ran_to_the_end();
 }
 
 /// Everything else still moves the way it always has, because the layout
@@ -244,6 +249,7 @@ fn an_ordinary_window_has_moved_when_the_call_returns() {
         mochi_testbed::frame_bounds(ordinary)
     );
     wait_for(STEP, || at_target(engine)).expect("the posted half of the batch never landed");
+    ran_to_the_end();
 }
 
 /// The redraw after a display change must not move the keyboard, not even for
@@ -284,22 +290,28 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         ],
     );
     let log = daemon.log();
-    let keyboard = TestWindows::spawn_with(&SpawnOptions::new(1, 0))
-        .expect("could not spawn the window that holds the keyboard");
+    // In the order they are tiled: the stand-in goes in the middle, so losing
+    // its place and coming back shows in its tile.
+    let first = TestWindows::spawn(1, 0).expect("could not spawn the first window");
+    let _ = wait_for(Duration::from_secs(10), || managed_count() == 1);
     let engine = TestWindows::spawn_with(&SpawnOptions {
         engine_class: true,
         taskbar: true,
         ..SpawnOptions::new(1, 0)
     })
     .expect("could not spawn the stand-in");
+    let _ = wait_for(Duration::from_secs(10), || managed_count() == 2);
+    let keyboard = TestWindows::spawn_with(&SpawnOptions::new(1, 0))
+        .expect("could not spawn the window that holds the keyboard");
     let keyboard = keyboard.handles()[0];
     let engine = engine.handles()[0];
     let holder = if engine_holds_it { engine } else { keyboard };
 
     let mut steps = Steps::default();
+    let mut place = None;
 
-    steps.step("both windows are managed", || {
-        wait_for(Duration::from_secs(10), || managed_count() == 2)
+    steps.step("all three windows are managed", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 3)
             .map_err(|_| format!("state shows {} managed windows", managed_count()))
     });
 
@@ -310,7 +322,9 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         check(
             mochi_testbed::foreground_window() == holder,
             "something took the keyboard before the display change",
-        )
+        )?;
+        place = tile_of(engine);
+        check(place.is_some(), "the stand-in has no tile")
     });
 
     steps.step("the redraw runs and the keyboard stays", || {
@@ -371,11 +385,101 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         )
     });
 
-    steps.step("the redrawn window stays managed", || {
-        wait_for(STEP, || managed_count() == 2)
-            .map_err(|_| format!("state shows {} managed windows", managed_count()))
+    steps.step("the redrawn window keeps its place", || {
+        wait_for(STEP, || managed_count() == 3)
+            .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+        let now = tile_of(engine);
+        check(
+            now == place,
+            format!("its tile went from {place:?} to {now:?}"),
+        )
     });
 
+    drop(first);
+    drop(daemon);
+    steps.finish(&log);
+}
+
+/// Nobody pressed its maximize button, so it takes a tile like any other and
+/// the windows beside it stay in view. A plain one and one of the browser
+/// engine, whose restore is only posted.
+#[test]
+fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
+    skip_unless_allowed!("windows_that_open_maximized_take_a_tile_and_hide_nobody");
+    let config = write_json("mochi-opens-maximized.json", &rice());
+    let daemon = Daemon::start_with_config(
+        "opens-maximized",
+        &config,
+        &[
+            "--no-hotkeys",
+            mochi_testbed::DAEMON_MANAGE_FLAG,
+            TEST_ENGINE_WINDOW_CLASS,
+        ],
+    );
+    let log = daemon.log();
+    let beside = TestWindows::spawn(2, 0).expect("could not spawn the windows beside it");
+    let zoomed = |hwnd| unsafe { IsZoomed(as_hwnd(hwnd)) }.as_bool();
+
+    let mut steps = Steps::default();
+    steps.step("two windows are tiled", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 2)
+            .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+        wait_for_tiling(&beside, 2).map(|_| ())
+    });
+
+    // Each stays open for the next round, so the count keeps going up.
+    let mut open = Vec::new();
+    let front = beside.handles()[0];
+    steps.step("one of them holds the keyboard", || {
+        mochi_testbed::bring_to_front(front, STEP).map_err(|e| e.to_string())
+    });
+    for (count, engine_class) in [(3, false), (4, true)] {
+        let name = if engine_class { "an engine" } else { "a plain" };
+        let opened = TestWindows::spawn_with(&SpawnOptions {
+            engine_class,
+            maximized: true,
+            ..SpawnOptions::new(1, 0)
+        })
+        .expect("could not spawn the maximized window");
+        let hwnd = opened.handles()[0];
+        // Whether it opened maximized cannot be read here: Mochi may be quicker.
+        // The testbed checks that on its own.
+
+        steps.step(&format!("{name} window that opens maximized is tiled"), || {
+            wait_for(Duration::from_secs(10), || managed_count() == count)
+                .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+            wait_for(STEP, || {
+                let frame = mochi_testbed::frame_bounds(hwnd).ok();
+                !zoomed(hwnd)
+                    && matches!((tile_of(hwnd), frame), (Some(t), Some(f)) if close_enough(t, f, LANDED))
+            })
+            .map_err(|_| {
+                format!(
+                    "maximized: {}, tile {:?}, frame {:?}",
+                    zoomed(hwnd),
+                    tile_of(hwnd),
+                    mochi_testbed::frame_bounds(hwnd)
+                )
+            })
+        });
+        steps.step(&format!("{name} window leaves the others in view"), || {
+            // Longer than Mochi waits before it follows a refused restore.
+            std::thread::sleep(Duration::from_secs(4));
+            wait_for_tiling(&beside, 2).map(|_| ())
+        });
+        // Mochi hands the keyboard to every window it tiles as it opens.
+        steps.step(&format!("{name} window has the keyboard"), || {
+            let now = mochi_testbed::foreground_window();
+            check(
+                now == hwnd,
+                format!("it is in {now}, the new window is {hwnd}"),
+            )
+        });
+        open.push(opened);
+    }
+
+    drop(open);
+    drop(beside);
     drop(daemon);
     steps.finish(&log);
 }
@@ -810,4 +914,5 @@ fn a_gpu_child_stays_on_its_window_under_animation_frames() {
         displaced, 0,
         "{displaced} of {cycles} cycles left the GPU child off its window; log: {log}"
     );
+    ran_to_the_end();
 }

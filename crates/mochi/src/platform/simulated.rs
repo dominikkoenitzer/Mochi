@@ -181,6 +181,10 @@ impl Platform for SimulatedMonitors {
         self.inner.cursor_position()
     }
 
+    fn is_button_held(&self) -> bool {
+        self.inner.is_button_held()
+    }
+
     fn is_maximized(&self, hwnd: Hwnd) -> bool {
         self.inner.is_maximized(hwnd)
     }
@@ -209,12 +213,28 @@ impl Platform for SimulatedMonitors {
         self.inner.is_on_screen(hwnd)
     }
 
+    fn is_minimized(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_minimized(hwnd)
+    }
+
     fn no_tiling(&self, hwnd: Hwnd) -> bool {
         self.inner.no_tiling(hwnd)
     }
 
     fn take_unreachable(&self) -> Vec<Hwnd> {
         self.inner.take_unreachable()
+    }
+
+    fn ask(&self, windows: &[Hwnd]) {
+        self.inner.ask(windows);
+    }
+
+    fn is_silent(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_silent(hwnd)
+    }
+
+    fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_behind(hwnd)
     }
 
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
@@ -354,6 +374,9 @@ mod tests {
         }
         fn is_on_screen(&self, _hwnd: Hwnd) -> bool {
             true
+        }
+        fn is_minimized(&self, _hwnd: Hwnd) -> bool {
+            false
         }
         fn no_tiling(&self, _hwnd: Hwnd) -> bool {
             false

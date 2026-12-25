@@ -142,6 +142,7 @@ impl SpawnRequest {
             menu_bar: self.menu_bar,
             engine_class: false,
             taskbar: self.taskbar,
+            maximized: false,
         }
     }
 }

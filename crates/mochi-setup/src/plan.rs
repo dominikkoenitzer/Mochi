@@ -28,6 +28,7 @@ pub struct Layout {
     pub bin: PathBuf,
     pub setup_copy: PathBuf,
     pub shortcut: PathBuf,
+    pub stop_shortcut: PathBuf,
     pub config: PathBuf,
     pub hotkeys: PathBuf,
     pub legacy_hotkeys: PathBuf,
@@ -43,6 +44,7 @@ impl Layout {
             bin: root.join("bin"),
             setup_copy: root.join(SETUP_NAME),
             shortcut: start_menu_programs.join("Mochi.lnk"),
+            stop_shortcut: start_menu_programs.join("Stop Mochi.lnk"),
             config: profile.join("mochi.json"),
             hotkeys: hotkey_dir.join("hotkeys"),
             legacy_hotkeys: hotkey_dir.join("whkdrc"),
@@ -58,6 +60,28 @@ impl Layout {
     pub fn mochic(&self) -> PathBuf {
         self.bin.join("mochic.exe")
     }
+
+    /// The Start menu entries: one starts Mochi, one stops it.
+    pub fn shortcuts(&self) -> [Shortcut; 2] {
+        let entry = |path: &Path, command: &str, description| Shortcut {
+            path: path.to_path_buf(),
+            arguments: format!("--headless \"{}\" {command}", self.mochic().display()),
+            description,
+        };
+        [
+            entry(&self.shortcut, "start", "Start Mochi"),
+            entry(&self.stop_shortcut, "stop", "Stop Mochi"),
+        ]
+    }
+}
+
+/// A Start menu entry that runs one mochic command through a console nobody sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortcut {
+    pub path: PathBuf,
+    /// What conhost.exe is given.
+    pub arguments: String,
+    pub description: &'static str,
 }
 
 /// A step the setup hands to mochic.
@@ -83,6 +107,21 @@ pub fn mochic_failed(step: MochicStep, said: &str, log_dir: &Path) -> String {
         ),
         MochicStep::Start => format!("Could not start Mochi. {reason}"),
     }
+}
+
+/// What `mochic start` warned about although Mochi came up: a settings file
+/// it could not read, and that Mochi runs without it.
+pub fn start_warning(said: &str) -> Option<String> {
+    let at = said
+        .lines()
+        .position(|line| line.trim().starts_with("warning: "))?;
+    let lines: Vec<&str> = said.lines().skip(at).map(str::trim).collect();
+    Some(
+        lines
+            .join("\n")
+            .replacen("warning: ", "", 1)
+            .replace('`', ""),
+    )
 }
 
 /// mochic's error line as sentences: the first line it starts with "mochic: ",
@@ -454,6 +493,184 @@ pub fn uninstall_entry(
     ]
 }
 
+/// One window a Mochi that is gone had taken off screen or faded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub class: String,
+    /// False for a window that was only faded and is still on screen.
+    pub off_screen: bool,
+}
+
+/// What `off-screen.json` says, the record Mochi keeps of such windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// There is a file, and it is not a record.
+    Damaged,
+    Entries(Vec<Recorded>),
+}
+
+/// The record file, where recover.rs in crates/mochi puts it.
+pub fn record_path(local_app_data: Option<&Path>, temp: &Path) -> PathBuf {
+    local_app_data.map_or_else(
+        || temp.join("mochi-off-screen.json"),
+        |local| local.join("mochi").join("off-screen.json"),
+    )
+}
+
+/// Reads the record. An entry that names no window is left out, as Mochi
+/// leaves it out.
+pub fn read_record(bytes: &[u8]) -> Record {
+    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Record::Damaged;
+    };
+    let entry = |value: &serde_json::Value| {
+        Some(Recorded {
+            hwnd: isize::try_from(value.get("hwnd")?.as_i64()?).ok()?,
+            pid: value
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .unwrap_or_default(),
+            class: value
+                .get("class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            off_screen: value.get("behaviour").is_some_and(|how| !how.is_null()),
+        })
+    };
+    Record::Entries(entries.iter().filter_map(entry).collect())
+}
+
+/// The class of a window that hosts an app of another process.
+const FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// Whether the window that has the recorded number now is the recorded one:
+/// Windows hands numbers out again.
+///
+/// The rule of recover.rs in crates/mochi. The record names the app inside a
+/// frame window rather than the frame's own process, so there the class decides.
+pub fn is_recorded(entry: &Recorded, pid: u32, class: &str) -> bool {
+    let anonymous = entry.pid == 0 && entry.class.is_empty();
+    anonymous || (entry.class == class && (entry.pid == pid || class == FRAME_CLASS))
+}
+
+/// Why nothing was changed while a program holds a `mochic mcp` open.
+pub const MOCHIC_IN_USE: &str = "Another program is using Mochi's mochic (it runs mochic mcp). Close that program first, then try again. Nothing was changed.";
+
+/// Whether one of these running mochics stays when the daemon stops.
+///
+/// `mochic mcp` runs for as long as the program that started it. Every other
+/// one ends with the daemon, and one whose command line cannot be read, a
+/// program of higher rights, is waited for like those.
+pub fn holds_on(command_lines: &[Option<String>]) -> bool {
+    command_lines
+        .iter()
+        .flatten()
+        .any(|line| first_argument(line) == Some("mcp"))
+}
+
+/// The first word after the program in a command line.
+fn first_argument(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.1,
+        None => line.split_once(char::is_whitespace)?.1,
+    };
+    rest.split_whitespace()
+        .next()
+        .map(|word| word.trim_matches('"'))
+}
+
+/// What has to happen before an uninstall touches anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveBack {
+    /// Nothing waits, or a running Mochi gives its windows back when it stops.
+    Nothing,
+    /// Start Mochi, which brings the windows back, and stop it again.
+    StartAndStop,
+    /// Windows are hidden and there is no Mochi to bring them back.
+    Refuse,
+}
+
+/// What the windows in the record look like right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owed {
+    /// Windows that still exist, faded ones among them.
+    pub living: usize,
+    /// Those Mochi took off screen that are hidden at this moment.
+    pub hidden: usize,
+}
+
+pub fn give_back(running: bool, installed: bool, record: &Record, owed: Owed) -> GiveBack {
+    if running {
+        return GiveBack::Nothing;
+    }
+    // A start moves a damaged file aside and still finds what it can. Without
+    // a Mochi nobody can read it, and it must not keep Mochi here for good.
+    if installed && (*record == Record::Damaged || owed.living > 0) {
+        return GiveBack::StartAndStop;
+    }
+    if owed.hidden > 0 {
+        return GiveBack::Refuse;
+    }
+    GiveBack::Nothing
+}
+
+/// What to do when the Mochi that was to give windows back did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotStarted {
+    /// No window is hidden, so a broken Mochi may go.
+    GoOn,
+    /// The record cannot be read, so nobody can say. Mochi may go all the same,
+    /// or it could never be removed, and the closing words say so.
+    GoOnUnsure,
+    /// A window is hidden right now, and only a Mochi brings it back.
+    Refuse,
+}
+
+pub fn not_started(record: &Record, owed: Owed) -> NotStarted {
+    if owed.hidden > 0 {
+        NotStarted::Refuse
+    } else if *record == Record::Damaged {
+        NotStarted::GoOnUnsure
+    } else {
+        NotStarted::GoOn
+    }
+}
+
+/// The closing line when nobody can say whether a window is still hidden.
+pub const MAYBE_HIDDEN: &str = "Mochi did not start and its list of hidden windows is damaged, so a window may still be hidden.";
+
+/// Why nothing was removed.
+pub const WINDOWS_STILL_HIDDEN: &str =
+    "Some windows are still hidden, and starting Mochi brings them back.";
+
+/// Why nothing was removed, when Mochi did not start to give windows back.
+pub const MOCHI_DID_NOT_START: &str =
+    "Mochi did not start, and it has to give windows back before it can be removed.";
+
+/// The closing line for windows Mochi let go of without bringing them back.
+/// None when there are none.
+pub fn left_hidden(titles: &[String]) -> Option<String> {
+    if titles.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = titles
+        .iter()
+        .map(|title| match title.trim() {
+            "" => "a window without a title",
+            title => title,
+        })
+        .collect();
+    Some(format!(
+        "Still hidden, bring it back from the taskbar: {}.",
+        names.join(", ")
+    ))
+}
+
 /// What an uninstall deletes, in order. Folders go only when they are empty
 /// by then, so nothing the user put there is lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,6 +767,40 @@ mod tests {
             Path::new(r"C:\Users\a\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"),
             Path::new(r"C:\Users\a"),
         )
+    }
+
+    #[test]
+    fn a_start_that_left_the_settings_out_is_told_and_a_clean_one_is_not() {
+        let said = "mochi started\nwarning: C:\\Users\\a\\mochi.json: line 12, column 20: not a colour\nMochi started without the settings in that file; `mochic check` shows what is wrong.";
+        assert_eq!(
+            start_warning(said).as_deref(),
+            Some(
+                "C:\\Users\\a\\mochi.json: line 12, column 20: not a colour\nMochi started without the settings in that file; mochic check shows what is wrong."
+            )
+        );
+        assert_eq!(start_warning("mochi started"), None);
+        assert_eq!(start_warning(""), None);
+    }
+
+    #[test]
+    fn the_start_menu_has_an_entry_that_starts_and_one_that_stops() {
+        let l = layout();
+        let shortcuts = l.shortcuts();
+        assert_eq!(shortcuts.len(), 2);
+        assert_eq!(shortcuts[0].path, l.shortcut);
+        assert!(shortcuts[0].arguments.ends_with(" start"), "{shortcuts:?}");
+        let stop = &shortcuts[1];
+        assert_eq!(
+            stop.path.file_name().and_then(|name| name.to_str()),
+            Some("Stop Mochi.lnk")
+        );
+        assert_eq!(stop.path.parent(), l.shortcut.parent());
+        assert!(stop.arguments.ends_with(" stop"), "{stop:?}");
+        assert!(
+            stop.arguments
+                .contains(&format!("\"{}\"", l.mochic().display())),
+            "{stop:?}"
+        );
     }
 
     #[test]
@@ -745,6 +996,171 @@ mod tests {
         assert_eq!(get("NoModify"), Some(RegValue::Number(1)));
         assert_eq!(get("NoRepair"), Some(RegValue::Number(1)));
         assert_eq!(get("EstimatedSize"), Some(RegValue::Number(4883)));
+    }
+
+    fn recorded(hwnd: isize, off_screen: bool) -> Recorded {
+        Recorded {
+            hwnd,
+            pid: 42,
+            class: "Editor".into(),
+            off_screen,
+        }
+    }
+
+    #[test]
+    fn hidden_windows_decide_what_comes_before_an_uninstall() {
+        use GiveBack::{Nothing, Refuse, StartAndStop};
+        let entries = Record::Entries(Vec::new());
+        let owed = |living, hidden| Owed { living, hidden };
+        for (case, running, installed, record, owed, expected) in [
+            ("no record", false, true, &entries, owed(0, 0), Nothing),
+            (
+                "damaged",
+                false,
+                true,
+                &Record::Damaged,
+                owed(0, 0),
+                StartAndStop,
+            ),
+            (
+                "damaged, no Mochi",
+                false,
+                false,
+                &Record::Damaged,
+                owed(0, 0),
+                Nothing,
+            ),
+            (
+                "a hidden window",
+                false,
+                true,
+                &entries,
+                owed(1, 1),
+                StartAndStop,
+            ),
+            (
+                "a faded window",
+                false,
+                true,
+                &entries,
+                owed(1, 0),
+                StartAndStop,
+            ),
+            ("Mochi runs", true, true, &entries, owed(1, 1), Nothing),
+            (
+                "hidden, no Mochi",
+                false,
+                false,
+                &entries,
+                owed(1, 1),
+                Refuse,
+            ),
+            (
+                "back already, no Mochi",
+                false,
+                false,
+                &entries,
+                owed(1, 0),
+                Nothing,
+            ),
+        ] {
+            assert_eq!(
+                give_back(running, installed, record, owed),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mochi_that_does_not_start_is_kept_only_for_a_hidden_window() {
+        let entries = Record::Entries(vec![recorded(1, true)]);
+        let owed = |living, hidden| Owed { living, hidden };
+        assert_eq!(not_started(&entries, owed(1, 1)), NotStarted::Refuse);
+        assert_eq!(not_started(&entries, owed(1, 0)), NotStarted::GoOn);
+        assert_eq!(
+            not_started(&Record::Damaged, owed(0, 0)),
+            NotStarted::GoOnUnsure
+        );
+    }
+
+    #[test]
+    fn only_an_mcp_server_outlives_the_daemon() {
+        for (line, expected) in [
+            (Some(r#""C:\Users\a b\Mochi\bin\mochic.exe" mcp"#), true),
+            (Some(r"C:\Mochi\mochic.exe mcp"), true),
+            (Some(r#"mochic  "mcp" "#), true),
+            (Some(r#""C:\Mochi\mochic.exe" subscribe bar"#), false),
+            (Some(r"mochic start"), false),
+            (Some(r"mochic subscribe mcp"), false),
+            (Some(r#""C:\tools\mcp mcp\mochic.exe" start"#), false),
+            (Some(r#""C:\my mcp tools\mochic.exe" start"#), false),
+            (Some(r"C:\Mochi\mochic.exe"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let lines = [Some("mochic start".to_owned()), line.map(str::to_owned)];
+            assert_eq!(holds_on(&lines), expected, "{line:?}");
+        }
+        assert!(!holds_on(&[]));
+    }
+
+    #[test]
+    fn the_record_is_read_the_way_mochi_writes_it() {
+        let text = br#"[
+            { "hwnd": 1, "pid": 42, "class": "Editor", "behaviour": "Cloak", "faded": false },
+            { "hwnd": 2, "pid": 42, "class": "Editor", "behaviour": null, "faded": true },
+            { "hwnd": 3 },
+            { "pid": 7 }
+        ]"#;
+        let anonymous = Recorded {
+            hwnd: 3,
+            pid: 0,
+            class: String::new(),
+            off_screen: false,
+        };
+        assert_eq!(
+            read_record(text),
+            Record::Entries(vec![
+                recorded(1, true),
+                recorded(2, false),
+                anonymous.clone()
+            ])
+        );
+        assert_eq!(read_record(b"[]"), Record::Entries(Vec::new()));
+        for damaged in [&b""[..], b"\0\0\0", b"{}", b"[{"] {
+            assert_eq!(read_record(damaged), Record::Damaged);
+        }
+
+        let entry = recorded(1, true);
+        assert!(is_recorded(&entry, 42, "Editor"));
+        assert!(!is_recorded(&entry, 43, "Editor"), "the number was reused");
+        assert!(!is_recorded(&entry, 42, "Tooltip"));
+        assert!(is_recorded(&anonymous, 9, "Anything"));
+        let app = Recorded {
+            class: FRAME_CLASS.into(),
+            ..entry
+        };
+        assert!(is_recorded(&app, 9, FRAME_CLASS), "the host's own process");
+    }
+
+    #[test]
+    fn the_record_is_looked_for_where_mochi_puts_it() {
+        let temp = Path::new("temp");
+        assert_eq!(
+            record_path(Some(Path::new("local")), temp),
+            Path::new("local").join("mochi").join("off-screen.json")
+        );
+        assert_eq!(record_path(None, temp), temp.join("mochi-off-screen.json"));
+    }
+
+    #[test]
+    fn a_window_that_stays_hidden_is_named() {
+        assert_eq!(left_hidden(&[]), None);
+        assert_eq!(
+            left_hidden(&["Notes".into(), " ".into()]).as_deref(),
+            Some("Still hidden, bring it back from the taskbar: Notes, a window without a title.")
+        );
     }
 
     #[test]

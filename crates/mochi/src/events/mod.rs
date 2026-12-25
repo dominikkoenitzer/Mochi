@@ -268,6 +268,9 @@ pub enum Event {
     /// minimum size again now that whatever was moving it has finished. Sent
     /// by the daemon to itself.
     MinSizeCheck(Hwnd),
+    /// The time a restored window had to come back is over. Sent by the daemon
+    /// to itself, because nothing else may happen at that moment.
+    ReturnCheck(Hwnd),
     /// A session end was cancelled after the windows had been put back for it.
     SessionEndCancelled,
     /// Wind down.

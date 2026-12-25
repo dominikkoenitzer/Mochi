@@ -55,6 +55,10 @@ impl<P: Platform> Platform for DryRunPlatform<P> {
         self.inner.cursor_position()
     }
 
+    fn is_button_held(&self) -> bool {
+        self.inner.is_button_held()
+    }
+
     fn is_maximized(&self, hwnd: Hwnd) -> bool {
         // A read, so it passes through: a dry run reports the desktop as it is.
         self.inner.is_maximized(hwnd)
@@ -88,6 +92,10 @@ impl<P: Platform> Platform for DryRunPlatform<P> {
     fn is_on_screen(&self, hwnd: Hwnd) -> bool {
         // A read, so it passes through: a dry run reports the desktop as it is.
         self.inner.is_on_screen(hwnd)
+    }
+
+    fn is_minimized(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_minimized(hwnd)
     }
 
     fn no_tiling(&self, hwnd: Hwnd) -> bool {
