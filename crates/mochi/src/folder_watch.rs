@@ -60,7 +60,14 @@ impl Aim {
             if self.at.as_ref() == Some(&nearest) || self.above.as_ref() == Some(&nearest) {
                 watches.unwatch(&nearest);
             }
-            watches.watch(&nearest)?;
+            if let Err(e) = watches.watch(&nearest) {
+                // Deleted since the look. The folder above it is next, or
+                // nothing would be watched from here on.
+                if self.nearest().as_ref() != Some(&nearest) {
+                    continue;
+                }
+                return Err(e);
+            }
             let above = nearest.parent().map(Path::to_path_buf);
             if let Some(above) = &above
                 && self.above.as_ref() != Some(above)
@@ -111,6 +118,8 @@ mod tests {
         /// Made as soon as something is watched, right after the look.
         appears: Option<PathBuf>,
         refuses: Option<PathBuf>,
+        /// Deleted as soon as it is to be watched, right after the look.
+        goes: Option<PathBuf>,
         /// Every folder in the order it was watched.
         all: Vec<PathBuf>,
     }
@@ -123,6 +132,11 @@ mod tests {
 
     impl Watches for Fake {
         fn watch(&mut self, folder: &Path) -> Result<()> {
+            if self.goes.as_deref() == Some(folder) {
+                self.goes = None;
+                std::fs::remove_dir(folder).unwrap();
+                anyhow::bail!("gone");
+            }
             if self.refuses.as_deref() == Some(folder) {
                 anyhow::bail!("not this one");
             }
@@ -164,6 +178,25 @@ mod tests {
         aim.step(&mut fake).unwrap();
         assert_eq!(fake.on, [config, folder]);
         assert!(aim.has_arrived());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_that_goes_right_after_the_look_leaves_the_one_above() {
+        let root = empty_folder("goes");
+        let (config, folder) = (root.join(".config"), root.join(".config").join("mochi"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut aim, mut fake) = (Aim::new(folder.clone()), Fake::default());
+        aim.step(&mut fake).unwrap();
+
+        std::fs::remove_dir(&folder).unwrap();
+        fake.goes = Some(config.clone());
+        aim.step(&mut fake).unwrap();
+        assert!(fake.is_on(&root), "nothing is watched any more");
+
+        std::fs::create_dir_all(&folder).unwrap();
+        aim.step(&mut fake).unwrap();
+        assert!(aim.has_arrived() && fake.is_on(&folder));
         let _ = std::fs::remove_dir_all(&root);
     }
 
