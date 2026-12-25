@@ -202,7 +202,7 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     if !options.quiet
         && !win::ask(
             "Remove Mochi?",
-            "Every window goes back to normal. Your mochi.json and hotkeys stay where they are.",
+            "Every window comes back on screen. Your mochi.json and hotkeys stay where they are.",
             "Remove",
         )
     {

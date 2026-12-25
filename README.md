@@ -26,7 +26,8 @@ now and at every login. The PowerShell line and the zip are under
 [Other ways to install](docs/install.md).
 
 To update, download and open `Mochi-Setup.exe` again. It stops the running
-Mochi first and leaves your settings and hotkeys alone.
+Mochi first and leaves your settings and hotkeys alone. Close any program that
+has `mochic mcp` open before you start it.
 
 ## What it does
 
