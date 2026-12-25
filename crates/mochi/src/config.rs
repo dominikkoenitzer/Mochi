@@ -14,6 +14,7 @@ use mochi_core::rules::{RuleSets, load_app_specific_configuration};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::events::{Event, EventSender};
+use crate::folder_watch::{Aim, Watches, leads_to};
 
 /// File name Mochi looks for in the user profile.
 pub const CONFIG_FILE_NAME: &str = "mochi.json";
@@ -367,13 +368,35 @@ pub fn expand_env(raw: &str) -> String {
 /// Counting from the *first* event of a burst instead, and dropping the rest,
 /// loses a save that lands just after one: the events that would have reported
 /// it were already spent, and nothing comes along later to make up for it.
+///
+/// The folder can be missing as well. Then the nearest one above it is watched
+/// until it appears, see [`crate::folder_watch`].
 pub struct ConfigWatcher {
-    /// Dropped before the thread is joined: the closure inside it holds the
-    /// other sender, and the thread ends when every sender is gone.
-    watcher: Option<RecommendedWatcher>,
-    dirty: Option<std::sync::mpsc::Sender<()>>,
+    signals: std::sync::mpsc::Sender<Signal>,
     thread: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
+}
+
+/// What the thread of a [`ConfigWatcher`] is told.
+enum Signal {
+    /// One of the files changed.
+    Changed,
+    /// Something happened on the way to the folder.
+    Folder,
+    Stop,
+}
+
+impl Watches for RecommendedWatcher {
+    fn watch(&mut self, folder: &Path) -> Result<()> {
+        Watcher::watch(self, folder, RecursiveMode::NonRecursive)
+            .with_context(|| format!("could not watch {}", folder.display()))
+    }
+
+    fn unwatch(&mut self, folder: &Path) {
+        if let Err(e) = Watcher::unwatch(self, folder) {
+            tracing::debug!(folder = %folder.display(), error = %e, "nothing to stop watching");
+        }
+    }
 }
 
 impl ConfigWatcher {
@@ -401,14 +424,8 @@ impl ConfigWatcher {
         let mut watched = vec![path.clone()];
         watched.extend(others);
 
-        let (dirty_tx, dirty_rx) = std::sync::mpsc::channel::<()>();
-        let reported = path.clone();
-        let thread = std::thread::Builder::new()
-            .name("mochi-file-watch".into())
-            .spawn(move || settle(&dirty_rx, &tx, &reported))
-            .context("could not spawn the file watcher thread")?;
-
-        let notify_dirty = dirty_tx.clone();
+        let (signals, received) = std::sync::mpsc::channel();
+        let (files, folder, to_thread) = (watched.clone(), directory.clone(), signals.clone());
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 let Ok(event) = result else {
@@ -420,33 +437,36 @@ impl ConfigWatcher {
                 ) {
                     return;
                 }
-                if !event
+                if event
                     .paths
                     .iter()
-                    .any(|p| watched.iter().any(|w| same_file(p, w)))
+                    .any(|p| files.iter().any(|w| same_file(p, w)))
                 {
-                    return;
+                    let _ = to_thread.send(Signal::Changed);
+                } else if event.paths.iter().any(|p| leads_to(&folder, p)) {
+                    let _ = to_thread.send(Signal::Folder);
                 }
-                let _ = notify_dirty.send(());
             })
             .context("could not create a file watcher")?;
 
-        // A missing folder means a missing file, which is fine; there is just nothing to watch.
-        if directory.is_dir() {
-            watcher
-                .watch(&directory, RecursiveMode::NonRecursive)
-                .with_context(|| format!("could not watch {}", directory.display()))?;
-        } else {
+        let mut aim = Aim::new(directory.clone());
+        aim.step(&mut watcher)?;
+        if !aim.has_arrived() {
             tracing::warn!(
                 directory = %directory.display(),
-                "the folder is not there, so the file is not watched"
+                "the folder is not there, the file is watched once it is"
             );
         }
 
+        let reported = path.clone();
+        let thread = std::thread::Builder::new()
+            .name("mochi-file-watch".into())
+            .spawn(move || settle(&received, &tx, &reported, &watched, aim, watcher))
+            .context("could not spawn the file watcher thread")?;
+
         tracing::debug!(path = %path.display(), "watching the configuration");
         Ok(Self {
-            watcher: Some(watcher),
-            dirty: Some(dirty_tx),
+            signals,
             thread: Some(thread),
             path,
         })
@@ -460,11 +480,7 @@ impl ConfigWatcher {
 
 impl Drop for ConfigWatcher {
     fn drop(&mut self) {
-        // The thread waits on the channel, so dropping every sender is what
-        // tells it to stop. The watcher closure holds one, this struct the
-        // other, and both have to go before the join can return.
-        self.watcher = None;
-        self.dirty = None;
+        let _ = self.signals.send(Signal::Stop);
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -473,12 +489,43 @@ impl Drop for ConfigWatcher {
     }
 }
 
-/// Reports one change per burst, once the writes have stopped.
-fn settle(dirty: &std::sync::mpsc::Receiver<()>, tx: &EventSender, path: &Path) {
-    while dirty.recv().is_ok() {
+/// Reports one change per burst, once the writes have stopped. Owns the
+/// watcher, because only this thread may point it somewhere else: from inside
+/// its own callback that would wait for itself.
+fn settle(
+    signals: &std::sync::mpsc::Receiver<Signal>,
+    tx: &EventSender,
+    path: &Path,
+    files: &[PathBuf],
+    mut aim: Aim,
+    mut watcher: impl Watches,
+) {
+    // Whether a signal means that one of the files changed, None to stop.
+    let mut changed = |signal: Signal| match signal {
+        Signal::Stop => None,
+        // A file of the same name in a folder on the way is another file.
+        Signal::Changed => Some(aim.has_arrived()),
+        Signal::Folder => {
+            if let Err(e) = aim.step(&mut watcher) {
+                tracing::warn!(error = %e, "could not follow the way to a folder");
+            }
+            // It can have been saved before the folder was watched.
+            Some(aim.has_arrived() && files.iter().any(|file| file.is_file()))
+        }
+    };
+    while let Ok(signal) = signals.recv() {
+        match changed(signal) {
+            None => return,
+            Some(false) => continue,
+            Some(true) => {}
+        }
         // Wait out the rest of the burst. A save that is still in progress
         // keeps extending the quiet period rather than starting a second one.
-        while dirty.recv_timeout(DEBOUNCE).is_ok() {}
+        while let Ok(signal) = signals.recv_timeout(DEBOUNCE) {
+            if changed(signal).is_none() {
+                return;
+            }
+        }
         if tx.send(Event::ConfigChanged(path.to_path_buf())).is_err() {
             return;
         }
@@ -912,6 +959,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Nothing;
+
+    impl Watches for Nothing {
+        fn watch(&mut self, _folder: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn unwatch(&mut self, _folder: &Path) {}
+    }
+
+    #[test]
+    fn a_file_saved_with_its_folder_is_reported_once() {
+        let root = std::env::temp_dir().join(format!("mochi-signals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = root.join("mochi");
+        let file = folder.join("hotkeys");
+        let mut aim = Aim::new(folder.clone());
+        aim.step(&mut Nothing).unwrap();
+        let (signals, received) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = file.clone();
+        let thread = std::thread::spawn(move || {
+            settle(&received, &tx, &path, &[path.clone()], aim, Nothing);
+        });
+        // A namesake above it, while the folder is still missing.
+        signals.send(Signal::Changed).unwrap();
+        assert!(rx.recv_timeout(DEBOUNCE * 2).is_err(), "another file");
+
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "alt + h : retile").unwrap();
+        signals.send(Signal::Folder).unwrap();
+        signals.send(Signal::Changed).unwrap();
+        assert!(rx.recv_timeout(DEBOUNCE * 8).is_ok(), "nobody was told");
+        assert!(rx.recv_timeout(DEBOUNCE * 2).is_err(), "told twice");
+        signals.send(Signal::Stop).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hotkey_folder_made_after_the_start_is_watched() {
+        let root = std::env::temp_dir().join(format!("mochi-latedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(".config").join("mochi").join("hotkeys");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = ConfigWatcher::start_any(path.clone(), Vec::new(), tx).unwrap();
+        std::fs::write(root.join("notes.txt"), "not ours").unwrap();
+        assert!(
+            rx.recv_timeout(DEBOUNCE * 4).is_err(),
+            "woken by a stranger"
+        );
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "alt + h : retile").unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first save should be noticed");
+        std::fs::write(&path, "alt + j : retile").unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("and the next one");
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

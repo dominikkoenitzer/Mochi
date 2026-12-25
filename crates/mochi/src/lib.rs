@@ -23,6 +23,7 @@
 pub mod cli;
 pub mod config;
 pub mod events;
+pub mod folder_watch;
 pub mod ipc;
 pub mod logging;
 pub mod platform;
