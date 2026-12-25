@@ -80,6 +80,37 @@ impl Silent {
     }
 }
 
+/// Runs `call` on the connection that was kept, or on a new one, and keeps it.
+///
+/// The other end of a kept connection can be gone: Explorer restarts and every
+/// proxy into it is dead. Such a call connects again and is repeated, once. An
+/// error the other end gave as its answer (`is_dead` says no) is not repeated,
+/// and neither is a call on a connection that is new.
+///
+/// # Errors
+///
+/// What `connect` or the last `call` says.
+pub fn on_connection<C, T, E>(
+    kept: &mut Option<C>,
+    connect: impl Fn() -> std::result::Result<C, E>,
+    call: impl Fn(&C) -> std::result::Result<T, E>,
+    is_dead: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    if let Some(connection) = kept.take() {
+        let result = call(&connection);
+        if !result.as_ref().is_err_and(&is_dead) {
+            *kept = Some(connection);
+            return result;
+        }
+    }
+    let connection = connect()?;
+    let result = call(&connection);
+    if !result.as_ref().is_err_and(&is_dead) {
+        *kept = Some(connection);
+    }
+    result
+}
+
 /// Where a window should end up in the z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ZOrder {
@@ -353,4 +384,67 @@ pub fn new(
         Some(path) => std::sync::Arc::new(SimulatedMonitors::new(platform, path)?),
         None => platform,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_connection;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Failure {
+        Dead,
+        NoView,
+    }
+
+    /// Connection 0 is the one a restart of Explorer killed. Answers the
+    /// result, the connections the call ran on, and what is kept.
+    fn run(
+        kept: Option<u32>,
+        connects: bool,
+        answer: impl Fn(u32) -> Result<(), Failure>,
+    ) -> (Result<(), Failure>, Vec<u32>, Option<u32>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut kept = kept;
+        let result = on_connection(
+            &mut kept,
+            || if connects { Ok(1) } else { Err(Failure::Dead) },
+            |connection| {
+                calls.borrow_mut().push(*connection);
+                answer(*connection)
+            },
+            |e| *e == Failure::Dead,
+        );
+        (result, calls.into_inner(), kept)
+    }
+
+    #[test]
+    fn the_first_call_after_the_other_end_restarted_works() {
+        let dead_at_0 = |c| if c == 0 { Err(Failure::Dead) } else { Ok(()) };
+        assert_eq!(run(Some(0), true, dead_at_0), (Ok(()), vec![0, 1], Some(1)));
+    }
+
+    #[test]
+    fn a_call_is_repeated_once_and_only_on_a_kept_connection() {
+        let dead = |_| Err(Failure::Dead);
+        assert_eq!(
+            run(Some(0), true, dead),
+            (Err(Failure::Dead), vec![0, 1], None)
+        );
+        assert_eq!(run(None, true, dead), (Err(Failure::Dead), vec![1], None));
+        assert_eq!(
+            run(Some(0), false, dead),
+            (Err(Failure::Dead), vec![0], None),
+            "nothing to connect to yet"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_not_asked_for_twice() {
+        let no_view = |_| Err(Failure::NoView);
+        assert_eq!(
+            run(Some(0), true, no_view),
+            (Err(Failure::NoView), vec![0], Some(0))
+        );
+        assert_eq!(run(Some(0), true, |_| Ok(())), (Ok(()), vec![0], Some(0)));
+    }
 }
