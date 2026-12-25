@@ -228,6 +228,10 @@ pub struct Recovered {
 ///
 /// When the window refused, and when its program does not answer: the call is
 /// posted then, and nobody knows yet that the window is back.
+///
+/// `ShowWindow` reports no failure, so the window itself is asked afterwards,
+/// and only about what Mochi did to it: one on another virtual desktop is
+/// cloaked by Windows and still back.
 pub fn undo_hiding(platform: &dyn Platform, hwnd: Hwnd, behaviour: HidingBehaviour) -> Result<()> {
     match behaviour {
         HidingBehaviour::Cloak => return platform.set_cloaked(hwnd, false),
@@ -237,7 +241,28 @@ pub fn undo_hiding(platform: &dyn Platform, hwnd: Hwnd, behaviour: HidingBehavio
     if platform.is_silent(hwnd) {
         anyhow::bail!("its program does not answer, the window comes back once it does");
     }
-    Ok(())
+    let undone = || {
+        platform
+            .window_info(hwnd)
+            .is_ok_and(|info| match behaviour {
+                HidingBehaviour::Minimize => !info.minimized,
+                HidingBehaviour::Hide | HidingBehaviour::Cloak => info.visible,
+            })
+    };
+    // A restore can be posted to the window's own thread and is not finished
+    // when the call returns. One that Windows refuses is not worth the wait.
+    let patience = if platform.outranks_us(hwnd) { 0 } else { 5 };
+    for _ in 0..patience {
+        if undone() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A window that is gone is owed to nobody.
+    if undone() || platform.window_info(hwnd).is_err() {
+        return Ok(());
+    }
+    anyhow::bail!("the window is still off screen")
 }
 
 /// Puts back everything a previous session left off screen.

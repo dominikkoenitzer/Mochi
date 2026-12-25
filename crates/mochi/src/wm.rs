@@ -303,6 +303,31 @@ impl Hidden {
         self.write();
     }
 
+    /// What the record says about one window, for [`Hidden::put_back`].
+    fn note_of(&self, hwnd: Hwnd) -> (Option<HidingBehaviour>, Option<(u32, String)>) {
+        (
+            self.windows.get(&hwnd).copied(),
+            self.identity.get(&hwnd).cloned(),
+        )
+    }
+
+    /// Makes the record say again what it said before a hide that failed.
+    fn put_back(
+        &mut self,
+        hwnd: Hwnd,
+        (behaviour, identity): (Option<HidingBehaviour>, Option<(u32, String)>),
+    ) {
+        match behaviour {
+            Some(behaviour) => self.windows.insert(hwnd, behaviour),
+            None => self.windows.remove(&hwnd),
+        };
+        match identity {
+            Some(identity) => self.identity.insert(hwnd, identity),
+            None => self.identity.remove(&hwnd),
+        };
+        self.write();
+    }
+
     /// How a window was taken off screen, without forgetting it.
     ///
     /// The read half of [`Hidden::show`], so a caller can find out what to
@@ -1805,6 +1830,18 @@ impl WindowManager {
         // the live window on the next start.
         let identity = self.platform.window_info(hwnd).ok();
         let mut behaviour = self.core.window_hiding_behaviour;
+        // Written down before the call: a Mochi that dies in between leaves a
+        // record of a window that is still on screen, which costs nothing. The
+        // other way round it leaves a hidden window nobody knows of.
+        let before = {
+            let mut hidden = record(&self.hidden);
+            let before = hidden.note_of(hwnd);
+            if let Some(info) = identity {
+                hidden.identify(hwnd, info.pid, &info.class);
+            }
+            hidden.hide(hwnd, behaviour);
+            before
+        };
         let mut result = match behaviour {
             HidingBehaviour::Cloak => self.platform.set_cloaked(hwnd, true),
             HidingBehaviour::Minimize => self.platform.show(hwnd, ShowState::Minimize),
@@ -1817,28 +1854,25 @@ impl WindowManager {
         if matches!(behaviour, HidingBehaviour::Cloak) && result.is_err() {
             tracing::debug!(%hwnd, "window cannot be cloaked, hiding it instead");
             behaviour = HidingBehaviour::Hide;
+            record(&self.hidden).hide(hwnd, behaviour);
             result = self.platform.show(hwnd, ShowState::Hide);
         }
         match result {
-            // The record is only written after the call succeeded, so the
-            // restore path never promises a window it did not actually hide.
             Ok(()) => {
                 if matches!(behaviour, HidingBehaviour::Minimize) {
                     self.minimize_unseen.insert(hwnd);
                 }
-                let mut hidden = record(&self.hidden);
-                if let Some(info) = identity {
-                    hidden.identify(hwnd, info.pid, &info.class);
-                }
-                hidden.hide(hwnd, behaviour);
                 tracing::debug!(
                     %hwnd,
                     ?behaviour,
-                    off_screen = hidden.len(),
+                    off_screen = record(&self.hidden).len(),
                     "took a window off screen and recorded it"
                 );
             }
-            Err(e) => tracing::error!(%hwnd, ?behaviour, error = %e, "could not hide a window"),
+            Err(e) => {
+                record(&self.hidden).put_back(hwnd, before);
+                tracing::error!(%hwnd, ?behaviour, error = %e, "could not hide a window");
+            }
         }
     }
 
@@ -5798,6 +5832,10 @@ mod tests {
         record_watch: Mutex<Option<PathBuf>>,
         /// How many entries it held at each of those moments.
         record_seen: Mutex<Vec<usize>>,
+        /// Windows that refuse to be hidden.
+        unhidable: Mutex<Vec<Hwnd>>,
+        /// Windows that stay off screen although the call to show them is Ok.
+        stays_hidden: Mutex<Vec<Hwnd>>,
         /// Windows that cannot be uncloaked, the way an elevated one cannot.
         unrestorable: Mutex<Vec<Hwnd>>,
         /// Windows the shell has no view for, so no cloak can ever reach them.
@@ -5845,6 +5883,8 @@ mod tests {
                 vanishing: Mutex::new(Vec::new()),
                 record_watch: Mutex::new(None),
                 record_seen: Mutex::new(Vec::new()),
+                unhidable: Mutex::new(Vec::new()),
+                stays_hidden: Mutex::new(Vec::new()),
                 unrestorable: Mutex::new(Vec::new()),
                 no_view: Mutex::new(Vec::new()),
                 shell_away: Mutex::new(Vec::new()),
@@ -5923,9 +5963,18 @@ mod tests {
             self.vanishing.lock().unwrap().push(hwnd);
         }
 
-        /// Counts the entries of the crash record on every uncloak from now on.
+        /// Counts the entries of the crash record on every call that cloaks,
+        /// hides or shows a window from now on.
         fn watch_record(&self, path: &Path) {
             *self.record_watch.lock().unwrap() = Some(path.to_path_buf());
+        }
+
+        /// Notes how many entries the watched record has at this moment.
+        fn watched_record(&self) {
+            if let Some(path) = self.record_watch.lock().unwrap().clone() {
+                let count = crate::recover::load(&path).map_or(0, |entries| entries.len());
+                self.record_seen.lock().unwrap().push(count);
+            }
         }
 
         /// Makes one window impossible to put back on screen.
@@ -6105,10 +6154,7 @@ mod tests {
         }
 
         fn set_cloaked(&self, hwnd: Hwnd, cloaked: bool) -> Result<()> {
-            if let Some(path) = self.record_watch.lock().unwrap().clone() {
-                let count = crate::recover::load(&path).map_or(0, |entries| entries.len());
-                self.record_seen.lock().unwrap().push(count);
-            }
+            self.watched_record();
             if !cloaked && self.unrestorable.lock().unwrap().contains(&hwnd) {
                 return Err(anyhow::anyhow!("this window cannot be uncloaked"));
             }
@@ -6127,10 +6173,30 @@ mod tests {
         fn show(&self, hwnd: Hwnd, state: ShowState) -> Result<()> {
             self.waits_for(hwnd);
             self.shows.lock().unwrap().push((hwnd, state));
-            if matches!(
+            self.watched_record();
+            if state == ShowState::Hide && self.unhidable.lock().unwrap().contains(&hwnd) {
+                return Err(anyhow::anyhow!("this window cannot be hidden"));
+            }
+            let taken_away = matches!(
                 state,
                 ShowState::Hide | ShowState::Minimize | ShowState::MinimizeNoActivate
-            ) {
+            );
+            // Windows reports no failure for a call it refused.
+            if taken_away || !self.stays_hidden.lock().unwrap().contains(&hwnd) {
+                let mut windows = self.windows.lock().unwrap();
+                if let Some(w) = windows.iter_mut().find(|w| w.hwnd == hwnd) {
+                    match state {
+                        ShowState::Hide => w.visible = false,
+                        ShowState::Minimize | ShowState::MinimizeNoActivate => w.minimized = true,
+                        ShowState::ShowNoActivate => w.visible = true,
+                        ShowState::Restore | ShowState::RestoreNoActivate | ShowState::Maximize => {
+                            w.visible = true;
+                            w.minimized = false;
+                        }
+                    }
+                }
+            }
+            if taken_away {
                 self.went_off_screen(hwnd);
             }
             Ok(())
@@ -10485,6 +10551,125 @@ alt + j : focus down
             "{message}"
         );
         assert!(message.ends_with(" at line 2 column 27"), "{message}");
+    }
+
+    fn recorded(path: &Path) -> Vec<(isize, Option<HidingBehaviour>, String)> {
+        crate::recover::load(path)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.hwnd, entry.behaviour, entry.class))
+            .collect()
+    }
+
+    #[test]
+    fn a_window_is_written_down_before_it_is_hidden() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Hide,
+            HidingBehaviour::Minimize,
+        ] {
+            let path = record_path("before-hiding");
+            let (mut wm, platform) = manager(vec![window(1, "A")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            platform.watch_record(&path);
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            assert_eq!(
+                platform.record_seen.lock().unwrap().first(),
+                Some(&1),
+                "{behaviour:?}: nothing on disk while the window goes off screen"
+            );
+            let class = window(1, "A").class;
+            assert_eq!(recorded(&path), [(1, Some(behaviour), class)]);
+        }
+    }
+
+    #[test]
+    fn a_hide_that_fails_leaves_the_record_as_it_was() {
+        let path = record_path("failed-hide");
+        let (mut wm, platform) = manager(vec![window(1, "A")]);
+        *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+        platform.shell_away.lock().unwrap().push(Hwnd(1));
+        platform.unhidable.lock().unwrap().push(Hwnd(1));
+
+        wm.hide_window(Hwnd(1));
+        assert_eq!(recorded(&path), [], "a window on screen is called hidden");
+
+        // As left by a session before: another way, and another identity.
+        {
+            let mut hidden = wm.hidden.lock().unwrap();
+            hidden.identify(Hwnd(1), 7, "Before");
+            hidden.hide(Hwnd(1), HidingBehaviour::Minimize);
+        }
+        let before = [(1, Some(HidingBehaviour::Minimize), "Before".to_owned())];
+        wm.hide_window(Hwnd(1));
+        assert_eq!(recorded(&path), before);
+    }
+
+    #[test]
+    fn a_window_that_stays_hidden_stays_in_the_record() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let path = record_path("stays-hidden");
+            let (mut wm, platform) = manager(vec![window(1, "A")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            wm.hide_window(Hwnd(1));
+            platform.stays_hidden.lock().unwrap().push(Hwnd(1));
+
+            wm.show_window(Hwnd(1));
+            assert!(wm.we_hid(Hwnd(1)), "{behaviour:?}: a switch forgot it");
+            restore(platform.as_ref(), &wm.hidden);
+            assert_eq!(
+                recorded(&path).len(),
+                1,
+                "{behaviour:?}: the stop forgot it"
+            );
+            let left = crate::recover::recover(platform.as_ref(), &path);
+            assert!(left.back.is_empty(), "{behaviour:?}: it is not back");
+            assert_eq!(
+                left.unfinished.len(),
+                1,
+                "{behaviour:?}: the start forgot it"
+            );
+
+            platform.stays_hidden.lock().unwrap().clear();
+            let back = crate::recover::recover(platform.as_ref(), &path);
+            assert_eq!(back.back, [Hwnd(1)], "{behaviour:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_stays_hidden_and_outranks_mochi_is_let_go() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let path = record_path("stays-hidden-elevated");
+            let (mut wm, platform) = manager(vec![window(1, "A")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            wm.hide_window(Hwnd(1));
+            let entries = std::fs::read(&path).unwrap();
+            platform.stays_hidden.lock().unwrap().push(Hwnd(1));
+            change(&platform, 1, |w| w.exe.clear());
+
+            restore(platform.as_ref(), &wm.hidden);
+            assert_eq!(recorded(&path), [], "{behaviour:?}: the stop");
+            std::fs::write(&path, entries).unwrap();
+            let left = crate::recover::recover(platform.as_ref(), &path);
+            assert!(left.unfinished.is_empty(), "{behaviour:?}: the start");
+        }
+    }
+
+    #[test]
+    fn a_window_shown_again_on_another_virtual_desktop_is_back() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let path = record_path("other-desktop");
+            let (mut wm, platform) = manager(vec![window(1, "A")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            wm.hide_window(Hwnd(1));
+            change(&platform, 1, |w| w.cloaked = true);
+            restore(platform.as_ref(), &wm.hidden);
+            assert_eq!(recorded(&path), [], "{behaviour:?}");
+        }
     }
 
     /// A crash record path of its own, emptied before the test runs.
