@@ -111,10 +111,16 @@ fn install(options: Options, layout: &Layout) -> i32 {
             ),
         );
     };
+    if plan::holds_on(&win::mochic_command_lines()) {
+        return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
+    }
+    let ran = win::mochi_running();
     if let Err(message) = stop_mochi(layout, Some(&payload), "open Mochi-Setup.exe again") {
+        start_again(ran, layout);
         return fail(options, "Mochi is still running", &message);
     }
     if let Err(message) = put_binaries(&layout.bin, &payload) {
+        start_again(ran, layout);
         return fail(options, "Mochi could not be installed", &message);
     }
     drop(lock);
@@ -201,6 +207,9 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
         return 0;
     }
 
+    if plan::holds_on(&win::mochic_command_lines()) {
+        return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
+    }
     // Before anything is touched, so that a refusal leaves Mochi as it was.
     let left_hidden = match give_windows_back(layout) {
         Ok(titles) => titles,
@@ -215,9 +224,11 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     };
     // Before the stop: the login start and the watchdog would bring back a
     // Mochi whose files are about to go.
+    let ran = win::mochi_running();
     note(unregister_autostart());
     remove_watchdog();
     if let Err(message) = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again") {
+        start_again(ran, layout);
         return fail(options, "Mochi is still running", &message);
     }
     for shortcut in layout.shortcuts() {
@@ -340,6 +351,13 @@ fn off_screen_record() -> plan::Record {
         Ok(bytes) => plan::read_record(&bytes),
         Err(e) if e.kind() == ErrorKind::NotFound => plan::Record::Entries(Vec::new()),
         Err(_) => plan::Record::Damaged,
+    }
+}
+
+/// Starts the Mochi that ran before a setup that gave up.
+fn start_again(ran: bool, layout: &Layout) {
+    if ran && !win::mochi_running() {
+        let _ = start_mochi(layout);
     }
 }
 

@@ -610,7 +610,7 @@ jobs:
           $errors = $null
           $script = [Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\scripts\install.ps1", [ref] $null, [ref] $errors)
           if ($errors) { throw "install.ps1 does not parse: $errors" }
-          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep'
+          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep', 'Test-HoldsOn'
           $found = $script.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $node.Name }, $true)
           if (@($found).Count -ne $wanted.Count) { throw "install.ps1 lacks one of $($wanted -join ', ')" }
           foreach ($function in $found) { . ([scriptblock]::Create($function.Extent.Text)) }
@@ -628,6 +628,19 @@ jobs:
               $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -Hidden $row[5]
               if ($step -ne $row[6]) { throw "$($row[0]): $step, expected $($row[6])" }
           }
+          $lines = @(
+              @('"C:\Users\a b\bin\mochic.exe" mcp', $true),
+              @('C:\Mochi\mochic.exe mcp', $true),
+              @('mochic start', $false),
+              @('mochic subscribe mcp', $false),
+              @('"C:\tools\mcp mcp\mochic.exe" start', $false),
+              @('', $false),
+              @($null, $false)
+          )
+          foreach ($row in $lines) {
+              if ((Test-HoldsOn -CommandLines @($row[0])) -ne $row[1]) { throw "'$($row[0])' is judged wrong" }
+          }
+          if (Test-HoldsOn -CommandLines @()) { throw 'nobody runs and somebody holds on' }
           $file = Join-Path $env:RUNNER_TEMP 'off-screen.json'
           $one = '{ "hwnd": 1, "pid": 42, "class": "Editor", "behaviour": "Cloak", "faded": false }'
           $two = '{ "hwnd": 2, "pid": 42, "class": "Editor", "behaviour": null, "faded": true }'
@@ -644,6 +657,32 @@ jobs:
           $gone = [pscustomobject] @{ Hwnd = 0; ProcessId = 42; Class = 'Editor'; OffScreen = $true }
           if ($null -ne (Get-RecordedWindow -Entry $gone)) { throw 'a window that is gone counts as living' }
           Write-Output "$($table.Count) decisions and the record are read as expected"
+
+      # A program that keeps mochic mcp open: the uninstall says so and leaves
+      # everything as it is, the running Mochi included.
+      - name: An open mochic mcp stops the uninstall before it starts
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $mochic = Join-Path $env:INSTALL_BIN 'mochic.exe'
+          $info = [Diagnostics.ProcessStartInfo]::new($mochic, 'mcp')
+          $info.RedirectStandardInput = $true
+          $info.RedirectStandardOutput = $true
+          $server = [Diagnostics.Process]::Start($info)
+          $before = @(Get-Process mochi -ErrorAction SilentlyContinue).Count
+          $setup = Join-Path (Split-Path $env:INSTALL_BIN) 'Mochi-Setup.exe'
+          $info = [Diagnostics.ProcessStartInfo]::new($setup, '--uninstall --quiet')
+          $info.UseShellExecute = $true
+          $process = [Diagnostics.Process]::Start($info)
+          if (-not $process.WaitForExit(60000)) { throw 'the quiet uninstall was still running after a minute' }
+          $server.StandardInput.Close()
+          if (-not $server.WaitForExit(10000)) { $server.Kill() }
+          if ($process.ExitCode -eq 0) { throw 'the uninstall went on although mochic mcp was open' }
+          if (@(Get-Process mochi -ErrorAction SilentlyContinue).Count -ne $before) { throw 'the refused uninstall stopped Mochi' }
+          if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Mochi -ErrorAction SilentlyContinue)) { throw 'the refused uninstall removed the start at login' }
+          if (-not (Test-Path -LiteralPath $mochic)) { throw 'the refused uninstall removed mochic.exe' }
+          Write-Output 'refused, and nothing was changed'
 
       # A crash with a window on a workspace out of view: the window is cloaked,
       # and the uninstall below has to bring it back before Mochi goes.

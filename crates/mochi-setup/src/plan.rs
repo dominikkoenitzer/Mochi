@@ -542,6 +542,33 @@ pub fn is_recorded(entry: &Recorded, pid: u32, class: &str) -> bool {
     anonymous || (entry.class == class && (entry.pid == pid || class == FRAME_CLASS))
 }
 
+/// Why nothing was changed while a program holds a `mochic mcp` open.
+pub const MOCHIC_IN_USE: &str = "Another program is using Mochi's mochic (it runs mochic mcp). Close that program first, then try again. Nothing was changed.";
+
+/// Whether one of these running mochics stays when the daemon stops.
+///
+/// `mochic mcp` runs for as long as the program that started it. Every other
+/// one ends with the daemon, and one whose command line cannot be read, a
+/// program of higher rights, is waited for like those.
+pub fn holds_on(command_lines: &[Option<String>]) -> bool {
+    command_lines
+        .iter()
+        .flatten()
+        .any(|line| first_argument(line) == Some("mcp"))
+}
+
+/// The first word after the program in a command line.
+fn first_argument(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.1,
+        None => line.split_once(char::is_whitespace)?.1,
+    };
+    rest.split_whitespace()
+        .next()
+        .map(|word| word.trim_matches('"'))
+}
+
 /// What has to happen before an uninstall touches anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiveBack {
@@ -990,6 +1017,26 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn only_an_mcp_server_outlives_the_daemon() {
+        for (line, expected) in [
+            (Some(r#""C:\Users\a b\Mochi\bin\mochic.exe" mcp"#), true),
+            (Some(r"C:\Mochi\mochic.exe mcp"), true),
+            (Some(r#"mochic  "mcp" "#), true),
+            (Some(r#""C:\Mochi\mochic.exe" subscribe bar"#), false),
+            (Some(r"mochic start"), false),
+            (Some(r"mochic subscribe mcp"), false),
+            (Some(r#""C:\tools\mcp mcp\mochic.exe" start"#), false),
+            (Some(r"C:\Mochi\mochic.exe"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let lines = [Some("mochic start".to_owned()), line.map(str::to_owned)];
+            assert_eq!(holds_on(&lines), expected, "{line:?}");
+        }
+        assert!(!holds_on(&[]));
     }
 
     #[test]

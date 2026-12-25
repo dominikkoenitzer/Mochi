@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LPARAM,
-    WIN32_ERROR, WPARAM,
+    UNICODE_STRING, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -28,7 +28,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CLOSE_BUTTON, TaskDialogIndirect,
@@ -174,19 +175,33 @@ pub fn any_mochi_running() -> bool {
 }
 
 fn running(names: &[&str]) -> bool {
+    !processes(names).is_empty()
+}
+
+/// The command line of every mochic.exe in this logon session, None for one
+/// that cannot be read.
+pub fn mochic_command_lines() -> Vec<Option<String>> {
+    processes(&["mochic.exe"])
+        .into_iter()
+        .map(command_line)
+        .collect()
+}
+
+/// The processes of this logon session with one of these file names.
+fn processes(names: &[&str]) -> Vec<u32> {
+    let mut found = Vec::new();
     unsafe {
         let mut session = 0;
         if ProcessIdToSessionId(GetCurrentProcessId(), &mut session).is_err() {
-            return false;
+            return found;
         }
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
+            return found;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = false;
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
             let len = entry
@@ -200,14 +215,59 @@ fn running(names: &[&str]) -> bool {
                 if ProcessIdToSessionId(entry.th32ProcessID, &mut theirs).is_ok()
                     && theirs == session
                 {
-                    found = true;
-                    break;
+                    found.push(entry.th32ProcessID);
                 }
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
-        found
+    }
+    found
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: i32,
+        information: *mut c_void,
+        length: u32,
+        written: *mut u32,
+    ) -> i32;
+}
+
+/// The command line a process was started with.
+fn command_line(pid: u32) -> Option<String> {
+    /// `ProcessCommandLineInformation`: a `UNICODE_STRING` and its text in one
+    /// buffer, readable with the least right there is.
+    const COMMAND_LINE: i32 = 60;
+    // SAFETY: the buffer is aligned for a pointer and its size is handed over;
+    // the string the call describes lies inside it, checked before the read.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // Room for the longest command line, 32767 characters.
+        let mut buffer = vec![0u64; 8 * 1024 + 16];
+        let bytes = (buffer.len() * size_of::<u64>()) as u32;
+        let mut written = 0;
+        let status = NtQueryInformationProcess(
+            process,
+            COMMAND_LINE,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &raw mut written,
+        );
+        let _ = CloseHandle(process);
+        if status < 0 {
+            return None;
+        }
+        let header = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        let (start, length) = (header.Buffer.0 as usize, usize::from(header.Length));
+        let from = buffer.as_ptr() as usize;
+        if start < from || start + length > from + bytes as usize {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(header.Buffer.0.cast_const(), length / 2);
+        Some(String::from_utf16_lossy(text))
     }
 }
 

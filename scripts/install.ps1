@@ -667,6 +667,25 @@ function Start-Mochi {
 }
 
 # Asked to stop, not killed: a stop puts back every window Mochi was hiding.
+# A mochic mcp runs for as long as the program that started it, so its file can
+# be neither replaced nor removed. The rule is holds_on in crates/mochi-setup.
+# One whose command line cannot be read is waited for like any other.
+function Test-HoldsOn {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowNull()][AllowEmptyString()][string[]] $CommandLines)
+    foreach ($line in $CommandLines) {
+        if ("$line" -match '^\s*(?:"[^"]*"|\S+)\s+"?mcp"?(?:\s|$)') { return $true }
+    }
+    return $false
+}
+
+function Assert-MochicIsFree {
+    $session = (Get-Process -Id $PID).SessionId
+    $mochics = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'mochic.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+    if (Test-HoldsOn -CommandLines @($mochics | ForEach-Object { $_.CommandLine })) {
+        throw "Another program is using Mochi's mochic (it runs mochic mcp). Close that program first, then try again. Nothing was changed."
+    }
+}
+
 function Stop-Mochi {
     $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue)
     if ($running.Count -eq 0) {
@@ -689,12 +708,18 @@ function Stop-Mochi {
     } finally {
         $ErrorActionPreference = $previous
     }
+    # A mochic that was talking to the daemon notices a moment later that it is
+    # gone, and holds its file until then.
     for ($i = 0; $i -lt 50; $i++) {
-        if (-not (Get-Process -Name mochi -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Process -Name mochi, mochic -ErrorAction SilentlyContinue)) {
             Write-Detail 'stopped, every window is back'
             return
         }
         Start-Sleep -Milliseconds 200
+    }
+    if (-not (Get-Process -Name mochi -ErrorAction SilentlyContinue)) {
+        Start-Mochi -Mochic $mochic
+        throw 'Something still uses mochic, so Mochi was started again. Close it, then run this again.'
     }
     throw 'Mochi did not stop within 10 seconds. Press alt + shift + e, then run this again.'
 }
@@ -797,6 +822,7 @@ function Unlock-Install {
 
 function Install-Mochi {
     Lock-Install
+    Assert-MochicIsFree
     if ($Version) {
         Save-ReleaseAsset -Tag $Version
     } elseif (-not (Find-RepoRoot)) {
@@ -1109,6 +1135,7 @@ function Restore-HiddenWindows {
 }
 
 function Uninstall-Mochi {
+    Assert-MochicIsFree
     # Before anything is touched, so that a refusal leaves Mochi as it was.
     $leftHidden = @{ Titles = @() }
     Restore-HiddenWindows
