@@ -404,6 +404,8 @@ fn a_window_that_opens_maximized_leaves_it_without_taking_the_keyboard() {
     if !desktop_available() {
         return;
     }
+    let beside = TestWindows::spawn(1, 0).expect("the window with the keyboard");
+    let front = beside.handles()[0];
     let batch = TestWindows::spawn_with(&SpawnOptions {
         maximized: true,
         ..SpawnOptions::new(1, 0)
@@ -414,10 +416,9 @@ fn a_window_that_opens_maximized_leaves_it_without_taking_the_keyboard() {
     let zoomed = || unsafe { IsZoomed(hwnd) }.as_bool();
     assert!(wait_until(zoomed), "it did not open maximized");
 
-    let front = mochi_testbed::foreground_window();
+    mochi_testbed::bring_to_front(front, DEADLINE).expect("the other window in front");
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     assert!(wait_until(|| !zoomed()), "it stayed maximized");
-    if front != window {
-        assert_ne!(mochi_testbed::foreground_window(), window);
-    }
+    // Not that `front` still has it: the other tests open windows as well.
+    assert_ne!(mochi_testbed::foreground_window(), window);
 }

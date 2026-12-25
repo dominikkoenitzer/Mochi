@@ -465,11 +465,14 @@ fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
         steps.step(&format!("{name} window leaves the others in view"), || {
             // Longer than Mochi waits before it follows a refused restore.
             std::thread::sleep(Duration::from_secs(4));
-            wait_for_tiling(&beside, 2)?;
+            wait_for_tiling(&beside, 2).map(|_| ())
+        });
+        // Mochi hands the keyboard to every window it tiles as it opens.
+        steps.step(&format!("{name} window has the keyboard"), || {
             let now = mochi_testbed::foreground_window();
             check(
-                now == front,
-                format!("the keyboard went from {front} to {now}"),
+                now == hwnd,
+                format!("it is in {now}, the new window is {hwnd}"),
             )
         });
         open.push(opened);
