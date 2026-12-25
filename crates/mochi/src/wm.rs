@@ -486,6 +486,13 @@ fn record(hidden: &Mutex<Hidden>) -> std::sync::MutexGuard<'_, Hidden> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the window is the desktop, the taskbar or another part of the shell.
+fn is_shell(info: &WindowInfo) -> bool {
+    crate::platform::types::SHELL_CLASSES
+        .iter()
+        .any(|class| class.eq_ignore_ascii_case(&info.class))
+}
+
 /// Puts every window Mochi took off screen back, and clears any alpha it set.
 ///
 /// The body of the restore hook, as a free function so that the panic hook, the
@@ -652,8 +659,8 @@ pub struct WindowManager {
     floats_for_life: HashSet<Hwnd>,
     /// Set while the user moves the focus: a command from a key or from
     /// `mochic`, the mouse with focus follows mouse, or a scratchpad they
-    /// started. Mochi's own focus moves wait while a fullscreen window is in
-    /// front; the user's do not.
+    /// started. Mochi's own focus moves wait while a fullscreen window or one
+    /// outside the layout is in front; the user's do not.
     asked_by_user: bool,
     /// Bumped on every display change, so that only the last one of a burst
     /// redraws the browser engine windows. See [`Redraw`].
@@ -1708,8 +1715,9 @@ impl WindowManager {
         {
             tracing::debug!(hwnd = %handle(id), error = %e, "could not ask the window to close");
         }
+        let mut keyboard_stayed = false;
         if let Some(id) = changes.focus {
-            self.focus_hwnd(handle(id));
+            keyboard_stayed = !self.focus_hwnd(handle(id));
             // A pure focus change, moving between containers or windows
             // without a retile, does not appear in `changes.retiled`, so
             // borders and transparency need their own nudge here or they
@@ -1717,7 +1725,8 @@ impl WindowManager {
             let targets = self.visuals_targets();
             self.visuals.update(&targets);
         } else if self.keyboard_was_left_behind(&changes)
-            && (self.asked_by_user || self.fullscreen_in_front().is_none())
+            && (self.asked_by_user
+                || (self.fullscreen_in_front().is_none() && self.untiled_in_front().is_none()))
         {
             // Nothing was named to focus and the keyboard is somewhere the user
             // is no longer looking. Handing it to the desktop is the only thing
@@ -1732,6 +1741,8 @@ impl WindowManager {
         }
         if let Some(rect) = changes.warp_mouse_to
             && self.core.mouse_follows_focus
+            // The pointer stays with the keyboard, or focus follows mouse takes both.
+            && !keyboard_stayed
             && !rect.is_empty()
         {
             let (x, y) = rect.center();
@@ -1902,21 +1913,52 @@ impl WindowManager {
             .is_none_or(|held| self.core.is_managed(window_id(held)))
     }
 
-    fn focus_hwnd(&mut self, hwnd: Hwnd) {
+    /// The window in front, when it is one Mochi leaves out of the layout: a
+    /// dialog, an ignored or elevated program, a shown scratchpad.
+    ///
+    /// Asked of Windows rather than read from `foreground`, which can be old.
+    /// A window that is merely not managed yet does not count, nor does the
+    /// shell: with the desktop in front nobody holds the keyboard.
+    fn untiled_in_front(&self) -> Option<Hwnd> {
+        let front = self.platform.foreground_window()?;
+        if self.core.is_managed(window_id(front)) {
+            return None;
+        }
+        let info = self.platform.window_info(front).ok()?;
+        let on_screen = info.visible && !info.minimized && !info.cloaked;
+        let left_out = self.scratchpad_holding(front).is_some()
+            || !self.is_candidate(&info)
+            || self.rules_say_ignore(&info);
+        (on_screen && left_out && !is_shell(&info)).then_some(front)
+    }
+
+    /// Gives a window the keyboard, unless nobody asked for it and the window
+    /// in front is one Mochi must not take it from.
+    ///
+    /// Returns false when the move was left out for that reason.
+    fn focus_hwnd(&mut self, hwnd: Hwnd) -> bool {
         if self.foreground == Some(hwnd) {
-            return;
+            return true;
         }
         if !self.asked_by_user
             && let Some(front) = self.fullscreen_in_front()
             && front != hwnd
         {
             tracing::debug!(%hwnd, %front, "a fullscreen window is in front, the focus stays with it");
-            return;
+            return false;
+        }
+        if !self.asked_by_user
+            && let Some(front) = self.untiled_in_front()
+            && front != hwnd
+        {
+            tracing::debug!(%hwnd, %front, "a window outside the layout is in front, the focus stays with it");
+            return false;
         }
         match self.platform.focus(hwnd) {
             Ok(()) => self.foreground = Some(hwnd),
             Err(e) => tracing::debug!(%hwnd, error = %e, "could not focus"),
         }
+        true
     }
 
     /// Moves every window of one workspace onto its tile.
@@ -2699,14 +2741,11 @@ impl WindowManager {
             return None;
         }
         let info = self.platform.window_info(front).ok()?;
-        let shell = crate::platform::types::SHELL_CLASSES
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&info.class));
         let kept_tiled = self
             .core
             .rules
             .keeps_fullscreen_tiled(&core_window(&info).info());
-        (!shell && !kept_tiled).then_some(front)
+        (!is_shell(&info) && !kept_tiled).then_some(front)
     }
 
     /// Reads whether a managed window is fullscreen and follows the change.
@@ -4929,7 +4968,9 @@ impl WindowManager {
         }
         if refocus {
             match self.core.focused_window_id() {
-                Some(id) => self.focus_hwnd(handle(id)),
+                Some(id) => {
+                    self.focus_hwnd(handle(id));
+                }
                 None => {
                     if let Err(e) = self.platform.focus_desktop() {
                         tracing::debug!(error = %e, "could not take the keyboard off the scratchpad");
@@ -5940,7 +5981,8 @@ mod tests {
         fn set_topmost(&self, _hwnd: Hwnd, _topmost: bool) -> Result<()> {
             Ok(())
         }
-        fn set_cursor_position(&self, _x: i32, _y: i32) -> Result<()> {
+        fn set_cursor_position(&self, x: i32, y: i32) -> Result<()> {
+            *self.cursor.lock().unwrap() = (x, y);
             Ok(())
         }
     }
@@ -12343,5 +12385,280 @@ alt + j : focus down
             platform.rect_of(Hwnd(1)),
             wm.state().rect_for_window(WindowId(1))
         );
+    }
+
+    fn sends(wm: &mut WindowManager, kind: WindowEventKind, hwnd: isize) {
+        wm.on_event(Event::Window {
+            kind,
+            hwnd: Hwnd(hwnd),
+        });
+    }
+
+    fn alters(platform: &FakePlatform, hwnd: isize, f: impl Fn(&mut WindowInfo)) {
+        f(platform
+            .windows
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w.hwnd == Hwnd(hwnd))
+            .unwrap());
+    }
+
+    /// A "save as" box over window 1: owned, so never tiled.
+    fn save_box() -> WindowInfo {
+        let mut d = window(50, "Save as");
+        d.owner = Some(Hwnd(1));
+        d
+    }
+
+    #[test]
+    fn a_window_closing_elsewhere_leaves_the_keyboard_in_the_dialog() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        assert!(
+            !wm.core.is_managed(window_id(Hwnd(50))),
+            "the dialog is not tiled"
+        );
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_eq!(
+            platform.focused.lock().unwrap().as_slice(),
+            &[] as &[Hwnd],
+            "keyboard taken from the dialog"
+        );
+    }
+
+    #[test]
+    fn a_window_minimizing_elsewhere_leaves_the_keyboard_in_the_dialog() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.focused.lock().unwrap().clear();
+        alters(&platform, 2, |w| w.minimized = true);
+        sends(&mut wm, WindowEventKind::MinimizeStart, 2);
+        assert_eq!(
+            platform.focused.lock().unwrap().as_slice(),
+            &[] as &[Hwnd],
+            "keyboard taken from the dialog"
+        );
+    }
+
+    #[test]
+    fn a_window_that_opens_behind_leaves_the_keyboard_in_the_dialog() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.focused.lock().unwrap().clear();
+        platform.windows.lock().unwrap().push(window(3, "Updater"));
+        sends(&mut wm, WindowEventKind::Shown, 3);
+        assert_eq!(
+            platform.focused.lock().unwrap().as_slice(),
+            &[] as &[Hwnd],
+            "keyboard taken from the dialog"
+        );
+    }
+
+    #[test]
+    fn closing_a_window_beside_the_focused_tile_moves_nothing() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Build")], Hwnd(1));
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert!(platform.focused.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_the_focused_tile_hands_the_keyboard_on() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Build")], Hwnd(2));
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_eq!(platform.focused.lock().unwrap().as_slice(), &[Hwnd(1)]);
+    }
+
+    #[test]
+    fn a_window_opening_from_the_desktop_gets_the_keyboard() {
+        let mut desk = window(60, "Program Manager");
+        desk.class = "Progman".into();
+        desk.exe = "explorer.exe".into();
+        let (mut wm, platform) = manager(vec![desk]);
+        sends(&mut wm, WindowEventKind::Foreground, 60);
+        platform.focused.lock().unwrap().clear();
+        platform.windows.lock().unwrap().push(window(3, "New"));
+        sends(&mut wm, WindowEventKind::Shown, 3);
+        assert_eq!(platform.focused.lock().unwrap().as_slice(), &[Hwnd(3)]);
+    }
+
+    #[test]
+    fn a_key_still_takes_the_keyboard_from_a_dialog() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.focused.lock().unwrap().clear();
+        wm.handle_command(Command::CycleFocus {
+            direction: mochi_client::CycleDirection::Next,
+        });
+        assert_eq!(platform.focused.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_tile_closing_leaves_the_keyboard_in_the_scratchpad() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(9, "scratch", 77),
+            window(1, "Editor"),
+            window(2, "Build"),
+        ]);
+        toggle(&mut wm);
+        let held = wm.scratchpads[0].hwnd.expect("the pad holds a window");
+        wm.foreground = Some(held);
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_eq!(
+            platform.focused.lock().unwrap().as_slice(),
+            &[] as &[Hwnd],
+            "keyboard taken from the scratchpad"
+        );
+    }
+
+    #[test]
+    fn a_window_closing_elsewhere_leaves_the_pointer_in_the_dialog() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        wm.core.mouse_follows_focus = true;
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.points_at(-7, -7);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_eq!(
+            *platform.cursor.lock().unwrap(),
+            (-7, -7),
+            "the pointer was pulled out of the dialog"
+        );
+    }
+
+    #[test]
+    fn the_pointer_still_follows_when_the_focused_tile_closes() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Build")], Hwnd(2));
+        wm.core.mouse_follows_focus = true;
+        platform.points_at(-7, -7);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_ne!(*platform.cursor.lock().unwrap(), (-7, -7));
+    }
+
+    #[test]
+    fn an_ignored_program_keeps_the_keyboard() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        wm.push_rule(RuleDecision::Ignore, titled("Calc"));
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(50, "Calc"));
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert!(
+            platform.focused.lock().unwrap().is_empty(),
+            "keyboard taken from an ignored program"
+        );
+    }
+
+    #[test]
+    fn the_pointer_stays_in_a_dialog_with_focus_follows_mouse() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        wm.core.mouse_follows_focus = true;
+        wm.core.focus_follows_mouse =
+            Some(mochi_core::model::FocusFollowsMouseImplementation::Mochi);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.points_at(-7, -7);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert_eq!(*platform.cursor.lock().unwrap(), (-7, -7));
+    }
+
+    #[test]
+    fn an_elevated_window_keeps_the_keyboard() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        let mut elevated = window(50, "Installer");
+        elevated.reachable = false;
+        platform.windows.lock().unwrap().insert(0, elevated);
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        platform.focused.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        sends(&mut wm, WindowEventKind::Destroyed, 2);
+        assert!(platform.focused.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_keyboard_moves_again_once_the_dialog_is_gone() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Build")]);
+        platform.windows.lock().unwrap().insert(0, save_box());
+        sends(&mut wm, WindowEventKind::Foreground, 50);
+        // The dialog dies without an event.
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(50));
+        platform.focused.lock().unwrap().clear();
+        platform.windows.lock().unwrap().push(window(3, "New"));
+        sends(&mut wm, WindowEventKind::Shown, 3);
+        assert_eq!(platform.focused.lock().unwrap().as_slice(), &[Hwnd(3)]);
+    }
+    #[test]
+    fn a_fullscreen_window_in_front_keeps_the_pointer() {
+        let (mut wm, platform) = two_screens();
+        wm.core.mouse_follows_focus = true;
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        platform.points_at(-7, -7);
+        platform.windows.lock().unwrap().push(window(9, "Updater"));
+        sends(&mut wm, WindowEventKind::Shown, 9);
+        assert_eq!(*platform.cursor.lock().unwrap(), (-7, -7));
     }
 }
