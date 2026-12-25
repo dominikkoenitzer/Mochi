@@ -5902,6 +5902,8 @@ mod tests {
         record_watch: Mutex<Option<PathBuf>>,
         /// How many entries it held at each of those moments.
         record_seen: Mutex<Vec<usize>>,
+        under_pointer: Mutex<Option<Hwnd>>,
+        button_held: std::sync::atomic::AtomicBool,
         /// Windows that refuse to be hidden.
         unhidable: Mutex<Vec<Hwnd>>,
         /// Windows that stay off screen although the call to show them is Ok.
@@ -5953,6 +5955,8 @@ mod tests {
                 vanishing: Mutex::new(Vec::new()),
                 record_watch: Mutex::new(None),
                 record_seen: Mutex::new(Vec::new()),
+                under_pointer: Mutex::new(None),
+                button_held: false.into(),
                 unhidable: Mutex::new(Vec::new()),
                 stays_hidden: Mutex::new(Vec::new()),
                 unrestorable: Mutex::new(Vec::new()),
@@ -6128,7 +6132,10 @@ mod tests {
             self.windows.lock().unwrap().first().map(|w| w.hwnd)
         }
         fn window_at(&self, _x: i32, _y: i32) -> Option<Hwnd> {
-            None
+            *self.under_pointer.lock().unwrap()
+        }
+        fn is_button_held(&self) -> bool {
+            self.button_held.load(Ordering::SeqCst)
         }
         fn cursor_position(&self) -> Result<(i32, i32)> {
             Ok(*self.cursor.lock().unwrap())
@@ -13797,5 +13804,38 @@ alt + j : focus down
             assert!(answered.is_ok(), "{name} was not answered");
         }
         assert_eq!(waited(&platform), []);
+    }
+
+    #[test]
+    fn a_drag_over_other_windows_moves_no_focus() {
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "A"), window(2, "B")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let over = |hwnd| *platform.under_pointer.lock().unwrap() = Some(Hwnd(hwnd));
+        let held = |on| platform.button_held.store(on, Ordering::SeqCst);
+        let reported = || {
+            // Several looks at the pointer, so silence means something.
+            std::thread::sleep(crate::events::mouse::POLL_INTERVAL * 4);
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    Event::MouseFocus { hwnd } => Some(hwnd.0),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        over(1);
+        let seen: Arc<dyn Platform> = Arc::clone(&platform) as _;
+        let mut tracker = crate::events::mouse::MouseTracker::start(tx, seen, true).unwrap();
+        assert_eq!(reported(), [1]);
+        held(true);
+        over(2);
+        assert_eq!(reported(), [0isize; 0], "in the middle of a drag");
+        over(1);
+        held(false);
+        assert_eq!(reported(), [0isize; 0], "back where the drag began");
+        held(true);
+        over(2);
+        held(false);
+        assert_eq!(reported(), [2], "let go over another window");
+        tracker.stop();
     }
 }

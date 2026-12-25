@@ -181,6 +181,10 @@ impl Platform for SimulatedMonitors {
         self.inner.cursor_position()
     }
 
+    fn is_button_held(&self) -> bool {
+        self.inner.is_button_held()
+    }
+
     fn is_maximized(&self, hwnd: Hwnd) -> bool {
         self.inner.is_maximized(hwnd)
     }

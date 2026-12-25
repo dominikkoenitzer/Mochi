@@ -33,6 +33,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, EnumChildWindows,
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
@@ -437,6 +440,17 @@ fn from_hwnd(h: HWND) -> Hwnd {
 
 fn rect(r: RECT) -> Rect {
     Rect::new(r.left, r.top, r.right, r.bottom)
+}
+
+/// Whether a mouse button is held down.
+///
+/// The button itself, not what it does: with left and right swapped in the
+/// Windows settings a held one is still a held one.
+pub fn is_button_held() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        // SAFETY: a plain read; the sign bit says that the key is down.
+        .any(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0)
 }
 
 /// True when the handle still refers to a live window.
@@ -1066,6 +1080,10 @@ impl Platform for Win32Platform {
         let mut p = POINT::default();
         unsafe { GetCursorPos(&raw mut p) }.context("GetCursorPos failed")?;
         Ok((p.x, p.y))
+    }
+
+    fn is_button_held(&self) -> bool {
+        is_button_held()
     }
 
     fn is_maximized(&self, h: Hwnd) -> bool {

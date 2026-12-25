@@ -28,7 +28,7 @@ pub use types::{
     FRAME_HOST, Hwnd, MonitorInfo, NO_TILING, Unmanageable, WindowInfo, WindowShape, is_frame_host,
     is_fullscreen, is_manageable, is_manageable_with,
 };
-pub use win32::Win32Platform;
+pub use win32::{Win32Platform, is_button_held};
 
 /// Nothing on this system can cloak this window: the shell has no view for it
 /// and DWM only cloaks windows of the calling process.
@@ -217,6 +217,11 @@ pub trait Platform: Send + Sync {
 
     /// The mouse position in virtual screen coordinates.
     fn cursor_position(&self) -> Result<(i32, i32)>;
+
+    /// Whether a mouse button is held down.
+    fn is_button_held(&self) -> bool {
+        false
+    }
 
     /// Whether Windows currently has the window maximized.
     ///
