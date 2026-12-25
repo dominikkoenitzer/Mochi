@@ -5167,11 +5167,13 @@ impl WindowManager {
     }
 
     /// Points the model back at the window that has the keyboard, after
-    /// windows were taken in: the last of them is its focus.
+    /// windows were taken in: the last of them is its focus. A hidden one only
+    /// when it was reported in front. Windows can go on naming the one Mochi
+    /// has just hidden.
     fn follow_front(&mut self) {
         if let Some(front) = self.platform.foreground_window()
             && self.core.is_managed(window_id(front))
-            && !self.we_hid(front)
+            && (self.foreground == Some(front) || !self.we_hid(front))
         {
             self.window_focused(front);
         }
@@ -15439,5 +15441,42 @@ alt + j : focus down
         assert!(!wm.we_hid(Hwnd(1)) && wm.we_hid(Hwnd(2)), "after a rule");
         assert_eq!(keyboard_moves(&platform).1, 0, "after a rule");
         assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_window_that_came_to_the_front_in_a_pause_is_not_left_hidden() {
+        for chat in [false, true] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Mail"), window(2, "Editor")], Hwnd(1));
+            wm.handle_command(Command::MoveToWorkspace { index: 1 });
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            assert!(wm.we_hid(Hwnd(1)));
+            sends(&mut wm, WindowEventKind::Foreground, 2);
+            wm.handle_command(Command::TogglePause);
+            // Mail brings itself to the front, where the fake has it.
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+            if chat {
+                platform.windows.lock().unwrap().push(window(3, "Chat"));
+                sends(&mut wm, WindowEventKind::Created, 3);
+            }
+            wm.handle_command(Command::TogglePause);
+            assert!(!wm.we_hid(Hwnd(1)), "chat: {chat}");
+        }
+    }
+
+    #[test]
+    fn leaving_a_pause_on_an_empty_workspace_stays_on_it() {
+        // Windows can still name the window Mochi has just hidden as the one in front.
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(1)));
+        assert_eq!(platform.foreground_window(), Some(Hwnd(1)));
+        wm.handle_command(Command::TogglePause);
+        wm.handle_command(Command::TogglePause);
+        assert!(
+            wm.we_hid(Hwnd(1)),
+            "the pause brought the old workspace back"
+        );
+        assert!(wm.core.visible_window_ids().is_empty());
     }
 }
