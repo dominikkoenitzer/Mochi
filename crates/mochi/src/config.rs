@@ -983,7 +983,14 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let path = file.clone();
         let thread = std::thread::spawn(move || {
-            settle(&received, &tx, &path, &[path.clone()], aim, Nothing);
+            settle(
+                &received,
+                &tx,
+                &path,
+                std::slice::from_ref(&path),
+                aim,
+                Nothing,
+            );
         });
         // A namesake above it, while the folder is still missing.
         signals.send(Signal::Changed).unwrap();

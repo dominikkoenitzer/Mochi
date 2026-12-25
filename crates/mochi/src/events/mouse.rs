@@ -113,10 +113,9 @@ fn poll_loop(tx: &EventSender, platform: &dyn Platform, enabled: &AtomicBool, st
         if let Ok((x, y)) = platform.cursor_position()
             && let Some(under) = platform.window_at(x, y)
             && let Some(hwnd) = hover.over(under, platform.is_button_held())
+            && tx.send(Event::MouseFocus { hwnd }).is_err()
         {
-            if tx.send(Event::MouseFocus { hwnd }).is_err() {
-                return;
-            }
+            return;
         }
         std::thread::sleep(POLL_INTERVAL);
     }

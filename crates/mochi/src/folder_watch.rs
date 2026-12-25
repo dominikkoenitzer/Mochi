@@ -103,7 +103,7 @@ mod tests {
         let (mut aim, mut fake) = (Aim::new(folder.clone()), Fake::default());
 
         aim.step(&mut fake).unwrap();
-        assert_eq!(fake.on, [root.clone()]);
+        assert_eq!(fake.on, std::slice::from_ref(&root));
         assert!(!aim.has_arrived());
 
         std::fs::create_dir(&config).unwrap();
