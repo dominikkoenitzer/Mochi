@@ -126,6 +126,10 @@ alt + h : mochic focus left
 With the `mochic` prefix a command that does not parse is an error at load time
 instead of a shell line that fails later.
 
+A line for PowerShell that starts with a program in double quotes, such as
+`"C:\Program Files\App\app.exe" --new`, runs that program. PowerShell on its own
+would only print the text.
+
 ### Groups
 
 One bracket group on each side expands pairwise:
