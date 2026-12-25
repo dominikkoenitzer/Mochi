@@ -1043,14 +1043,25 @@ function Get-GiveBackStep {
         [Parameter(Mandatory)][bool] $Running,
         [Parameter(Mandatory)][bool] $Installed,
         [Parameter(Mandatory)][string] $State,
-        # How many recorded windows live, and how many of them are off screen.
+        # How many recorded windows live, and how many of those Mochi took off
+        # screen are hidden right now.
         [Parameter(Mandatory)][int] $Living,
-        [Parameter(Mandatory)][int] $OffScreen
+        [Parameter(Mandatory)][int] $Hidden
     )
     if ($Running) { return 'nothing' }
     if ($Installed -and (($State -eq 'damaged') -or ($Living -gt 0))) { return 'start' }
-    if ($OffScreen -gt 0) { return 'refuse' }
+    if ($Hidden -gt 0) { return 'refuse' }
     return 'nothing'
+}
+
+# The recorded windows Mochi took off screen that are hidden right now.
+function Get-StillHidden {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries)
+    foreach ($entry in $Entries) {
+        if (-not $entry.OffScreen) { continue }
+        $window = Get-RecordedWindow -Entry $entry
+        if (($null -ne $window) -and $window.Hidden) { $window }
+    }
 }
 
 # Has the windows a dead Mochi left hidden brought back, by starting Mochi:
@@ -1061,37 +1072,40 @@ function Restore-HiddenWindows {
     $stillHidden = 'Some windows are still hidden, and starting Mochi brings them back.'
     $record = Get-OffScreenRecord -Path $path
     $living = @($record.Entries | Where-Object { $null -ne (Get-RecordedWindow -Entry $_) })
-    $offScreen = @($living | Where-Object { $_.OffScreen })
+    $hidden = @(Get-StillHidden -Entries $living)
     $mochic = Join-Path $BinDir 'mochic.exe'
     $installed = (Test-Path -LiteralPath $mochic) -and (Test-Path -LiteralPath (Join-Path $BinDir 'mochi.exe'))
     $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue).Count -gt 0
-    $step = Get-GiveBackStep -Running $running -Installed $installed -State $record.State -Living $living.Count -OffScreen $offScreen.Count
+    $step = Get-GiveBackStep -Running $running -Installed $installed -State $record.State -Living $living.Count -Hidden $hidden.Count
     if ($step -eq 'nothing') { return }
     if ($step -eq 'refuse') { throw $stillHidden }
 
     Write-Step 'bringing hidden windows back'
     if (-not $PSCmdlet.ShouldProcess('Mochi', 'start it, so that it brings hidden windows back')) { return }
     Start-Mochi -Mochic $mochic
+    $answered = $false
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         for ($i = 0; $i -lt 50; $i++) {
             & $mochic state 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { break }
+            if ($LASTEXITCODE -eq 0) { $answered = $true; break }
             Start-Sleep -Milliseconds 200
         }
     } finally {
         $ErrorActionPreference = $previous
     }
     Stop-Mochi
+    if (-not $answered) { throw 'Mochi did not start, and it has to give windows back before it can be removed.' }
 
-    $after = Get-OffScreenRecord -Path $path
-    $owed = @($after.Entries | Where-Object { $_.OffScreen -and ($null -ne (Get-RecordedWindow -Entry $_)) })
-    if ($owed.Count -gt 0) { throw $stillHidden }
-    foreach ($entry in $offScreen) {
-        $window = Get-RecordedWindow -Entry $entry
-        if (($null -ne $window) -and $window.Hidden) { $leftHidden.Titles += $window.Title }
+    # A window whose program was slow to answer comes back a moment later.
+    for ($i = 0; $i -lt 10; $i++) {
+        $owed = @(Get-StillHidden -Entries (Get-OffScreenRecord -Path $path).Entries)
+        if ($owed.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
     }
+    if ($owed.Count -gt 0) { throw $stillHidden }
+    $leftHidden.Titles = @(Get-StillHidden -Entries $living | ForEach-Object { $_.Title })
 }
 
 function Uninstall-Mochi {

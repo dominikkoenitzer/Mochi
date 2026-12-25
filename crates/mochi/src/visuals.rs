@@ -68,6 +68,9 @@ pub struct Visuals {
     hidden: Arc<Mutex<Hidden>>,
     borders: Arc<Mutex<Option<BorderManager>>>,
     transparency: Option<TransparencyManager>,
+    /// The manager of a transparency that was turned off while a program it
+    /// had faded did not answer. It still owes that window.
+    retired: Option<TransparencyManager>,
     animator: Option<Animator>,
     animation: AnimationConfig,
     /// The windows an animation is still moving, and until when.
@@ -107,6 +110,7 @@ impl Visuals {
             hidden,
             borders: Arc::new(Mutex::new(None)),
             transparency: None,
+            retired: None,
             animator: None,
             animation: AnimationConfig::default(),
             moving: Mutex::new(HashMap::new()),
@@ -162,22 +166,38 @@ impl Visuals {
         if on {
             match &mut self.transparency {
                 Some(manager) => manager.set_alpha(alpha),
-                None => self.transparency = Some(TransparencyManager::new(alpha)),
+                None => {
+                    let mut manager = self
+                        .retired
+                        .take()
+                        .unwrap_or_else(|| TransparencyManager::new(alpha));
+                    manager.set_alpha(alpha);
+                    self.transparency = Some(manager);
+                }
             }
             return;
         }
-        let still = match self.transparency.take() {
-            Some(mut manager) => {
-                let faded = self.faded.iter().copied();
-                manager.set_silent(Self::silent_of(self.platform.as_ref(), faded));
-                if let Err(e) = manager.clear_all() {
-                    tracing::error!(error = %e, "could not clear transparency");
-                }
-                Self::still_faded(&self.faded, Some(&manager))
-            }
-            None => BTreeSet::new(),
+        if let Some(manager) = self.transparency.take() {
+            self.retired = Some(manager);
+        }
+        self.settle_fades();
+    }
+
+    /// Puts back what a transparency that is off still has faded.
+    fn settle_fades(&mut self) {
+        let Some(mut manager) = self.retired.take() else {
+            return;
         };
+        let faded = self.faded.iter().copied();
+        manager.set_silent(Self::silent_of(self.platform.as_ref(), faded));
+        if let Err(e) = manager.clear_all() {
+            tracing::error!(error = %e, "could not clear transparency");
+        }
+        let still = Self::still_faded(&self.faded, Some(&manager));
         self.unfade_all(&still);
+        if !still.is_empty() {
+            self.retired = Some(manager);
+        }
     }
 
     fn apply_animation_settings(&mut self, config: &Config) {
@@ -338,7 +358,7 @@ impl Visuals {
     #[must_use]
     pub fn fades_due(&self, targets: &VisualsTargets) -> Vec<Hwnd> {
         if self.transparency.is_none() {
-            return Vec::new();
+            return self.faded();
         }
         let wanted: BTreeSet<Hwnd> = targets.unfocused.iter().copied().collect();
         self.faded.symmetric_difference(&wanted).copied().collect()
@@ -397,6 +417,7 @@ impl Visuals {
                 .collect();
             self.sync_fade_record(now);
         }
+        self.settle_fades();
     }
 
     /// Moves the border of one window that moved by itself, keeping the kind
@@ -513,8 +534,12 @@ impl Visuals {
                 tracing::error!(error = %e, "could not clear transparency");
             }
         }
-        let still = Self::still_faded(&self.faded, self.transparency.as_ref());
-        self.unfade_all(&still);
+        if self.retired.is_some() {
+            self.settle_fades();
+        } else {
+            let still = Self::still_faded(&self.faded, self.transparency.as_ref());
+            self.unfade_all(&still);
+        }
         if let Some(animator) = &self.animator {
             let _ = animator.cancel_all();
         }
@@ -557,6 +582,7 @@ impl Visuals {
             manager.stop();
         }
         self.transparency = None;
+        self.retired = None;
     }
 }
 

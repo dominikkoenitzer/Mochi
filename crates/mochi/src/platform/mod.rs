@@ -4,7 +4,7 @@
 //! swapped for a logger with `--dry-run`, and so the tiling logic in
 //! `mochi-core` can be exercised without a desktop.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
 use anyhow::Result;
@@ -49,13 +49,23 @@ impl std::error::Error for CloakUnsupported {}
 ///
 /// A frozen program holds up every call that waits on its window, and the loop
 /// is one thread: while it waits, no key works and `mochic stop` is not heard.
+///
+/// What was written to a silent window waits in its queue, and its first answer
+/// can come before that queue has run. So it stays behind until it answers a
+/// second time: a direct call in between would overtake the ones before it.
 #[derive(Debug, Default)]
-pub struct Silent(RwLock<BTreeSet<Hwnd>>);
+pub struct Silent(RwLock<BTreeMap<Hwnd, Standing>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Silent,
+    Behind,
+}
 
 impl Silent {
     /// Nobody is silent yet.
     pub const fn new() -> Self {
-        Self(RwLock::new(BTreeSet::new()))
+        Self(RwLock::new(BTreeMap::new()))
     }
 
     /// Asks each window again and keeps the answer.
@@ -64,8 +74,10 @@ impl Silent {
             let silent = !answers(hwnd);
             let mut list = self.0.write().unwrap_or_else(PoisonError::into_inner);
             if !silent {
-                list.remove(&hwnd);
-            } else if list.insert(hwnd) {
+                if list.remove(&hwnd) == Some(Standing::Silent) {
+                    list.insert(hwnd, Standing::Behind);
+                }
+            } else if list.insert(hwnd, Standing::Silent) != Some(Standing::Silent) {
                 tracing::info!(%hwnd, "the program does not answer, mochi does not wait for it");
             }
         }
@@ -76,7 +88,16 @@ impl Silent {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&hwnd)
+            .get(&hwnd)
+            == Some(&Standing::Silent)
+    }
+
+    /// Whether what was posted to this window may still be waiting.
+    pub fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&hwnd)
     }
 }
 
@@ -313,6 +334,12 @@ pub trait Platform: Send + Sync {
         false
     }
 
+    /// Whether what was posted to the window may not have run yet: it is
+    /// silent, or it has only just begun to answer again.
+    fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.is_silent(hwnd)
+    }
+
     // ---- writes ---------------------------------------------------------
 
     /// WRITE. Moves and resizes several windows in one `DeferWindowPos` batch.
@@ -388,7 +415,7 @@ pub fn new(
 
 #[cfg(test)]
 mod tests {
-    use super::on_connection;
+    use super::{Hwnd, Silent, on_connection};
 
     #[derive(Debug, PartialEq, Eq)]
     enum Failure {
@@ -446,5 +473,18 @@ mod tests {
             (Err(Failure::NoView), vec![0], Some(0))
         );
         assert_eq!(run(Some(0), true, |_| Ok(())), (Ok(()), vec![0], Some(0)));
+    }
+
+    #[test]
+    fn a_window_is_behind_until_its_second_answer() {
+        let (silent, hwnd) = (Silent::new(), Hwnd(1));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.is_behind(hwnd), "a healthy program");
+        silent.ask(&[hwnd], |_| false);
+        assert!(silent.contains(hwnd) && silent.is_behind(hwnd));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.contains(hwnd) && silent.is_behind(hwnd));
+        silent.ask(&[hwnd], |_| true);
+        assert!(!silent.contains(hwnd) && !silent.is_behind(hwnd));
     }
 }

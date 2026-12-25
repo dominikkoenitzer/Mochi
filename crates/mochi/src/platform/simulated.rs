@@ -225,6 +225,10 @@ impl Platform for SimulatedMonitors {
         self.inner.is_silent(hwnd)
     }
 
+    fn is_behind(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_behind(hwnd)
+    }
+
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
         self.inner.set_positions(placements)
     }

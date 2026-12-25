@@ -318,14 +318,15 @@ impl Workspace {
     /// The handle of the focused window, whatever mode the workspace is in.
     #[must_use]
     pub fn focused_window_id(&self) -> Option<WindowId> {
+        // First, because a floating window lies over a maximize and a monocle.
+        if self.focus_is_floating() {
+            return self.floating_windows.focused().map(|w| w.id);
+        }
         if let Some(window) = &self.maximized_window {
             return Some(window.id);
         }
         if let Some(container) = &self.monocle_container {
             return container.focused_window_id();
-        }
-        if self.focus_is_floating() {
-            return self.floating_windows.focused().map(|w| w.id);
         }
         self.containers
             .focused()
@@ -336,6 +337,7 @@ impl Workspace {
     /// in this workspace.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
         if self.maximized_window.as_ref().is_some_and(|w| w.id == id) {
+            self.focus_is_floating = false;
             return true;
         }
         if self
@@ -343,6 +345,7 @@ impl Workspace {
             .as_mut()
             .is_some_and(|c| c.focus_window(id))
         {
+            self.focus_is_floating = false;
             return true;
         }
         if let Some(idx) = self.floating_windows.position(|w| w.id == id) {
@@ -939,9 +942,7 @@ impl Workspace {
             let Some(window) = self.floating_windows.remove_focused() else {
                 return false;
             };
-            if self.floating_windows.is_empty() {
-                self.focus_is_floating = false;
-            }
+            self.focus_is_floating = false;
             self.maximized_window = Some(window);
             self.maximized_restore = Some(Restore {
                 anchor: None,

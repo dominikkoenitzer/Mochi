@@ -2010,12 +2010,18 @@ fn a_frozen_program_does_not_hold_up_the_daemon() {
         quickly(&Command::CycleFocus {
             direction: CycleDirection::Next,
         })?;
+        // The daemon's own word: Windows may refuse to move the keyboard off a
+        // frozen program, and that is not Mochi's to decide.
         wait_for(STEP, || {
-            healthy
-                .handles()
-                .contains(&mochi_testbed::foreground_window())
+            focused_window().is_some_and(|hwnd| healthy.handles().contains(&hwnd))
         })
-        .map_err(|_| "the keyboard stayed with the frozen window".to_owned())
+        .map_err(|_| "the focus stayed with the frozen window".to_owned())
+    });
+
+    steps.step("a workspace away and back is answered", || {
+        quickly(&Command::FocusWorkspace { index: 1 })?;
+        quickly(&Command::FocusWorkspace { index: 0 })?;
+        check(managed_count() == 3, "the frozen window lost its place")
     });
 
     steps.step("stop is answered while the window is still frozen", || {

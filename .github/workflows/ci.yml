@@ -618,14 +618,14 @@ jobs:
               @('no record or an empty one', $false, $true, 'entries', 0, 0, 'nothing'),
               @('a damaged record', $false, $true, 'damaged', 0, 0, 'start'),
               @('damaged and no Mochi', $false, $false, 'damaged', 0, 0, 'nothing'),
-              @('a living window', $false, $true, 'entries', 1, 1, 'start'),
-              @('a living faded window', $false, $true, 'entries', 1, 0, 'start'),
+              @('a hidden window', $false, $true, 'entries', 1, 1, 'start'),
+              @('a faded window', $false, $true, 'entries', 1, 0, 'start'),
               @('Mochi runs', $true, $true, 'entries', 1, 1, 'nothing'),
-              @('a living window and no Mochi', $false, $false, 'entries', 1, 1, 'refuse'),
-              @('faded and no Mochi', $false, $false, 'entries', 1, 0, 'nothing')
+              @('a hidden window and no Mochi', $false, $false, 'entries', 1, 1, 'refuse'),
+              @('back already and no Mochi', $false, $false, 'entries', 1, 0, 'nothing')
           )
           foreach ($row in $table) {
-              $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -OffScreen $row[5]
+              $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -Hidden $row[5]
               if ($step -ne $row[6]) { throw "$($row[0]): $step, expected $($row[6])" }
           }
           $file = Join-Path $env:RUNNER_TEMP 'off-screen.json'

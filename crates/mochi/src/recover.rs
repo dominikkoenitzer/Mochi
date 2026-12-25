@@ -238,8 +238,8 @@ pub fn undo_hiding(platform: &dyn Platform, hwnd: Hwnd, behaviour: HidingBehavio
         HidingBehaviour::Minimize => platform.show(hwnd, ShowState::Restore)?,
         HidingBehaviour::Hide => platform.show(hwnd, ShowState::ShowNoActivate)?,
     }
-    if platform.is_silent(hwnd) {
-        anyhow::bail!("its program does not answer, the window comes back once it does");
+    if platform.is_behind(hwnd) {
+        anyhow::bail!("its program does not answer yet, the window comes back once it does");
     }
     let undone = || {
         platform

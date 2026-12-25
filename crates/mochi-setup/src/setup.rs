@@ -274,10 +274,6 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
 /// Answers the titles of the windows Mochi let go of without bringing them
 /// back, and an error when nothing may be removed.
 fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
-    let lives = |entry: &plan::Recorded| {
-        win::window(entry.hwnd)
-            .is_some_and(|window| plan::is_recorded(entry, window.pid, &window.class))
-    };
     let mut installed = layout.clone();
     if !installed.mochi().is_file()
         && let Some(bin) = other_bin(layout)
@@ -286,31 +282,53 @@ fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
     }
     let before = off_screen_record();
     let there = installed.mochi().is_file() && installed.mochic().is_file();
-    match plan::give_back(win::mochi_running(), there, &before, lives) {
+    match plan::give_back(win::mochi_running(), there, &before, owed(&before)) {
         plan::GiveBack::Nothing => return Ok(Vec::new()),
         plan::GiveBack::Refuse => return Err(plan::WINDOWS_STILL_HIDDEN.to_owned()),
         plan::GiveBack::StartAndStop => {}
     }
     let mochic = installed.mochic();
     let answers = || matches!(win::run_hidden(&mochic, &["state"]), Ok((0, _)));
-    // One that does not start leaves the record as it is, which is asked below.
-    if start_mochi(&installed).is_ok() {
-        win::wait_for(Duration::from_secs(10), answers);
-    }
+    let started =
+        start_mochi(&installed).is_ok() && win::wait_for(Duration::from_secs(10), answers);
     stop_mochi(&installed, payload().as_ref(), "uninstall Mochi again")?;
-    if plan::still_hidden(&off_screen_record(), lives) {
+    if !started {
+        return Err(plan::MOCHI_DID_NOT_START.to_owned());
+    }
+    // A window whose program was slow to answer comes back a moment later.
+    if !win::wait_for(Duration::from_secs(2), || {
+        owed(&off_screen_record()).hidden == 0
+    }) {
         return Err(plan::WINDOWS_STILL_HIDDEN.to_owned());
     }
-    let plan::Record::Entries(entries) = before else {
-        return Ok(Vec::new());
-    };
-    Ok(entries
-        .iter()
-        .filter(|entry| entry.off_screen && lives(entry))
-        .filter_map(|entry| win::window(entry.hwnd))
-        .filter(|window| window.hidden)
-        .map(|window| window.title)
+    Ok(recorded_windows(&before)
+        .into_iter()
+        .filter(|(entry, window)| entry.off_screen && window.hidden)
+        .map(|(_, window)| window.title)
         .collect())
+}
+
+/// The windows of the record that still exist, as they are right now.
+fn recorded_windows(record: &plan::Record) -> Vec<(plan::Recorded, win::Window)> {
+    let plan::Record::Entries(entries) = record else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| Some((entry.clone(), win::window(entry.hwnd)?)))
+        .filter(|(entry, window)| plan::is_recorded(entry, window.pid, &window.class))
+        .collect()
+}
+
+fn owed(record: &plan::Record) -> plan::Owed {
+    let windows = recorded_windows(record);
+    plan::Owed {
+        living: windows.len(),
+        hidden: windows
+            .iter()
+            .filter(|(entry, window)| entry.off_screen && window.hidden)
+            .count(),
+    }
 }
 
 fn off_screen_record() -> plan::Record {

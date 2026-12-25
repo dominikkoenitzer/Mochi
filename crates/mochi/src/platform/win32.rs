@@ -398,7 +398,7 @@ fn cloak_refused(
 /// `ShowWindow`, posted to the window's own thread when [`holds_gpu_child`]
 /// says so or its program does not answer.
 fn set_show_state(h: HWND, cmd: SHOW_WINDOW_CMD) -> Result<()> {
-    if !holds_gpu_child(h) && !SILENT.contains(from_hwnd(h)) {
+    if !holds_gpu_child(h) && !SILENT.is_behind(from_hwnd(h)) {
         // Answers with the previous visibility, not with a success flag.
         let _ = unsafe { ShowWindow(h, cmd) };
         return Ok(());
@@ -1217,11 +1217,15 @@ impl Platform for Win32Platform {
         SILENT.contains(h)
     }
 
+    fn is_behind(&self, h: Hwnd) -> bool {
+        SILENT.is_behind(h)
+    }
+
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
         let (posted, batched): (Vec<WindowPlacement>, Vec<WindowPlacement>) = placements
             .iter()
             .copied()
-            .partition(|p| SILENT.contains(p.hwnd) || holds_gpu_child(hwnd(p.hwnd)));
+            .partition(|p| SILENT.is_behind(p.hwnd) || holds_gpu_child(hwnd(p.hwnd)));
         // Posted first: those return at once, while the batch blocks on every
         // application in it.
         let moved = self.set_positions_individually(&posted, SWP_ASYNCWINDOWPOS);
@@ -1268,7 +1272,7 @@ impl Platform for Win32Platform {
         // maximized. Hiding and showing are not that, and whoever reads the
         // window next has to find it as it was told to be.
         let posted = !matches!(state, ShowState::ShowNoActivate | ShowState::Hide);
-        if posted || SILENT.contains(h) {
+        if posted || SILENT.is_behind(h) {
             return set_show_state(hwnd(h), cmd);
         }
         let _ = unsafe { ShowWindow(hwnd(h), cmd) };

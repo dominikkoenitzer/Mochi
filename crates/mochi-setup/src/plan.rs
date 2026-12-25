@@ -553,39 +553,37 @@ pub enum GiveBack {
     Refuse,
 }
 
-pub fn give_back(
-    running: bool,
-    installed: bool,
-    record: &Record,
-    lives: impl Fn(&Recorded) -> bool,
-) -> GiveBack {
+/// What the windows in the record look like right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owed {
+    /// Windows that still exist, faded ones among them.
+    pub living: usize,
+    /// Those Mochi took off screen that are hidden at this moment.
+    pub hidden: usize,
+}
+
+pub fn give_back(running: bool, installed: bool, record: &Record, owed: Owed) -> GiveBack {
     if running {
         return GiveBack::Nothing;
     }
-    match record {
-        // A start moves the file aside and still finds what it can. Without a
-        // Mochi nobody can read it, and it must not keep Mochi here for good.
-        Record::Damaged if installed => GiveBack::StartAndStop,
-        Record::Damaged => GiveBack::Nothing,
-        Record::Entries(entries) if installed && entries.iter().any(&lives) => {
-            GiveBack::StartAndStop
-        }
-        Record::Entries(_) if still_hidden(record, lives) => GiveBack::Refuse,
-        Record::Entries(_) => GiveBack::Nothing,
+    // A start moves a damaged file aside and still finds what it can. Without
+    // a Mochi nobody can read it, and it must not keep Mochi here for good.
+    if installed && (*record == Record::Damaged || owed.living > 0) {
+        return GiveBack::StartAndStop;
     }
-}
-
-/// Whether the record names a living window that is off screen.
-pub fn still_hidden(record: &Record, lives: impl Fn(&Recorded) -> bool) -> bool {
-    match record {
-        Record::Damaged => false,
-        Record::Entries(entries) => entries.iter().any(|entry| entry.off_screen && lives(entry)),
+    if owed.hidden > 0 {
+        return GiveBack::Refuse;
     }
+    GiveBack::Nothing
 }
 
 /// Why nothing was removed.
 pub const WINDOWS_STILL_HIDDEN: &str =
     "Some windows are still hidden, and starting Mochi brings them back.";
+
+/// Why nothing was removed, when Mochi did not start to give windows back.
+pub const MOCHI_DID_NOT_START: &str =
+    "Mochi did not start, and it has to give windows back before it can be removed.";
 
 /// The closing line for windows Mochi let go of without bringing them back.
 /// None when there are none.
@@ -932,50 +930,66 @@ mod tests {
     #[test]
     fn hidden_windows_decide_what_comes_before_an_uninstall() {
         use GiveBack::{Nothing, Refuse, StartAndStop};
-        let empty = Record::Entries(Vec::new());
-        let hidden = Record::Entries(vec![recorded(1, true)]);
-        let faded = Record::Entries(vec![recorded(1, false)]);
-        let dead = Record::Entries(vec![recorded(2, true)]);
-        let lives = |entry: &Recorded| entry.hwnd == 1;
-        for (case, running, installed, record, expected) in [
-            ("no record or an empty one", false, true, &empty, Nothing),
+        let entries = Record::Entries(Vec::new());
+        let owed = |living, hidden| Owed { living, hidden };
+        for (case, running, installed, record, owed, expected) in [
+            ("no record", false, true, &entries, owed(0, 0), Nothing),
             (
-                "a damaged record",
+                "damaged",
                 false,
                 true,
                 &Record::Damaged,
+                owed(0, 0),
                 StartAndStop,
             ),
             (
-                "damaged and no Mochi",
+                "damaged, no Mochi",
                 false,
                 false,
                 &Record::Damaged,
+                owed(0, 0),
                 Nothing,
             ),
-            ("a living window", false, true, &hidden, StartAndStop),
-            ("a living faded window", false, true, &faded, StartAndStop),
-            ("only dead windows", false, true, &dead, Nothing),
-            ("Mochi runs", true, true, &hidden, Nothing),
             (
-                "a living window and no Mochi",
+                "a hidden window",
+                false,
+                true,
+                &entries,
+                owed(1, 1),
+                StartAndStop,
+            ),
+            (
+                "a faded window",
+                false,
+                true,
+                &entries,
+                owed(1, 0),
+                StartAndStop,
+            ),
+            ("Mochi runs", true, true, &entries, owed(1, 1), Nothing),
+            (
+                "hidden, no Mochi",
                 false,
                 false,
-                &hidden,
+                &entries,
+                owed(1, 1),
                 Refuse,
             ),
-            ("faded and no Mochi", false, false, &faded, Nothing),
-            ("dead windows and no Mochi", false, false, &dead, Nothing),
+            (
+                "back already, no Mochi",
+                false,
+                false,
+                &entries,
+                owed(1, 0),
+                Nothing,
+            ),
         ] {
             assert_eq!(
-                give_back(running, installed, record, lives),
+                give_back(running, installed, record, owed),
                 expected,
                 "{case}"
             );
         }
-        assert!(still_hidden(&hidden, lives));
-        assert!(!still_hidden(&faded, lives), "a faded window is on screen");
-        assert!(!still_hidden(&dead, lives));
     }
 
     #[test]

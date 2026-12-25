@@ -1570,6 +1570,9 @@ impl State {
         if focus {
             destination.add_floating_window(window);
             self.monitors_mut().focus(to);
+        } else if destination.focused_window_id().is_none() {
+            // Alone there, it is what the keys find when they go to that screen.
+            destination.add_floating_window(window);
         } else {
             destination.floating_windows_mut().push(window);
         }
