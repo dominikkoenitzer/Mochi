@@ -624,7 +624,7 @@ jobs:
           $errors = $null
           $script = [Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\scripts\install.ps1", [ref] $null, [ref] $errors)
           if ($errors) { throw "install.ps1 does not parse: $errors" }
-          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep', 'Test-HoldsOn'
+          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep', 'Get-NotStartedStep', 'Test-HoldsOn'
           $found = $script.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $node.Name }, $true)
           if (@($found).Count -ne $wanted.Count) { throw "install.ps1 lacks one of $($wanted -join ', ')" }
           foreach ($function in $found) { . ([scriptblock]::Create($function.Extent.Text)) }
@@ -641,6 +641,10 @@ jobs:
           foreach ($row in $table) {
               $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -Hidden $row[5]
               if ($step -ne $row[6]) { throw "$($row[0]): $step, expected $($row[6])" }
+          }
+          foreach ($row in @(@('entries', 1, 'refuse'), @('entries', 0, 'go on'), @('damaged', 0, 'unsure'))) {
+              $step = Get-NotStartedStep -State $row[0] -Hidden $row[1]
+              if ($step -ne $row[2]) { throw "no start, $($row[0]), $($row[1]) hidden: $step, expected $($row[2])" }
           }
           $lines = @(
               @('"C:\Users\a b\bin\mochic.exe" mcp', $true),
@@ -750,7 +754,7 @@ jobs:
           if ("$command" -notmatch '^"([^"]+)"\s+(.+)$') { throw "cannot read the QuietUninstallString [$command]" }
           $exe, $arguments = $Matches[1], $Matches[2]
           if ($exe -ne $env:INSTALL_SETUP) { throw "the QuietUninstallString runs $exe, not the installed copy $env:INSTALL_SETUP" }
-          Write-Output "running $command (Mochi was running: $env:DAEMON_STARTED)"
+          Write-Output "running $command (the step before stopped Mochi)"
           $info = [Diagnostics.ProcessStartInfo]::new($exe, $arguments)
           $info.UseShellExecute = $true
           $process = [Diagnostics.Process]::Start($info)

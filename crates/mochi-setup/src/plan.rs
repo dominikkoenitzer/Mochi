@@ -604,6 +604,31 @@ pub fn give_back(running: bool, installed: bool, record: &Record, owed: Owed) ->
     GiveBack::Nothing
 }
 
+/// What to do when the Mochi that was to give windows back did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotStarted {
+    /// No window is hidden, so a broken Mochi may go.
+    GoOn,
+    /// The record cannot be read, so nobody can say. Mochi may go all the same,
+    /// or it could never be removed, and the closing words say so.
+    GoOnUnsure,
+    /// A window is hidden right now, and only a Mochi brings it back.
+    Refuse,
+}
+
+pub fn not_started(record: &Record, owed: Owed) -> NotStarted {
+    if owed.hidden > 0 {
+        NotStarted::Refuse
+    } else if *record == Record::Damaged {
+        NotStarted::GoOnUnsure
+    } else {
+        NotStarted::GoOn
+    }
+}
+
+/// The closing line when nobody can say whether a window is still hidden.
+pub const MAYBE_HIDDEN: &str = "Mochi did not start and its list of hidden windows is damaged, so a window may still be hidden.";
+
 /// Why nothing was removed.
 pub const WINDOWS_STILL_HIDDEN: &str =
     "Some windows are still hidden, and starting Mochi brings them back.";
@@ -1017,6 +1042,18 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn a_mochi_that_does_not_start_is_kept_only_for_a_hidden_window() {
+        let entries = Record::Entries(vec![recorded(1, true)]);
+        let owed = |living, hidden| Owed { living, hidden };
+        assert_eq!(not_started(&entries, owed(1, 1)), NotStarted::Refuse);
+        assert_eq!(not_started(&entries, owed(1, 0)), NotStarted::GoOn);
+        assert_eq!(
+            not_started(&Record::Damaged, owed(0, 0)),
+            NotStarted::GoOnUnsure
+        );
     }
 
     #[test]

@@ -1088,6 +1088,18 @@ function Get-GiveBackStep {
     return 'nothing'
 }
 
+# What to do when that start fails: go on, go on and say that nobody knows, or
+# refuse. The same table as not_started in crates/mochi-setup.
+function Get-NotStartedStep {
+    param(
+        [Parameter(Mandatory)][string] $State,
+        [Parameter(Mandatory)][int] $Hidden
+    )
+    if ($Hidden -gt 0) { return 'refuse' }
+    if ($State -eq 'damaged') { return 'unsure' }
+    return 'go on'
+}
+
 # The recorded windows Mochi took off screen that are hidden right now.
 function Get-StillHidden {
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries)
@@ -1130,7 +1142,13 @@ function Restore-HiddenWindows {
         $ErrorActionPreference = $previous
     }
     Stop-Mochi
-    if (-not $answered) { throw 'Mochi did not start, and it has to give windows back before it can be removed.' }
+    if (-not $answered) {
+        $hidden = @(Get-StillHidden -Entries $living)
+        $next = Get-NotStartedStep -State $record.State -Hidden $hidden.Count
+        if ($next -eq 'refuse') { throw 'Mochi did not start, and it has to give windows back before it can be removed.' }
+        $leftHidden.Unsure = $next -eq 'unsure'
+        return
+    }
 
     # A window whose program was slow to answer comes back a moment later.
     for ($i = 0; $i -lt 10; $i++) {
@@ -1145,7 +1163,7 @@ function Restore-HiddenWindows {
 function Uninstall-Mochi {
     Assert-MochicIsFree
     # Before anything is touched, so that a refusal leaves Mochi as it was.
-    $leftHidden = @{ Titles = @() }
+    $leftHidden = @{ Titles = @(); Unsure = $false }
     Restore-HiddenWindows
 
     # First, while mochic is still there to ask, and before the files go: a
@@ -1207,6 +1225,9 @@ function Uninstall-Mochi {
     Write-Detail "log        $LogPath"
     if ($leftHidden.Titles.Count -gt 0) {
         Write-Step "still hidden, bring it back from the taskbar: $($leftHidden.Titles -join ', ')"
+    }
+    if ($leftHidden.Unsure) {
+        Write-Step 'Mochi did not start and its list of hidden windows is damaged, so a window may still be hidden'
     }
 }
 

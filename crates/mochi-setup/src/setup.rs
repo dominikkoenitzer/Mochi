@@ -214,7 +214,7 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     }
     // Before anything is touched, so that a refusal leaves Mochi as it was.
     let left_hidden = match give_windows_back(layout) {
-        Ok(titles) => titles,
+        Ok(closing) => closing,
         Err(message) => return fail(options, "Mochi is not removed", &message),
     };
 
@@ -268,7 +268,7 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     }
     let code = i32::from(!problems.is_empty());
     if !options.quiet {
-        let hidden = plan::left_hidden(&left_hidden);
+        let hidden = left_hidden;
         if problems.is_empty() {
             let kept = "Your mochi.json and hotkeys are still in your user folder.".to_owned();
             let lines: Vec<String> = hidden.into_iter().chain([kept]).collect();
@@ -295,14 +295,14 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
 /// Has the windows a dead Mochi left hidden brought back, by starting Mochi
 /// and stopping it again. Mochi is the only one that can undo a cloak.
 ///
-/// Answers the titles of the windows Mochi let go of without bringing them
-/// back, and an error when nothing may be removed.
-fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
+/// Answers the closing words about windows that are not back, if there are any,
+/// and an error when nothing may be removed.
+fn give_windows_back(layout: &Layout) -> Result<Option<String>, String> {
     let installed = installed(layout);
     let before = off_screen_record();
     let there = installed.mochi().is_file() && installed.mochic().is_file();
     match plan::give_back(win::mochi_running(), there, &before, owed(&before)) {
-        plan::GiveBack::Nothing => return Ok(Vec::new()),
+        plan::GiveBack::Nothing => return Ok(None),
         plan::GiveBack::Refuse => return Err(plan::WINDOWS_STILL_HIDDEN.to_owned()),
         plan::GiveBack::StartAndStop => {}
     }
@@ -312,7 +312,11 @@ fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
         start_mochi(&installed).is_ok() && win::wait_for(Duration::from_secs(10), answers);
     stop_mochi(&installed, payload().as_ref(), "uninstall Mochi again")?;
     if !started {
-        return Err(plan::MOCHI_DID_NOT_START.to_owned());
+        return match plan::not_started(&before, owed(&before)) {
+            plan::NotStarted::GoOn => Ok(None),
+            plan::NotStarted::GoOnUnsure => Ok(Some(plan::MAYBE_HIDDEN.to_owned())),
+            plan::NotStarted::Refuse => Err(plan::MOCHI_DID_NOT_START.to_owned()),
+        };
     }
     // A window whose program was slow to answer comes back a moment later.
     if !win::wait_for(Duration::from_secs(2), || {
@@ -320,11 +324,12 @@ fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
     }) {
         return Err(plan::WINDOWS_STILL_HIDDEN.to_owned());
     }
-    Ok(recorded_windows(&before)
+    let titles: Vec<String> = recorded_windows(&before)
         .into_iter()
         .filter(|(entry, window)| entry.off_screen && window.hidden)
         .map(|(_, window)| window.title)
-        .collect())
+        .collect();
+    Ok(plan::left_hidden(&titles))
 }
 
 /// The windows of the record that still exist, as they are right now.
