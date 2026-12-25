@@ -2129,6 +2129,12 @@ impl WindowManager {
             self.hide_window(handle(*id));
         }
         for id in &changes.restore {
+            // A restore can take it out of its full screen. It is owed one
+            // once it lets go of the screen, or it stays maximized over its tile.
+            if self.fullscreen.contains_key(&handle(*id)) {
+                self.arrived_maximized.insert(handle(*id), None);
+                continue;
+            }
             self.ask([handle(*id)]);
             let (state, _) = self.restore_state(handle(*id));
             match self.platform.show(handle(*id), state) {
@@ -15369,5 +15375,25 @@ alt + j : focus down
         sends(&mut wm, WindowEventKind::Foreground, 2);
         let shows = platform.shows.lock().unwrap().clone();
         assert!(!shows.contains(&(Hwnd(1), ShowState::Restore)), "{shows:?}");
+    }
+
+    #[test]
+    fn a_video_that_fills_the_screen_is_restored_only_once_it_ends() {
+        let (mut wm, platform) = manager(vec![window(1, "Browser")]);
+        wm.handle_command(Command::ToggleMaximize);
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        platform.shows.lock().unwrap().clear();
+        platform.windows.lock().unwrap().push(window(2, "Chat"));
+        sends(&mut wm, WindowEventKind::Created, 2);
+        assert_eq!(platform.shows.lock().unwrap().clone(), []);
+
+        // It goes back to what it was before the video: maximized.
+        platform.user_maximizes(Hwnd(1));
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(!is_maximized_here(&wm));
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(shows.contains(&(Hwnd(1), ShowState::Restore)), "{shows:?}");
     }
 }
