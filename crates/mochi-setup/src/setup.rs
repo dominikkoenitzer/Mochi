@@ -169,7 +169,7 @@ fn install(options: Options, layout: &Layout) -> i32 {
         return i32::from(started.is_err() || !problems.is_empty());
     }
     match started {
-        Ok(()) if problems.is_empty() => {
+        Ok(None) if problems.is_empty() => {
             win::tell(
                 "Mochi is running",
                 "It starts with Windows from now on. alt + shift + e brings every window back on screen.",
@@ -177,7 +177,12 @@ fn install(options: Options, layout: &Layout) -> i32 {
             );
             0
         }
-        Ok(()) => {
+        Ok(Some(warning)) if problems.is_empty() => {
+            win::tell("Mochi is running without your settings", &warning, true);
+            0
+        }
+        Ok(warning) => {
+            problems.extend(warning);
             win::tell(
                 "Mochi is running, with a few things left undone",
                 &problems.join("\n"),
@@ -654,7 +659,8 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn start_mochi(layout: &Layout) -> Result<(), String> {
+/// Starts Mochi. Answers what `mochic start` warned about, if anything.
+fn start_mochi(layout: &Layout) -> Result<Option<String>, String> {
     if win::is_elevated() {
         // Mochi must not inherit administrator rights, and Explorer opens the
         // Start menu entry at the user's normal ones.
@@ -667,13 +673,13 @@ fn start_mochi(layout: &Layout) -> Result<(), String> {
         win::open_with_explorer(&layout.shortcut)
             .map_err(|e| plan::could_not("start Mochi", &plan::io_reason(&e)))?;
         return if win::wait_for(Duration::from_secs(10), win::mochi_running) {
-            Ok(())
+            Ok(None)
         } else {
             Err("Mochi did not come up within 10 seconds.".into())
         };
     }
     match win::run_hidden(&layout.mochic(), &["start"]) {
-        Ok((0, _)) => Ok(()),
+        Ok((0, said)) => Ok(plan::start_warning(&said)),
         Ok((_, said)) => Err(plan::mochic_failed(
             plan::MochicStep::Start,
             &said,

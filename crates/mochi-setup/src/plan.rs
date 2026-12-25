@@ -109,6 +109,21 @@ pub fn mochic_failed(step: MochicStep, said: &str, log_dir: &Path) -> String {
     }
 }
 
+/// What `mochic start` warned about although Mochi came up: a settings file
+/// it could not read, and that Mochi runs without it.
+pub fn start_warning(said: &str) -> Option<String> {
+    let at = said
+        .lines()
+        .position(|line| line.trim().starts_with("warning: "))?;
+    let lines: Vec<&str> = said.lines().skip(at).map(str::trim).collect();
+    Some(
+        lines
+            .join("\n")
+            .replacen("warning: ", "", 1)
+            .replace('`', ""),
+    )
+}
+
 /// mochic's error line as sentences: the first line it starts with "mochic: ",
 /// without error codes, one sentence per link of the cause chain.
 fn mochic_reason(said: &str) -> String {
@@ -752,6 +767,19 @@ mod tests {
             Path::new(r"C:\Users\a\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"),
             Path::new(r"C:\Users\a"),
         )
+    }
+
+    #[test]
+    fn a_start_that_left_the_settings_out_is_told_and_a_clean_one_is_not() {
+        let said = "mochi started\nwarning: C:\\Users\\a\\mochi.json: line 12, column 20: not a colour\nMochi started without the settings in that file; `mochic check` shows what is wrong.";
+        assert_eq!(
+            start_warning(said).as_deref(),
+            Some(
+                "C:\\Users\\a\\mochi.json: line 12, column 20: not a colour\nMochi started without the settings in that file; mochic check shows what is wrong."
+            )
+        );
+        assert_eq!(start_warning("mochi started"), None);
+        assert_eq!(start_warning(""), None);
     }
 
     #[test]
