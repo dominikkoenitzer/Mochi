@@ -1688,7 +1688,17 @@ impl WindowManager {
     /// Lets go of a minimized window, with the note a reported minimize leaves.
     fn let_go_minimized(&mut self, hwnd: Hwnd, why: &str) {
         self.minimized.insert(hwnd);
+        self.leave_down(hwnd);
         self.unmanage_unseen(hwnd, why);
+    }
+
+    /// Takes a window the user minimized out of the redraw it is in, whose
+    /// restore would raise it again. Not decided by whether it is managed: a
+    /// redraw also puts down windows Mochi leaves alone, and owes them back.
+    fn leave_down(&mut self, hwnd: Hwnd) {
+        for redraw in self.redraws.values_mut() {
+            redraw.windows.retain(|other| *other != hwnd);
+        }
     }
 
     /// Whether a restored window is not back yet. One whose minimize has not
@@ -14705,6 +14715,39 @@ alt + j : focus down
         set(&platform, 2, |w| w.minimized = false);
         report(&mut wm, WindowEventKind::MinimizeEnd, 2);
         assert_eq!(tile_order(&wm), before);
+    }
+
+    #[test]
+    fn a_window_the_user_minimizes_during_its_redraw_stays_down() {
+        for reported in [true, false] {
+            let (mut wm, platform) = three_with_the_last_in_front();
+            wm.start_redraw(vec![Hwnd(2)]);
+            report(&mut wm, WindowEventKind::MinimizeStart, 2);
+            set(&platform, 2, |w| w.minimized = false);
+            report(&mut wm, WindowEventKind::MinimizeEnd, 2);
+            set(&platform, 2, |w| w.minimized = true);
+            if reported {
+                report(&mut wm, WindowEventKind::MinimizeStart, 2);
+            } else {
+                wm.on_event(Event::MinSizeCheck(Hwnd(99)));
+            }
+            platform.shows.lock().unwrap().clear();
+            wm.finish_redraw(wm.next_redraw);
+            assert!(!was_shown(&platform, 2), "reported {reported}: raised");
+            assert!(!holds_a_tile(&wm, 2));
+        }
+    }
+
+    #[test]
+    fn a_redrawn_window_outside_the_layout_is_restored() {
+        let (mut wm, platform) = three_with_the_last_in_front();
+        report(&mut wm, WindowEventKind::Foreground, 2);
+        wm.unmanage_foreground();
+        wm.start_redraw(vec![Hwnd(2)]);
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        platform.shows.lock().unwrap().clear();
+        wm.finish_redraw(wm.next_redraw);
+        assert!(was_shown(&platform, 2), "left minimized for good");
     }
 
     #[test]
