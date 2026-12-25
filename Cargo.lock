@@ -607,6 +607,7 @@ name = "mochi-setup"
 version = "0.1.33"
 dependencies = [
  "embed-manifest",
+ "serde_json",
  "windows",
  "windows-core",
  "winresource",

@@ -964,7 +964,141 @@ function Install-Mochi {
     }
 }
 
+# The windows a Mochi that is gone had taken off screen, read from the record
+# it keeps (recover.rs in crates/mochi). State is entries, or damaged for a
+# file that is no record.
+function Get-OffScreenRecord {
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @{ State = 'entries'; Entries = @() } }
+    try {
+        # Not from the pipeline: Windows PowerShell 5.1 hands an array on as one object.
+        $parsed = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)
+    } catch {
+        return @{ State = 'damaged'; Entries = @() }
+    }
+    if ($null -eq $parsed) { return @{ State = 'entries'; Entries = @() } }
+    $entries = @(
+        foreach ($entry in @($parsed)) {
+            $names = @($entry.PSObject.Properties.Name)
+            if ($names -notcontains 'hwnd') { continue }
+            [pscustomobject] @{
+                Hwnd      = [long] $entry.hwnd
+                ProcessId = $(if ($names -contains 'pid') { [long] $entry.pid } else { 0 })
+                Class     = $(if ($names -contains 'class') { "$($entry.class)" } else { '' })
+                OffScreen = ($names -contains 'behaviour') -and ($null -ne $entry.behaviour)
+            }
+        }
+    )
+    return @{ State = 'entries'; Entries = $entries }
+}
+
+# The window an entry names, or nothing when it is gone or the number belongs
+# to another window now. The rule is is_recorded in crates/mochi-setup.
+function Get-RecordedWindow {
+    param([Parameter(Mandatory)] $Entry)
+    if (-not ([System.Management.Automation.PSTypeName]'Mochi.Windows').Type) {
+        Add-Type -Namespace 'Mochi' -Name 'Windows' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindow(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsIconic(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint processId);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetClassName(System.IntPtr hWnd, System.Text.StringBuilder text, int count);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetWindowText(System.IntPtr hWnd, System.Text.StringBuilder text, int count);
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+public static extern int DwmGetWindowAttribute(System.IntPtr hWnd, int attribute, out int value, int size);
+'@
+    }
+    $handle = [IntPtr] $Entry.Hwnd
+    if (-not [Mochi.Windows]::IsWindow($handle)) { return }
+    $owner = [uint32] 0
+    [void] [Mochi.Windows]::GetWindowThreadProcessId($handle, [ref] $owner)
+    $text = New-Object System.Text.StringBuilder 512
+    [void] [Mochi.Windows]::GetClassName($handle, $text, $text.Capacity)
+    $class = $text.ToString()
+    $anonymous = ($Entry.ProcessId -eq 0) -and ($Entry.Class -eq '')
+    $same = ($Entry.Class -ceq $class) -and (($Entry.ProcessId -eq $owner) -or ($class -ceq 'ApplicationFrameWindow'))
+    if (-not ($anonymous -or $same)) { return }
+    [void] $text.Clear()
+    [void] [Mochi.Windows]::GetWindowText($handle, $text, $text.Capacity)
+    $cloaked = 0
+    # DWMWA_CLOAKED
+    $read = [Mochi.Windows]::DwmGetWindowAttribute($handle, 14, [ref] $cloaked, 4)
+    [pscustomobject] @{
+        Title  = $(if ($text.ToString().Trim()) { $text.ToString().Trim() } else { 'a window without a title' })
+        Hidden = (-not [Mochi.Windows]::IsWindowVisible($handle)) -or [Mochi.Windows]::IsIconic($handle) -or (($read -eq 0) -and ($cloaked -ne 0))
+    }
+}
+
+# What has to happen before an uninstall touches anything: nothing, start or
+# refuse. The same table as give_back in crates/mochi-setup, and the install
+# job of ci.yml goes through it.
+function Get-GiveBackStep {
+    param(
+        [Parameter(Mandatory)][bool] $Running,
+        [Parameter(Mandatory)][bool] $Installed,
+        [Parameter(Mandatory)][string] $State,
+        # How many recorded windows live, and how many of them are off screen.
+        [Parameter(Mandatory)][int] $Living,
+        [Parameter(Mandatory)][int] $OffScreen
+    )
+    if ($Running) { return 'nothing' }
+    if ($Installed -and (($State -eq 'damaged') -or ($Living -gt 0))) { return 'start' }
+    if ($OffScreen -gt 0) { return 'refuse' }
+    return 'nothing'
+}
+
+# Has the windows a dead Mochi left hidden brought back, by starting Mochi:
+# nothing else can undo a cloak. The stop that ends it is Stop-Mochi. Throws
+# when nothing may be removed.
+function Restore-HiddenWindows {
+    $path = Join-Path $env:LOCALAPPDATA 'mochi\off-screen.json'
+    $stillHidden = 'Some windows are still hidden, and starting Mochi brings them back.'
+    $record = Get-OffScreenRecord -Path $path
+    $living = @($record.Entries | Where-Object { $null -ne (Get-RecordedWindow -Entry $_) })
+    $offScreen = @($living | Where-Object { $_.OffScreen })
+    $mochic = Join-Path $BinDir 'mochic.exe'
+    $installed = (Test-Path -LiteralPath $mochic) -and (Test-Path -LiteralPath (Join-Path $BinDir 'mochi.exe'))
+    $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue).Count -gt 0
+    $step = Get-GiveBackStep -Running $running -Installed $installed -State $record.State -Living $living.Count -OffScreen $offScreen.Count
+    if ($step -eq 'nothing') { return }
+    if ($step -eq 'refuse') { throw $stillHidden }
+
+    Write-Step 'bringing hidden windows back'
+    if (-not $PSCmdlet.ShouldProcess('Mochi', 'start it, so that it brings hidden windows back')) { return }
+    Start-Mochi -Mochic $mochic
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($i = 0; $i -lt 50; $i++) {
+            & $mochic state 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    Stop-Mochi
+
+    $after = Get-OffScreenRecord -Path $path
+    $owed = @($after.Entries | Where-Object { $_.OffScreen -and ($null -ne (Get-RecordedWindow -Entry $_)) })
+    if ($owed.Count -gt 0) { throw $stillHidden }
+    foreach ($entry in $offScreen) {
+        $window = Get-RecordedWindow -Entry $entry
+        if (($null -ne $window) -and $window.Hidden) { $leftHidden.Titles += $window.Title }
+    }
+}
+
 function Uninstall-Mochi {
+    # Before anything is touched, so that a refusal leaves Mochi as it was.
+    $leftHidden = @{ Titles = @() }
+    Restore-HiddenWindows
+
     # First, while mochic is still there to ask, and before the files go: a
     # running mochi.exe cannot be deleted.
     Write-Step 'stopping Mochi'
@@ -1022,6 +1156,9 @@ function Uninstall-Mochi {
     Write-Detail "config     $ConfigPath"
     Write-Detail "hotkeys    $(Get-HotkeyPath)"
     Write-Detail "log        $LogPath"
+    if ($leftHidden.Titles.Count -gt 0) {
+        Write-Step "still hidden, bring it back from the taskbar: $($leftHidden.Titles -join ', ')"
+    }
 }
 
 if ($Uninstall) {

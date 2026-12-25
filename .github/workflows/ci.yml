@@ -600,6 +600,88 @@ jobs:
           }
           Write-Output "a new cmd runs $mochic by name: $output"
 
+      # The decision install.ps1 takes before an uninstall, out of the script
+      # itself. The setup's own copy of the table is a unit test in plan.rs.
+      - name: Check what install.ps1 does about hidden windows
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $errors = $null
+          $script = [Management.Automation.Language.Parser]::ParseFile("$env:GITHUB_WORKSPACE\scripts\install.ps1", [ref] $null, [ref] $errors)
+          if ($errors) { throw "install.ps1 does not parse: $errors" }
+          $wanted = 'Get-OffScreenRecord', 'Get-RecordedWindow', 'Get-GiveBackStep'
+          $found = $script.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $node.Name }, $true)
+          if (@($found).Count -ne $wanted.Count) { throw "install.ps1 lacks one of $($wanted -join ', ')" }
+          foreach ($function in $found) { . ([scriptblock]::Create($function.Extent.Text)) }
+          $table = @(
+              @('no record or an empty one', $false, $true, 'entries', 0, 0, 'nothing'),
+              @('a damaged record', $false, $true, 'damaged', 0, 0, 'start'),
+              @('damaged and no Mochi', $false, $false, 'damaged', 0, 0, 'nothing'),
+              @('a living window', $false, $true, 'entries', 1, 1, 'start'),
+              @('a living faded window', $false, $true, 'entries', 1, 0, 'start'),
+              @('Mochi runs', $true, $true, 'entries', 1, 1, 'nothing'),
+              @('a living window and no Mochi', $false, $false, 'entries', 1, 1, 'refuse'),
+              @('faded and no Mochi', $false, $false, 'entries', 1, 0, 'nothing')
+          )
+          foreach ($row in $table) {
+              $step = Get-GiveBackStep -Running $row[1] -Installed $row[2] -State $row[3] -Living $row[4] -OffScreen $row[5]
+              if ($step -ne $row[6]) { throw "$($row[0]): $step, expected $($row[6])" }
+          }
+          $file = Join-Path $env:RUNNER_TEMP 'off-screen.json'
+          $one = '{ "hwnd": 1, "pid": 42, "class": "Editor", "behaviour": "Cloak", "faded": false }'
+          $two = '{ "hwnd": 2, "pid": 42, "class": "Editor", "behaviour": null, "faded": true }'
+          foreach ($case in @(@("[$one]", 1, 1), @("[$one, $two]", 2, 1), @('[]', 0, 0))) {
+              Set-Content -LiteralPath $file -Value $case[0] -Encoding ASCII
+              $record = Get-OffScreenRecord -Path $file
+              $off = @($record.Entries | Where-Object { $_.OffScreen })
+              if ($record.State -ne 'entries' -or @($record.Entries).Count -ne $case[1] -or $off.Count -ne $case[2]) { throw "misread $($case[0])" }
+          }
+          Set-Content -LiteralPath $file -Value '[{' -Encoding ASCII
+          if ((Get-OffScreenRecord -Path $file).State -ne 'damaged') { throw 'half a record is not seen as damaged' }
+          Remove-Item -LiteralPath $file
+          if ((Get-OffScreenRecord -Path $file).Entries.Count -ne 0) { throw 'a missing record has entries' }
+          $gone = [pscustomobject] @{ Hwnd = 0; ProcessId = 42; Class = 'Editor'; OffScreen = $true }
+          if ($null -ne (Get-RecordedWindow -Entry $gone)) { throw 'a window that is gone counts as living' }
+          Write-Output "$($table.Count) decisions and the record are read as expected"
+
+      # A crash with a window on a workspace out of view: the window is cloaked,
+      # and the uninstall below has to bring it back before Mochi goes.
+      - name: Leave a window hidden by a Mochi that was killed
+        if: env.DAEMON_STARTED == 'True'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'hidden-window.ps1'
+          Set-Content -LiteralPath $source -Value @'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object System.Windows.Forms.Form
+          $form.Text = 'Left hidden by Mochi'
+          $form.Add_Shown({ Set-Content -LiteralPath "$env:RUNNER_TEMP\hidden-window.txt" -Value $form.Handle.ToInt64() })
+          [System.Windows.Forms.Application]::Run($form)
+          '@
+          $info = [Diagnostics.ProcessStartInfo]::new('powershell.exe', "-NoProfile -ExecutionPolicy Bypass -File `"$source`"")
+          $info.UseShellExecute = $true
+          $process = [Diagnostics.Process]::Start($info)
+          "HIDDEN_WINDOW_PROCESS=$($process.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          function Wait-Until([string] $What, [scriptblock] $Check) {
+              for ($i = 0; $i -lt 100; $i++) { if (& $Check) { return }; Start-Sleep -Milliseconds 200 }
+              throw "$What did not happen within 20 seconds"
+          }
+          $number = "$env:RUNNER_TEMP\hidden-window.txt"
+          Wait-Until 'the test window' { (Test-Path -LiteralPath $number) -and (Get-Content -LiteralPath $number) }
+          $hwnd = [long] (Get-Content -LiteralPath $number)
+          $mochic = Join-Path $env:INSTALL_BIN 'mochic.exe'
+          Wait-Until 'managing the test window' { "$(& $mochic state)" -match "\b$hwnd\b" }
+          & $mochic focus-workspace 1
+          $record = Join-Path $env:LOCALAPPDATA 'mochi\off-screen.json'
+          Wait-Until 'hiding the test window' { (Test-Path -LiteralPath $record) -and ((Get-Content -LiteralPath $record -Raw) -match "\b$hwnd\b") }
+          Get-Process mochi | Stop-Process -Force
+          Wait-Until 'the end of Mochi' { -not (Get-Process mochi -ErrorAction SilentlyContinue) }
+          "HIDDEN_WINDOW=$hwnd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "window $hwnd is off screen and Mochi is dead"
+
       # Run exactly as Apps & features would: the QuietUninstallString from
       # the entry, which names the setup's copy in the install folder. That
       # copy cannot delete itself; a hidden cmd removes it and the folder a
@@ -629,6 +711,24 @@ jobs:
           $deadline = (Get-Date).AddSeconds(60)
           while ((Test-Path -LiteralPath $env:INSTALL_ROOT) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
           Write-Output "the uninstall exited with 0"
+
+      - name: Check that the hidden window is back
+        if: env.HIDDEN_WINDOW != ''
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace Test -Name Native -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd);
+          [System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr hWnd, int attribute, out int value, int size);
+          '@
+          $handle = [IntPtr] [long] $env:HIDDEN_WINDOW
+          $cloaked = 0
+          $read = [Test.Native]::DwmGetWindowAttribute($handle, 14, [ref] $cloaked, 4)
+          $visible = [Test.Native]::IsWindowVisible($handle)
+          Stop-Process -Id $env:HIDDEN_WINDOW_PROCESS -Force
+          if ($read -ne 0 -or $cloaked -ne 0 -or -not $visible) { throw "the uninstall left the window hidden (visible: $visible, cloaked: $cloaked, read: $read)" }
+          Write-Output 'the window a dead Mochi had hidden is visible'
 
       - name: Check the uninstall
         shell: pwsh

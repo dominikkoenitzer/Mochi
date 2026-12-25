@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, LPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LPARAM,
     WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -36,8 +37,9 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, IDCANCEL, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MessageBoxW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, HWND_BROADCAST, IDCANCEL, IDOK,
+    IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL,
+    MessageBoxW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
 
@@ -206,6 +208,50 @@ fn running(names: &[&str]) -> bool {
         }
         let _ = CloseHandle(snapshot);
         found
+    }
+}
+
+/// What tells a living window from another one with the same number.
+pub struct Window {
+    pub pid: u32,
+    pub class: String,
+    pub title: String,
+    /// Not visible, cloaked or minimized.
+    pub hidden: bool,
+}
+
+/// Reads a window, or None when there is none with this number.
+pub fn window(hwnd: isize) -> Option<Window> {
+    let handle = HWND(hwnd as *mut c_void);
+    // SAFETY: plain reads that tolerate any handle, into buffers of their own.
+    unsafe {
+        if !IsWindow(Some(handle)).as_bool() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(handle, Some(&raw mut pid));
+        let mut class = [0u16; 257];
+        let class_length = GetClassNameW(handle, &mut class);
+        let mut title = [0u16; 512];
+        let title_length = GetWindowTextW(handle, &mut title);
+        let mut cloaked = 0u32;
+        let read = DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let text = |buffer: &[u16], length: i32| {
+            String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
+        };
+        Some(Window {
+            pid,
+            class: text(&class, class_length),
+            title: text(&title, title_length),
+            hidden: !IsWindowVisible(handle).as_bool()
+                || IsIconic(handle).as_bool()
+                || (read.is_ok() && cloaked != 0),
+        })
     }
 }
 

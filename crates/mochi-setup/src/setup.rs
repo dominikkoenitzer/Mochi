@@ -201,6 +201,12 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
         return 0;
     }
 
+    // Before anything is touched, so that a refusal leaves Mochi as it was.
+    let left_hidden = match give_windows_back(layout) {
+        Ok(titles) => titles,
+        Err(message) => return fail(options, "Mochi is not removed", &message),
+    };
+
     let mut problems = Vec::new();
     let mut note = |result: Result<(), String>| {
         if let Err(message) = result {
@@ -238,13 +244,13 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     }
     let code = i32::from(!problems.is_empty());
     if !options.quiet {
+        let hidden = plan::left_hidden(&left_hidden);
         if problems.is_empty() {
-            win::tell(
-                "Mochi is removed",
-                "Your mochi.json and hotkeys are still in your user folder.",
-                false,
-            );
+            let kept = "Your mochi.json and hotkeys are still in your user folder.".to_owned();
+            let lines: Vec<String> = hidden.into_iter().chain([kept]).collect();
+            win::tell("Mochi is removed", &lines.join("\n"), false);
         } else {
+            problems.extend(hidden);
             win::tell(
                 "Mochi is removed, with a few things left behind",
                 &problems.join("\n"),
@@ -260,6 +266,63 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
         let _ = win::spawn_cmd(&args);
     }
     code
+}
+
+/// Has the windows a dead Mochi left hidden brought back, by starting Mochi
+/// and stopping it again. Mochi is the only one that can undo a cloak.
+///
+/// Answers the titles of the windows Mochi let go of without bringing them
+/// back, and an error when nothing may be removed.
+fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
+    let lives = |entry: &plan::Recorded| {
+        win::window(entry.hwnd)
+            .is_some_and(|window| plan::is_recorded(entry, window.pid, &window.class))
+    };
+    let mut installed = layout.clone();
+    if !installed.mochi().is_file()
+        && let Some(bin) = other_bin(layout)
+    {
+        installed.bin = bin;
+    }
+    let before = off_screen_record();
+    let there = installed.mochi().is_file() && installed.mochic().is_file();
+    match plan::give_back(win::mochi_running(), there, &before, lives) {
+        plan::GiveBack::Nothing => return Ok(Vec::new()),
+        plan::GiveBack::Refuse => return Err(plan::WINDOWS_STILL_HIDDEN.to_owned()),
+        plan::GiveBack::StartAndStop => {}
+    }
+    let mochic = installed.mochic();
+    let answers = || matches!(win::run_hidden(&mochic, &["state"]), Ok((0, _)));
+    // One that does not start leaves the record as it is, which is asked below.
+    if start_mochi(&installed).is_ok() {
+        win::wait_for(Duration::from_secs(10), answers);
+    }
+    stop_mochi(&installed, payload().as_ref(), "uninstall Mochi again")?;
+    if plan::still_hidden(&off_screen_record(), lives) {
+        return Err(plan::WINDOWS_STILL_HIDDEN.to_owned());
+    }
+    let plan::Record::Entries(entries) = before else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .iter()
+        .filter(|entry| entry.off_screen && lives(entry))
+        .filter_map(|entry| win::window(entry.hwnd))
+        .filter(|window| window.hidden)
+        .map(|window| window.title)
+        .collect())
+}
+
+fn off_screen_record() -> plan::Record {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let path = plan::record_path(local.as_deref(), &std::env::temp_dir());
+    match std::fs::read(path) {
+        Ok(bytes) => plan::read_record(&bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => plan::Record::Entries(Vec::new()),
+        Err(_) => plan::Record::Damaged,
+    }
 }
 
 /// Asks a running Mochi to stop and waits until it has. The installed mochic

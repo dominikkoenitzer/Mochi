@@ -86,7 +86,9 @@ is not recognized, which reads like the install failed when it did not.
 
 The Start menu entry Stop Mochi stops Mochi and brings every window back on screen.
 
-To remove Mochi, open Settings, Apps, Installed apps, and uninstall Mochi. It
+To remove Mochi, open Settings, Apps, Installed apps, and uninstall Mochi. If a
+Mochi that crashed left windows hidden, it is started once first to bring them back;
+as long as one of them stays hidden nothing is removed. The uninstall
 removes the login start and the watchdog task if there is one, stops Mochi,
 which brings every window back on screen, and then removes the Start menu entries, the
 program files, the PATH entry and the Apps & features entry. Your settings, hotkeys and log stay.

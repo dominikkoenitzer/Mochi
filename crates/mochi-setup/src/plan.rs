@@ -478,6 +478,134 @@ pub fn uninstall_entry(
     ]
 }
 
+/// One window a Mochi that is gone had taken off screen or faded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub class: String,
+    /// False for a window that was only faded and is still on screen.
+    pub off_screen: bool,
+}
+
+/// What `off-screen.json` says, the record Mochi keeps of such windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// There is a file, and it is not a record.
+    Damaged,
+    Entries(Vec<Recorded>),
+}
+
+/// The record file, where recover.rs in crates/mochi puts it.
+pub fn record_path(local_app_data: Option<&Path>, temp: &Path) -> PathBuf {
+    local_app_data.map_or_else(
+        || temp.join("mochi-off-screen.json"),
+        |local| local.join("mochi").join("off-screen.json"),
+    )
+}
+
+/// Reads the record. An entry that names no window is left out, as Mochi
+/// leaves it out.
+pub fn read_record(bytes: &[u8]) -> Record {
+    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Record::Damaged;
+    };
+    let entry = |value: &serde_json::Value| {
+        Some(Recorded {
+            hwnd: isize::try_from(value.get("hwnd")?.as_i64()?).ok()?,
+            pid: value
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .unwrap_or_default(),
+            class: value
+                .get("class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            off_screen: value.get("behaviour").is_some_and(|how| !how.is_null()),
+        })
+    };
+    Record::Entries(entries.iter().filter_map(entry).collect())
+}
+
+/// The class of a window that hosts an app of another process.
+const FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// Whether the window that has the recorded number now is the recorded one:
+/// Windows hands numbers out again.
+///
+/// The rule of recover.rs in crates/mochi. The record names the app inside a
+/// frame window rather than the frame's own process, so there the class decides.
+pub fn is_recorded(entry: &Recorded, pid: u32, class: &str) -> bool {
+    let anonymous = entry.pid == 0 && entry.class.is_empty();
+    anonymous || (entry.class == class && (entry.pid == pid || class == FRAME_CLASS))
+}
+
+/// What has to happen before an uninstall touches anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveBack {
+    /// Nothing waits, or a running Mochi gives its windows back when it stops.
+    Nothing,
+    /// Start Mochi, which brings the windows back, and stop it again.
+    StartAndStop,
+    /// Windows are hidden and there is no Mochi to bring them back.
+    Refuse,
+}
+
+pub fn give_back(
+    running: bool,
+    installed: bool,
+    record: &Record,
+    lives: impl Fn(&Recorded) -> bool,
+) -> GiveBack {
+    if running {
+        return GiveBack::Nothing;
+    }
+    match record {
+        // A start moves the file aside and still finds what it can. Without a
+        // Mochi nobody can read it, and it must not keep Mochi here for good.
+        Record::Damaged if installed => GiveBack::StartAndStop,
+        Record::Damaged => GiveBack::Nothing,
+        Record::Entries(entries) if installed && entries.iter().any(&lives) => {
+            GiveBack::StartAndStop
+        }
+        Record::Entries(_) if still_hidden(record, lives) => GiveBack::Refuse,
+        Record::Entries(_) => GiveBack::Nothing,
+    }
+}
+
+/// Whether the record names a living window that is off screen.
+pub fn still_hidden(record: &Record, lives: impl Fn(&Recorded) -> bool) -> bool {
+    match record {
+        Record::Damaged => false,
+        Record::Entries(entries) => entries.iter().any(|entry| entry.off_screen && lives(entry)),
+    }
+}
+
+/// Why nothing was removed.
+pub const WINDOWS_STILL_HIDDEN: &str =
+    "Some windows are still hidden, and starting Mochi brings them back.";
+
+/// The closing line for windows Mochi let go of without bringing them back.
+/// None when there are none.
+pub fn left_hidden(titles: &[String]) -> Option<String> {
+    if titles.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = titles
+        .iter()
+        .map(|title| match title.trim() {
+            "" => "a window without a title",
+            title => title,
+        })
+        .collect();
+    Some(format!(
+        "Still hidden, bring it back from the taskbar: {}.",
+        names.join(", ")
+    ))
+}
+
 /// What an uninstall deletes, in order. Folders go only when they are empty
 /// by then, so nothing the user put there is lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -790,6 +918,122 @@ mod tests {
         assert_eq!(get("NoModify"), Some(RegValue::Number(1)));
         assert_eq!(get("NoRepair"), Some(RegValue::Number(1)));
         assert_eq!(get("EstimatedSize"), Some(RegValue::Number(4883)));
+    }
+
+    fn recorded(hwnd: isize, off_screen: bool) -> Recorded {
+        Recorded {
+            hwnd,
+            pid: 42,
+            class: "Editor".into(),
+            off_screen,
+        }
+    }
+
+    #[test]
+    fn hidden_windows_decide_what_comes_before_an_uninstall() {
+        use GiveBack::{Nothing, Refuse, StartAndStop};
+        let empty = Record::Entries(Vec::new());
+        let hidden = Record::Entries(vec![recorded(1, true)]);
+        let faded = Record::Entries(vec![recorded(1, false)]);
+        let dead = Record::Entries(vec![recorded(2, true)]);
+        let lives = |entry: &Recorded| entry.hwnd == 1;
+        for (case, running, installed, record, expected) in [
+            ("no record or an empty one", false, true, &empty, Nothing),
+            (
+                "a damaged record",
+                false,
+                true,
+                &Record::Damaged,
+                StartAndStop,
+            ),
+            (
+                "damaged and no Mochi",
+                false,
+                false,
+                &Record::Damaged,
+                Nothing,
+            ),
+            ("a living window", false, true, &hidden, StartAndStop),
+            ("a living faded window", false, true, &faded, StartAndStop),
+            ("only dead windows", false, true, &dead, Nothing),
+            ("Mochi runs", true, true, &hidden, Nothing),
+            (
+                "a living window and no Mochi",
+                false,
+                false,
+                &hidden,
+                Refuse,
+            ),
+            ("faded and no Mochi", false, false, &faded, Nothing),
+            ("dead windows and no Mochi", false, false, &dead, Nothing),
+        ] {
+            assert_eq!(
+                give_back(running, installed, record, lives),
+                expected,
+                "{case}"
+            );
+        }
+        assert!(still_hidden(&hidden, lives));
+        assert!(!still_hidden(&faded, lives), "a faded window is on screen");
+        assert!(!still_hidden(&dead, lives));
+    }
+
+    #[test]
+    fn the_record_is_read_the_way_mochi_writes_it() {
+        let text = br#"[
+            { "hwnd": 1, "pid": 42, "class": "Editor", "behaviour": "Cloak", "faded": false },
+            { "hwnd": 2, "pid": 42, "class": "Editor", "behaviour": null, "faded": true },
+            { "hwnd": 3 },
+            { "pid": 7 }
+        ]"#;
+        let anonymous = Recorded {
+            hwnd: 3,
+            pid: 0,
+            class: String::new(),
+            off_screen: false,
+        };
+        assert_eq!(
+            read_record(text),
+            Record::Entries(vec![
+                recorded(1, true),
+                recorded(2, false),
+                anonymous.clone()
+            ])
+        );
+        assert_eq!(read_record(b"[]"), Record::Entries(Vec::new()));
+        for damaged in [&b""[..], b"\0\0\0", b"{}", b"[{"] {
+            assert_eq!(read_record(damaged), Record::Damaged);
+        }
+
+        let entry = recorded(1, true);
+        assert!(is_recorded(&entry, 42, "Editor"));
+        assert!(!is_recorded(&entry, 43, "Editor"), "the number was reused");
+        assert!(!is_recorded(&entry, 42, "Tooltip"));
+        assert!(is_recorded(&anonymous, 9, "Anything"));
+        let app = Recorded {
+            class: FRAME_CLASS.into(),
+            ..entry
+        };
+        assert!(is_recorded(&app, 9, FRAME_CLASS), "the host's own process");
+    }
+
+    #[test]
+    fn the_record_is_looked_for_where_mochi_puts_it() {
+        let temp = Path::new("temp");
+        assert_eq!(
+            record_path(Some(Path::new("local")), temp),
+            Path::new("local").join("mochi").join("off-screen.json")
+        );
+        assert_eq!(record_path(None, temp), temp.join("mochi-off-screen.json"));
+    }
+
+    #[test]
+    fn a_window_that_stays_hidden_is_named() {
+        assert_eq!(left_hidden(&[]), None);
+        assert_eq!(
+            left_hidden(&["Notes".into(), " ".into()]).as_deref(),
+            Some("Still hidden, bring it back from the taskbar: Notes, a window without a title.")
+        );
     }
 
     #[test]
