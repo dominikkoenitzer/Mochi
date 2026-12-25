@@ -2208,12 +2208,29 @@ impl WindowManager {
         }
     }
 
+    /// Whether Mochi hid this window and the way it did so still holds. One
+    /// that its program or the user brought back is on screen again.
+    fn is_still_hidden(&self, hwnd: Hwnd) -> bool {
+        match record(&self.hidden).behaviour_of(hwnd) {
+            Some(HidingBehaviour::Minimize) => self.platform.is_minimized(hwnd),
+            Some(HidingBehaviour::Cloak | HidingBehaviour::Hide) => {
+                !self.platform.is_on_screen(hwnd)
+            }
+            None => false,
+        }
+    }
+
     /// Takes a window off screen the way the configuration asked for.
     fn hide_window(&mut self, hwnd: Hwnd) {
         self.returning.remove(&hwnd);
         // Shown again, it is told again.
         if let Some(asked) = self.arrived_maximized.get_mut(&hwnd) {
             *asked = None;
+        }
+        // Off screen already: a second way would take the place of the first in
+        // the record, and only the second would be undone.
+        if self.is_still_hidden(hwnd) {
+            return;
         }
         self.ask([hwnd]);
         // Read before the window is taken off screen. A hidden, cloaked or
@@ -15236,5 +15253,60 @@ alt + j : focus down
         assert!(wm.core.is_managed(WindowId(2)), "{said:?}");
         assert_eq!(keyboard_moves(&platform), (vec![], 0));
         assert_eq!(wm.core.focused_window_id(), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn a_window_hidden_already_when_its_screen_goes_comes_back() {
+        use HidingBehaviour::{Cloak, Hide, Minimize};
+        // How it was hidden, and what the setting says once the screen goes.
+        // The first is Explorer restarting, when nothing can be cloaked.
+        for (first, then) in [
+            (Cloak, Cloak),
+            (Cloak, Hide),
+            (Minimize, Cloak),
+            (Hide, Cloak),
+        ] {
+            let (mut wm, platform) = manager_on(
+                vec![window(1, "Editor"), window_on_portrait(7, "Mail")],
+                vec![main_screen(), portrait_screen()],
+            );
+            wm.core.window_hiding_behaviour = first;
+            wm.handle_command(Command::FocusMonitor { index: 0 });
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            // The fake notes a cloak and does not carry it out.
+            set_fake_cloaked(&platform, Hwnd(1), first == Cloak);
+            if first == then {
+                platform.shell_away.lock().unwrap().push(Hwnd(1));
+            }
+            wm.core.window_hiding_behaviour = then;
+            platform.set_monitors(vec![main_screen()]);
+            wm.on_monitor_event(MonitorEventKind::DisplayChange);
+            platform.shell_away.lock().unwrap().clear();
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+
+            if first == Cloak {
+                assert_eq!(
+                    cloak_calls(&platform, Hwnd(1)),
+                    [true, false],
+                    "{first:?}, {then:?}"
+                );
+                set_fake_cloaked(&platform, Hwnd(1), false);
+            }
+            assert!(platform.is_on_screen(Hwnd(1)), "{first:?}, {then:?}");
+            assert!(!platform.is_minimized(Hwnd(1)), "{first:?}, {then:?}");
+            assert!(!wm.we_hid(Hwnd(1)), "{first:?}, {then:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_that_showed_itself_is_hidden_again() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        set_fake_cloaked(&platform, Hwnd(1), true);
+        wm.hide_window(Hwnd(1));
+        assert_eq!(cloak_calls(&platform, Hwnd(1)), [true], "hidden already");
+        set_fake_cloaked(&platform, Hwnd(1), false);
+        wm.hide_window(Hwnd(1));
+        assert_eq!(cloak_calls(&platform, Hwnd(1)), [true, true]);
     }
 }
