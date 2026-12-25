@@ -303,6 +303,7 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
     let holder = if engine_holds_it { engine } else { keyboard };
 
     let mut steps = Steps::default();
+    let mut place = None;
 
     steps.step("both windows are managed", || {
         wait_for(Duration::from_secs(10), || managed_count() == 2)
@@ -316,7 +317,9 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         check(
             mochi_testbed::foreground_window() == holder,
             "something took the keyboard before the display change",
-        )
+        )?;
+        place = tile_of(engine);
+        check(place.is_some(), "the stand-in has no tile")
     });
 
     steps.step("the redraw runs and the keyboard stays", || {
@@ -377,11 +380,86 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         )
     });
 
-    steps.step("the redrawn window stays managed", || {
+    steps.step("the redrawn window keeps its place", || {
         wait_for(STEP, || managed_count() == 2)
-            .map_err(|_| format!("state shows {} managed windows", managed_count()))
+            .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+        let now = tile_of(engine);
+        check(
+            now == place,
+            format!("its tile went from {place:?} to {now:?}"),
+        )
     });
 
+    drop(daemon);
+    steps.finish(&log);
+}
+
+/// Nobody pressed its maximize button, so it takes a tile like any other and
+/// the windows beside it stay in view. A plain one and one of the browser
+/// engine, whose restore is only posted.
+#[test]
+fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
+    skip_unless_allowed!("windows_that_open_maximized_take_a_tile_and_hide_nobody");
+    let config = write_json("mochi-opens-maximized.json", &rice());
+    let daemon = Daemon::start_with_config(
+        "opens-maximized",
+        &config,
+        &[
+            "--no-hotkeys",
+            mochi_testbed::DAEMON_MANAGE_FLAG,
+            TEST_ENGINE_WINDOW_CLASS,
+        ],
+    );
+    let log = daemon.log();
+    let beside = TestWindows::spawn(2, 0).expect("could not spawn the windows beside it");
+    let zoomed = |hwnd| unsafe { IsZoomed(as_hwnd(hwnd)) }.as_bool();
+
+    let mut steps = Steps::default();
+    steps.step("two windows are tiled", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 2)
+            .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+        wait_for_tiling(&beside, 2).map(|_| ())
+    });
+
+    // Each stays open for the next round, so the count keeps going up.
+    let mut open = Vec::new();
+    for (count, engine_class) in [(3, false), (4, true)] {
+        let name = if engine_class { "an engine" } else { "a plain" };
+        let opened = TestWindows::spawn_with(&SpawnOptions {
+            engine_class,
+            maximized: true,
+            ..SpawnOptions::new(1, 0)
+        })
+        .expect("could not spawn the maximized window");
+        let hwnd = opened.handles()[0];
+
+        steps.step(&format!("{name} window that opens maximized is tiled"), || {
+            wait_for(Duration::from_secs(10), || managed_count() == count)
+                .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+            wait_for(STEP, || {
+                let frame = mochi_testbed::frame_bounds(hwnd).ok();
+                !zoomed(hwnd)
+                    && matches!((tile_of(hwnd), frame), (Some(t), Some(f)) if close_enough(t, f, LANDED))
+            })
+            .map_err(|_| {
+                format!(
+                    "maximized: {}, tile {:?}, frame {:?}",
+                    zoomed(hwnd),
+                    tile_of(hwnd),
+                    mochi_testbed::frame_bounds(hwnd)
+                )
+            })
+        });
+        steps.step(&format!("{name} window leaves the others in view"), || {
+            // Longer than Mochi waits before it follows a refused restore.
+            std::thread::sleep(Duration::from_secs(4));
+            wait_for_tiling(&beside, 2).map(|_| ())
+        });
+        open.push(opened);
+    }
+
+    drop(open);
+    drop(beside);
     drop(daemon);
     steps.finish(&log);
 }

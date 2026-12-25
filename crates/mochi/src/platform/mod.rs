@@ -298,6 +298,11 @@ pub trait Platform: Send + Sync {
     /// swept up here.
     fn is_on_screen(&self, hwnd: Hwnd) -> bool;
 
+    /// Whether the window is minimized. One flag read, for the same reason as
+    /// [`Platform::is_on_screen`]. A handle that is no longer a window answers
+    /// false.
+    fn is_minimized(&self, hwnd: Hwnd) -> bool;
+
     /// Whether the window carries the [`NO_TILING`] property.
     ///
     /// Its own call for the same reason as [`Platform::is_on_screen`]: it is

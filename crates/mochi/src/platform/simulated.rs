@@ -213,6 +213,10 @@ impl Platform for SimulatedMonitors {
         self.inner.is_on_screen(hwnd)
     }
 
+    fn is_minimized(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_minimized(hwnd)
+    }
+
     fn no_tiling(&self, hwnd: Hwnd) -> bool {
         self.inner.no_tiling(hwnd)
     }
@@ -370,6 +374,9 @@ mod tests {
         }
         fn is_on_screen(&self, _hwnd: Hwnd) -> bool {
             true
+        }
+        fn is_minimized(&self, _hwnd: Hwnd) -> bool {
+            false
         }
         fn no_tiling(&self, _hwnd: Hwnd) -> bool {
             false

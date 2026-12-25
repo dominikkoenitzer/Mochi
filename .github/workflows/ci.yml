@@ -157,7 +157,7 @@ jobs:
           $unelevated = @([regex]::Matches($output, 'not elevated, skipping\s+(an_elevated_(?:engine_)?window_is_left_alone_and_the_rest_tile_around_it)') |
               ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
           $unelevated | ForEach-Object { Write-Output "skipped, the runner is not elevated: $_" }
-          $wanted = 37 - $unelevated.Count
+          $wanted = 38 - $unelevated.Count
           if ($ran -lt $wanted) {
               throw "only $ran of $wanted end-to-end tests executed; the rest skipped and reported as passed. $(
                   '')Check the runner has an interactive desktop."

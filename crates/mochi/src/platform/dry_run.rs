@@ -94,6 +94,10 @@ impl<P: Platform> Platform for DryRunPlatform<P> {
         self.inner.is_on_screen(hwnd)
     }
 
+    fn is_minimized(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_minimized(hwnd)
+    }
+
     fn no_tiling(&self, hwnd: Hwnd) -> bool {
         self.inner.no_tiling(hwnd)
     }

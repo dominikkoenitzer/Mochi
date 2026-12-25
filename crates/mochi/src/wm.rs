@@ -38,7 +38,7 @@ use mochi_client::{
     BooleanState, Command, Notification, NotificationEvent, QueryTarget, Response, WindowRef,
 };
 use mochi_core::config::{AnimationConfig, Colour, Config};
-use mochi_core::model::{HidingBehaviour, Monitor, Window, WindowId};
+use mochi_core::model::{HidingBehaviour, Monitor, Window, WindowId, WorkspaceRef};
 use mochi_core::rules::{
     ApplicationIdentifier, MatchingRule, MatchingStrategy, RuleDecision, WindowInfo as RuleInfo,
 };
@@ -636,6 +636,15 @@ struct Focus {
     window: Option<WindowId>,
 }
 
+/// A window that was restored and still read minimized.
+#[derive(Debug, Clone, Copy)]
+struct Return {
+    /// When it was restored.
+    since: std::time::Instant,
+    /// Whether the restore is what brought it into the layout.
+    joined: bool,
+}
+
 /// Owns the state and reacts to everything.
 pub struct WindowManager {
     platform: Arc<dyn Platform>,
@@ -662,6 +671,12 @@ pub struct WindowManager {
     minimize_unseen: HashSet<Hwnd>,
     /// Windows that were told to come back while their program did not answer.
     returning: BTreeSet<Hwnd>,
+    /// Windows on their way out of a minimize, whoever restored them. Until its
+    /// thread has worked, such a window still reads minimized.
+    coming_back: HashMap<Hwnd, Return>,
+    /// Windows that joined the layout maximized, and when each was told to go
+    /// to its tile: `None` until its place is laid out for the first time.
+    arrived_maximized: HashMap<Hwnd, Option<std::time::Instant>>,
     /// When a window that was told to come back was last asked in vain.
     asked_again: Option<std::time::Instant>,
     /// The window the user is dragging or resizing, and its frame when the
@@ -854,6 +869,8 @@ impl WindowManager {
             minimized: HashSet::new(),
             minimize_unseen: HashSet::new(),
             returning,
+            coming_back: HashMap::new(),
+            arrived_maximized: HashMap::new(),
             asked_again: None,
             drag_start: None,
             unmanaged_by_user: HashSet::new(),
@@ -1423,6 +1440,7 @@ impl WindowManager {
                 // fullscreen joins the model with its monitor held, rather than
                 // being pulled into a tile first and let go of after.
                 self.follow_fullscreen(info.hwnd);
+                self.note_arrival(info.hwnd);
                 tracing::info!(
                     hwnd = %info.hwnd,
                     title = %info.title,
@@ -1627,18 +1645,201 @@ impl WindowManager {
     /// which is the focused workspace of each monitor, and the question is two
     /// flag reads. A window Mochi hid itself is skipped: that one is off
     /// screen on purpose and is written down.
+    ///
+    /// A minimized window is let go of the same way. It still counts as visible
+    /// to Windows, and its event can be missed like any other.
     fn drop_vanished_windows(&mut self) {
         self.confirm_returns();
-        let vanished: Vec<Hwnd> = self
+        self.follow_returns();
+        let watched: Vec<Hwnd> = self
             .core
             .visible_window_ids()
             .into_iter()
             .map(handle)
             .filter(|hwnd| !self.we_hid(*hwnd) && !self.minimized.contains(hwnd))
-            .filter(|hwnd| !self.platform.is_on_screen(*hwnd))
             .collect();
+        let (on_screen, vanished): (Vec<Hwnd>, Vec<Hwnd>) = watched
+            .into_iter()
+            .partition(|hwnd| self.platform.is_on_screen(*hwnd));
         for hwnd in vanished {
             self.unmanage(hwnd, "off screen, and not by us");
+        }
+        for hwnd in on_screen {
+            if !self.coming_back.contains_key(&hwnd) && self.platform.is_minimized(hwnd) {
+                self.let_go_minimized(hwnd, "minimized, and no event said so");
+            }
+        }
+    }
+
+    /// Lets go of a minimized window, with the note a reported minimize leaves.
+    fn let_go_minimized(&mut self, hwnd: Hwnd, why: &str) {
+        self.minimized.insert(hwnd);
+        self.unmanage(hwnd, why);
+    }
+
+    /// Notes that a window was just restored and may still read minimized.
+    ///
+    /// `joined` says that this restore is what brought it into the layout.
+    fn note_return(&mut self, hwnd: Hwnd, joined: bool) {
+        if !self.platform.is_minimized(hwnd) {
+            self.coming_back.remove(&hwnd);
+            return;
+        }
+        let joined = joined || self.coming_back.get(&hwnd).is_some_and(|old| old.joined);
+        self.coming_back.insert(
+            hwnd,
+            Return {
+                since: std::time::Instant::now(),
+                joined,
+            },
+        );
+        self.send_later(DISPLAY_SETTLE, Event::ReturnCheck(hwnd));
+    }
+
+    /// Notes that a window joined the layout maximized.
+    ///
+    /// Nobody pressed its button: it opened that way, or came back so from the
+    /// taskbar. It goes to its tile like any other, and only a maximize after
+    /// that is a wish of the user. A fullscreen window and a floating one stay
+    /// as they are.
+    fn note_arrival(&mut self, hwnd: Hwnd) {
+        let id = window_id(hwnd);
+        if self.core.is_managed(id)
+            && !self.is_floating(id)
+            && !self.fullscreen.contains_key(&hwnd)
+            && self.platform.is_maximized(hwnd)
+        {
+            self.arrived_maximized.insert(hwnd, None);
+        }
+    }
+
+    /// Takes the windows that arrived maximized out of it, each once its place
+    /// is laid out. Returns the workspaces that now have to be laid out.
+    fn restore_arrivals(&mut self) -> Vec<WorkspaceRef> {
+        let waiting: Vec<Hwnd> = self
+            .arrived_maximized
+            .iter()
+            .filter(|(hwnd, asked)| asked.is_none() && !self.we_hid(**hwnd))
+            .map(|(hwnd, _)| *hwnd)
+            .collect();
+        let mut touched = Vec::new();
+        for hwnd in waiting {
+            let Some((monitor, workspace)) = self.core.locate_window(window_id(hwnd)) else {
+                self.arrived_maximized.remove(&hwnd);
+                continue;
+            };
+            let placed = self.placements_for(monitor, workspace);
+            if !placed.iter().any(|(other, _)| *other == hwnd) {
+                continue;
+            }
+            self.ask([hwnd]);
+            // A restore activates. One that opened behind the window being
+            // typed in must not take the keyboard for it.
+            let state = if self.platform.foreground_window() == Some(hwnd) {
+                ShowState::Restore
+            } else {
+                ShowState::RestoreNoActivate
+            };
+            if let Err(e) = self.platform.show(hwnd, state) {
+                tracing::debug!(%hwnd, error = %e, "could not take a window out of its maximize");
+            }
+            self.arrived_maximized
+                .insert(hwnd, Some(std::time::Instant::now()));
+            self.send_later(DISPLAY_SETTLE, Event::ReturnCheck(hwnd));
+            let target = WorkspaceRef::new(monitor, workspace);
+            if !touched.contains(&target) {
+                touched.push(target);
+            }
+        }
+        touched
+    }
+
+    /// Whether a window that arrived maximized has not left that state yet, so
+    /// that how it reads is nobody's wish.
+    fn is_arriving(&mut self, hwnd: Hwnd) -> bool {
+        if !self.arrived_maximized.contains_key(&hwnd) {
+            return false;
+        }
+        // One hidden by a minimize reads as neither.
+        if self.we_hid(hwnd) || self.platform.is_maximized(hwnd) {
+            return true;
+        }
+        self.arrived_maximized.remove(&hwnd);
+        false
+    }
+
+    /// Whether a window had its time to do what it was told and has not. One
+    /// whose program does not answer has not been asked yet.
+    fn is_overdue(&mut self, hwnd: Hwnd, since: std::time::Instant) -> bool {
+        if since.elapsed() < DISPLAY_SETTLE {
+            return false;
+        }
+        let asked_lately = self
+            .asked_again
+            .is_some_and(|at| at.elapsed() < MIN_SIZE_SETTLE);
+        if self.platform.is_silent(hwnd) && asked_lately {
+            return false;
+        }
+        self.platform.ask(&[hwnd]);
+        if self.platform.is_silent(hwnd) {
+            self.asked_again = Some(std::time::Instant::now());
+            return false;
+        }
+        !self.platform.is_behind(hwnd)
+    }
+
+    /// Looks after the windows that were told to come back or to leave a
+    /// maximize: what they did, and what to do about those that did not.
+    fn follow_returns(&mut self) {
+        let returns: Vec<(Hwnd, Return)> = self.coming_back.iter().map(|(h, r)| (*h, *r)).collect();
+        for (hwnd, back) in returns {
+            if !self.platform.is_minimized(hwnd) {
+                self.coming_back.remove(&hwnd);
+                // It joined while it still read minimized, which says nothing
+                // about the maximize it came back to.
+                if back.joined {
+                    self.note_arrival(hwnd);
+                    self.lay_out_arrivals();
+                }
+            } else if self.is_overdue(hwnd, back.since) {
+                self.coming_back.remove(&hwnd);
+                if self.core.is_managed(window_id(hwnd)) {
+                    self.let_go_minimized(hwnd, "its restore never happened");
+                    // Letting go asks once more, and this time nobody waits.
+                    self.coming_back.remove(&hwnd);
+                }
+            }
+        }
+
+        let arrivals: Vec<(Hwnd, std::time::Instant)> = self
+            .arrived_maximized
+            .iter()
+            .filter_map(|(hwnd, asked)| asked.map(|at| (*hwnd, at)))
+            .collect();
+        for (hwnd, asked) in arrivals {
+            // Only the focused window can be maximized in the model, so one
+            // that refused behind another waits until it is in front.
+            if self.is_arriving(hwnd)
+                && self.core.focused_window_id() == Some(window_id(hwnd))
+                && self.is_overdue(hwnd, asked)
+            {
+                self.arrived_maximized.remove(&hwnd);
+                self.follow_external_maximize(hwnd);
+            }
+        }
+    }
+
+    /// Gives the windows that arrived maximized their tiles, outside a change.
+    fn lay_out_arrivals(&mut self) {
+        if self.core.is_paused {
+            return;
+        }
+        let touched = self.restore_arrivals();
+        if !touched.is_empty() {
+            for target in touched {
+                self.apply_workspace(target.monitor, target.workspace);
+            }
+            self.draw();
         }
     }
 
@@ -1692,6 +1893,8 @@ impl WindowManager {
     /// Drops a window from the model, whatever the reason.
     fn unmanage(&mut self, hwnd: Hwnd, why: &str) {
         self.minimize_unseen.remove(&hwnd);
+        self.coming_back.remove(&hwnd);
+        self.arrived_maximized.remove(&hwnd);
         let id = window_id(hwnd);
         // Before the lookup, because the foreground is cached for every window
         // that takes it, managed or not. A window Mochi never managed can be
@@ -1782,14 +1985,22 @@ impl WindowManager {
         }
         for id in &changes.restore {
             self.ask([handle(*id)]);
-            if let Err(e) = self.platform.show(handle(*id), ShowState::Restore) {
-                tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore");
+            match self.platform.show(handle(*id), ShowState::Restore) {
+                Ok(()) => self.note_return(handle(*id), false),
+                Err(e) => tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore"),
             }
         }
-        for target in &changes.retiled {
+        // Before the layout: a window that is still maximized takes no tile.
+        let mut retiled = changes.retiled.clone();
+        for target in self.restore_arrivals() {
+            if !retiled.contains(&target) {
+                retiled.push(target);
+            }
+        }
+        for target in &retiled {
             self.apply_workspace(target.monitor, target.workspace);
         }
-        if !changes.retiled.is_empty() {
+        if !retiled.is_empty() {
             // One pass for the whole desktop, after every workspace in this
             // change set has been placed: the border manager is given the
             // complete set and removes whatever it was not shown, so a pass
@@ -1799,6 +2010,8 @@ impl WindowManager {
         for id in &changes.show {
             self.show_window(handle(*id));
         }
+        // And the ones that were still hidden above.
+        self.lay_out_arrivals();
         for id in &changes.minimize {
             self.ask([handle(*id)]);
             self.minimized.insert(handle(*id));
@@ -1808,6 +2021,7 @@ impl WindowManager {
         }
         if let Some(id) = changes.maximize {
             self.ask([handle(id)]);
+            self.arrived_maximized.remove(&handle(id));
             if let Err(e) = self.platform.show(handle(id), ShowState::Maximize) {
                 tracing::debug!(hwnd = %handle(id), error = %e, "could not maximize");
             }
@@ -1856,6 +2070,11 @@ impl WindowManager {
     /// Takes a window off screen the way the configuration asked for.
     fn hide_window(&mut self, hwnd: Hwnd) {
         self.returning.remove(&hwnd);
+        self.coming_back.remove(&hwnd);
+        // Shown again, it is told again.
+        if let Some(asked) = self.arrived_maximized.get_mut(&hwnd) {
+            *asked = None;
+        }
         self.ask([hwnd]);
         // Read before the window is taken off screen. A hidden, cloaked or
         // minimized window is exactly the sort `window_info` fails on, and a
@@ -1988,6 +2207,9 @@ impl WindowManager {
                 self.returning.insert(hwnd);
                 tracing::error!(%hwnd, error = %e, "could not show a window");
             }
+        }
+        if previous == Some(HidingBehaviour::Minimize) {
+            self.note_return(hwnd, false);
         }
     }
 
@@ -2386,6 +2608,16 @@ impl WindowManager {
                 self.recheck_min_size(hwnd);
                 Flow::Continue
             }
+            // What it is about was looked at above, as before every event. A
+            // program that has not worked off its calls is given more time.
+            Event::ReturnCheck(hwnd) => {
+                let waits = self.coming_back.contains_key(&hwnd)
+                    || self.arrived_maximized.contains_key(&hwnd);
+                if waits && self.platform.is_behind(hwnd) {
+                    self.send_later(DISPLAY_SETTLE, Event::ReturnCheck(hwnd));
+                }
+                Flow::Continue
+            }
             Event::SessionEndCancelled => {
                 // The restore for the session end emptied the record; paused, the resume does this.
                 if !self.core.is_paused {
@@ -2439,6 +2671,11 @@ impl WindowManager {
     fn on_window_event(&mut self, kind: WindowEventKind, hwnd: Hwnd) {
         match kind {
             WindowEventKind::LocationChange => {
+                // The sweep leaves this event out, and it can be the first to
+                // find the window back.
+                if self.coming_back.contains_key(&hwnd) {
+                    self.follow_returns();
+                }
                 self.follow_external_maximize(hwnd);
                 self.follow_floating_move(hwnd);
                 self.notice_refused_tile(hwnd);
@@ -2556,7 +2793,7 @@ impl WindowManager {
         }
         // Before the maximize: a fullscreen window is neither tiled nor
         // maximized, and some games report themselves zoomed as well.
-        if self.follow_fullscreen(hwnd) {
+        if self.follow_fullscreen(hwnd) || self.is_arriving(hwnd) {
             return;
         }
         let Some((monitor, workspace)) = self.core.locate_window(id) else {
@@ -3164,8 +3401,9 @@ impl WindowManager {
         };
         for &hwnd in &redraw.windows {
             self.ask([hwnd]);
-            if let Err(e) = self.platform.show(hwnd, ShowState::RestoreNoActivate) {
-                tracing::debug!(%hwnd, error = %e, "could not restore a redrawn window");
+            match self.platform.show(hwnd, ShowState::RestoreNoActivate) {
+                Ok(()) => self.note_return(hwnd, false),
+                Err(e) => tracing::debug!(%hwnd, error = %e, "could not restore a redrawn window"),
             }
             // The restore's own event clears this as well. Clearing it here
             // too means a window that refused leaves no claim behind that
@@ -3255,7 +3493,12 @@ impl WindowManager {
     /// it may, while it reports the restore.
     fn window_restored(&mut self, hwnd: Hwnd) {
         self.minimized.remove(&hwnd);
+        let id = window_id(hwnd);
+        let was_managed = self.core.is_managed(id);
         self.take_in(hwnd, true);
+        if self.core.is_managed(id) {
+            self.note_return(hwnd, !was_managed);
+        }
     }
 
     /// Manages `hwnd` if it is not managed yet and the rules take it.
@@ -6184,6 +6427,9 @@ mod tests {
                 .iter()
                 .find(|w| w.hwnd == hwnd)
                 .is_none_or(|w| w.visible && !w.cloaked)
+        }
+        fn is_minimized(&self, hwnd: Hwnd) -> bool {
+            self.window_info(hwnd).is_ok_and(|w| w.minimized)
         }
         fn no_tiling(&self, hwnd: Hwnd) -> bool {
             self.windows
@@ -13868,5 +14114,412 @@ alt + j : focus down
         held(false);
         assert_eq!(reported(), [2], "let go over another window");
         tracker.stop();
+    }
+
+    fn report(wm: &mut WindowManager, kind: WindowEventKind, hwnd: isize) {
+        wm.on_event(Event::Window {
+            kind,
+            hwnd: Hwnd(hwnd),
+        });
+    }
+    fn set(platform: &FakePlatform, hwnd: isize, f: impl Fn(&mut WindowInfo)) {
+        f(platform
+            .windows
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w.hwnd == Hwnd(hwnd))
+            .unwrap());
+    }
+    #[test]
+    fn a_window_minimized_without_an_event_gives_its_tile_back() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        set(&platform, 2, |w| w.minimized = true);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(
+            !wm.core.is_managed(window_id(Hwnd(2))),
+            "a minimized window still holds a tile"
+        );
+    }
+    #[test]
+    fn a_window_that_opens_maximized_does_not_hide_the_others() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        platform.cloaks.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        platform.windows.lock().unwrap().push(window(3, "Music"));
+        report(&mut wm, WindowEventKind::Shown, 3);
+        report(&mut wm, WindowEventKind::Foreground, 3);
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        let hid: Vec<_> = platform
+            .cloaks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.1)
+            .map(|c| c.0)
+            .collect();
+        assert!(hid.is_empty(), "it hid {hid:?}");
+    }
+    #[test]
+    fn a_window_restored_maximized_from_outside_goes_to_its_tile() {
+        let mut music = window(3, "Music");
+        music.minimized = true;
+        let (mut wm, platform) = manager_focused_on(
+            vec![window(1, "Editor"), window(2, "Terminal"), music],
+            Hwnd(1),
+        );
+        assert!(!wm.core.is_managed(window_id(Hwnd(3))));
+        platform.cloaks.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        set(&platform, 3, |w| w.minimized = false);
+        report(&mut wm, WindowEventKind::MinimizeEnd, 3);
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        assert!(
+            !wm.state().workspace(0, 0).unwrap().is_maximized(),
+            "taken as a maximize of the person"
+        );
+        assert!(
+            platform.cloaks.lock().unwrap().iter().all(|c| !c.1),
+            "it hid the others"
+        );
+    }
+    #[test]
+    fn a_redrawn_window_keeps_its_place_while_it_comes_back() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Browser")], Hwnd(1));
+        wm.start_redraw(vec![Hwnd(2)]);
+        set(&platform, 2, |w| w.minimized = true);
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        let batch = wm.next_redraw;
+        wm.finish_redraw(batch);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(wm.core.is_managed(window_id(Hwnd(2))));
+    }
+    #[test]
+    fn a_maximize_after_the_window_opened_is_still_followed() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        platform.user_maximizes(Hwnd(3));
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(3, "Music"));
+        report(&mut wm, WindowEventKind::Shown, 3);
+        report(&mut wm, WindowEventKind::Foreground, 3);
+        platform.user_restores(Hwnd(3));
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        platform.user_maximizes(Hwnd(3));
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        assert!(wm.state().workspace(0, 0).unwrap().is_maximized());
+    }
+    #[test]
+    fn a_window_mochi_minimized_to_hide_it_keeps_its_place() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Browser")], Hwnd(1));
+        wm.core.window_hiding_behaviour = HidingBehaviour::Minimize;
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        set(&platform, 1, |w| w.minimized = true);
+        set(&platform, 2, |w| w.minimized = true);
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        // the restore is posted and has not run in window 2 yet
+        set(&platform, 1, |w| w.minimized = false);
+        report(&mut wm, WindowEventKind::MinimizeEnd, 1);
+        assert!(
+            wm.core.is_managed(window_id(Hwnd(2))),
+            "it lost its tile while its restore was on the way"
+        );
+    }
+
+    /// Turns the clock of every wait back by the time a window is given.
+    fn wait_is_over(wm: &mut WindowManager) {
+        let past = std::time::Instant::now()
+            .checked_sub(DISPLAY_SETTLE)
+            .unwrap();
+        wm.coming_back
+            .values_mut()
+            .for_each(|back| back.since = past);
+        wm.arrived_maximized
+            .values_mut()
+            .flatten()
+            .for_each(|at| *at = past);
+        wm.asked_again = None;
+    }
+
+    fn holds_a_tile(wm: &WindowManager, hwnd: isize) -> bool {
+        wm.core.is_managed(window_id(Hwnd(hwnd)))
+    }
+
+    /// Editor in front, Browser minimized for a redraw and told to come back.
+    fn browser_on_its_way_back() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Browser")], Hwnd(1));
+        wm.start_redraw(vec![Hwnd(2)]);
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        let batch = wm.next_redraw;
+        platform.stays_hidden.lock().unwrap().push(Hwnd(2));
+        wm.finish_redraw(batch);
+        (wm, platform)
+    }
+
+    #[test]
+    fn a_window_that_reports_its_restore_early_keeps_the_tile_it_gets() {
+        let mut browser = window(2, "Browser");
+        browser.minimized = true;
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor"), browser], Hwnd(1));
+        platform.stays_hidden.lock().unwrap().push(Hwnd(2));
+        report(&mut wm, WindowEventKind::MinimizeEnd, 2);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(
+            holds_a_tile(&wm, 2),
+            "it still read minimized and lost the tile"
+        );
+
+        set(&platform, 2, |w| w.minimized = false);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        set(&platform, 2, |w| w.minimized = true);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(
+            !holds_a_tile(&wm, 2),
+            "minimized again, and it kept the tile"
+        );
+    }
+
+    #[test]
+    fn a_minimize_seen_before_its_event_ends_like_a_reported_one() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        set(&platform, 2, |w| w.minimized = true);
+        platform.shows.lock().unwrap().clear();
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        assert!(!holds_a_tile(&wm, 2));
+        assert!(wm.minimized.contains(&Hwnd(2)));
+        assert!(platform.shows.lock().unwrap().is_empty(), "it was raised");
+        set(&platform, 2, |w| w.minimized = false);
+        report(&mut wm, WindowEventKind::MinimizeEnd, 2);
+        assert!(holds_a_tile(&wm, 2) && !wm.minimized.contains(&Hwnd(2)));
+    }
+
+    #[test]
+    fn a_restore_that_never_lands_gives_the_tile_back_after_a_while() {
+        let (mut wm, platform) = browser_on_its_way_back();
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(holds_a_tile(&wm, 2), "let go before its time was over");
+
+        platform.freeze(Hwnd(2));
+        platform.ask(&[Hwnd(2)]);
+        wait_is_over(&mut wm);
+        wm.on_event(Event::ReturnCheck(Hwnd(2)));
+        assert!(holds_a_tile(&wm, 2), "its program has not even answered");
+
+        // The first answer can come before its queue has run.
+        platform.thaw();
+        wait_is_over(&mut wm);
+        wm.on_event(Event::ReturnCheck(Hwnd(2)));
+        wm.on_event(Event::ReturnCheck(Hwnd(2)));
+        assert!(!holds_a_tile(&wm, 2), "nobody sees it, and it holds a tile");
+        assert!(wm.minimized.contains(&Hwnd(2)));
+    }
+
+    #[test]
+    fn a_window_minimized_by_the_user_on_its_way_back_stays_down() {
+        let (mut wm, platform) = browser_on_its_way_back();
+        platform.shows.lock().unwrap().clear();
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        assert!(!holds_a_tile(&wm, 2));
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(platform.shows.lock().unwrap().is_empty(), "it was raised");
+    }
+
+    #[test]
+    fn a_missed_minimize_while_paused_raises_nothing() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        wm.handle_command(Command::TogglePause);
+        platform.shows.lock().unwrap().clear();
+        platform.clear_history();
+        set(&platform, 2, |w| w.minimized = true);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(platform.shows.lock().unwrap().is_empty());
+        assert!(platform.history.lock().unwrap().is_empty());
+        wm.handle_command(Command::TogglePause);
+        assert!(!holds_a_tile(&wm, 2));
+        assert!(platform.shows.lock().unwrap().is_empty(), "it was raised");
+    }
+
+    #[test]
+    fn a_hidden_window_whose_restore_never_lands_is_let_go_and_stays_recorded() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Browser")], Hwnd(1));
+        wm.core.window_hiding_behaviour = HidingBehaviour::Minimize;
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        platform.stays_hidden.lock().unwrap().push(Hwnd(2));
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(holds_a_tile(&wm, 2));
+        wait_is_over(&mut wm);
+        report(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(!holds_a_tile(&wm, 2));
+        assert!(wm.we_hid(Hwnd(2)), "nothing knows that Mochi put it there");
+    }
+
+    /// Editor and Terminal tiled, then Music opens maximized behind them.
+    fn music_opens_maximized() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        platform.shows.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        platform.windows.lock().unwrap().push(window(3, "Music"));
+        report(&mut wm, WindowEventKind::Shown, 3);
+        (wm, platform)
+    }
+
+    fn is_maximized_here(wm: &WindowManager) -> bool {
+        wm.state().workspace(0, 0).unwrap().is_maximized()
+    }
+
+    #[test]
+    fn a_window_that_opens_maximized_behind_another_is_restored_without_activating() {
+        let (_, platform) = music_opens_maximized();
+        assert_eq!(
+            *platform.shows.lock().unwrap(),
+            [(Hwnd(3), ShowState::RestoreNoActivate)]
+        );
+        assert!(platform.rect_of(Hwnd(3)).is_some(), "it got no tile");
+    }
+
+    #[test]
+    fn a_window_that_refuses_to_leave_its_maximize_is_followed_in_the_end() {
+        let (mut wm, platform) = music_opens_maximized();
+        report(&mut wm, WindowEventKind::Foreground, 3);
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        assert!(!is_maximized_here(&wm), "taken for a wish of the user");
+
+        platform.freeze(Hwnd(3));
+        platform.ask(&[Hwnd(3)]);
+        wait_is_over(&mut wm);
+        wm.on_event(Event::ReturnCheck(Hwnd(3)));
+        assert!(!is_maximized_here(&wm), "its program has not even answered");
+
+        // The first answer can come before its queue has run.
+        platform.thaw();
+        wait_is_over(&mut wm);
+        wm.on_event(Event::ReturnCheck(Hwnd(3)));
+        wm.on_event(Event::ReturnCheck(Hwnd(3)));
+        assert!(is_maximized_here(&wm), "the model and the screen disagree");
+        assert!(wm.arrived_maximized.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_opens_maximized_elsewhere_is_restored_when_its_place_is_shown() {
+        let mut music = window(3, "Music");
+        music.exe = "Music.exe".into();
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.handle_command(Command::WorkspaceRule {
+            identifier: mochi_client::RuleIdentifier::Exe,
+            id: "Music.exe".into(),
+            monitor: 0,
+            workspace: 1,
+            initial_only: false,
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        platform.shows.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        platform.windows.lock().unwrap().push(music);
+        report(&mut wm, WindowEventKind::Shown, 3);
+        assert!(
+            platform.shows.lock().unwrap().is_empty(),
+            "restored where nobody looks"
+        );
+
+        platform.clear_history();
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        assert!(
+            platform
+                .shows
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(hwnd, _)| *hwnd == Hwnd(3))
+        );
+        assert!(platform.rect_of(Hwnd(3)).is_some(), "it got no tile");
+        assert!(!wm.state().workspace(0, 1).unwrap().is_maximized());
+    }
+
+    #[test]
+    fn a_window_that_opens_maximized_behind_a_monocle_waits_for_its_end() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Terminal")], Hwnd(1));
+        wm.handle_command(Command::ToggleMonocle);
+        platform.shows.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        platform.windows.lock().unwrap().push(window(3, "Music"));
+        report(&mut wm, WindowEventKind::Shown, 3);
+        assert!(
+            platform.shows.lock().unwrap().is_empty(),
+            "it came to the front"
+        );
+        wm.handle_command(Command::ToggleMonocle);
+        assert_eq!(platform.shows.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn floating_and_paused_windows_keep_their_maximize() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.core.float_override = true;
+        platform.shows.lock().unwrap().clear();
+        platform.user_maximizes(Hwnd(3));
+        platform.windows.lock().unwrap().push(window(3, "Music"));
+        report(&mut wm, WindowEventKind::Shown, 3);
+        assert!(holds_a_tile(&wm, 3), "not managed at all");
+        assert!(wm.arrived_maximized.is_empty(), "it waits for a tile");
+        wm.core.float_override = false;
+        wm.handle_command(Command::TogglePause);
+        platform.user_maximizes(Hwnd(4));
+        platform.windows.lock().unwrap().push(window(4, "Video"));
+        report(&mut wm, WindowEventKind::Shown, 4);
+        assert!(platform.shows.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn windows_maximized_before_the_start_all_get_a_tile() {
+        let platform = Arc::new(FakePlatform::new(vec![
+            window(1, "Editor"),
+            window(2, "Browser"),
+        ]));
+        platform.user_maximizes(Hwnd(1));
+        platform.user_maximizes(Hwnd(2));
+        let (mut wm, platform) = manager_over(platform);
+        for hwnd in [1, 2] {
+            report(&mut wm, WindowEventKind::Foreground, hwnd);
+            report(&mut wm, WindowEventKind::LocationChange, hwnd);
+            assert!(platform.rect_of(Hwnd(hwnd)).is_some(), "{hwnd} got no tile");
+        }
+        assert!(!is_maximized_here(&wm));
+    }
+
+    #[test]
+    fn a_window_restored_to_its_maximize_before_it_reads_so_goes_to_its_tile() {
+        let mut music = window(3, "Music");
+        music.minimized = true;
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor"), music], Hwnd(1));
+        platform.stays_hidden.lock().unwrap().push(Hwnd(3));
+        report(&mut wm, WindowEventKind::MinimizeEnd, 3);
+        set(&platform, 3, |w| w.minimized = false);
+        platform.user_maximizes(Hwnd(3));
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        report(&mut wm, WindowEventKind::Foreground, 3);
+        report(&mut wm, WindowEventKind::LocationChange, 3);
+        assert!(!is_maximized_here(&wm), "taken for a wish of the user");
+        assert!(
+            platform
+                .shows
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(hwnd, _)| *hwnd == Hwnd(3))
+        );
     }
 }

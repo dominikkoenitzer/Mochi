@@ -1206,6 +1206,11 @@ impl Platform for Win32Platform {
         unsafe { IsWindowVisible(handle) }.as_bool() && !dwm_cloaked(handle)
     }
 
+    fn is_minimized(&self, h: Hwnd) -> bool {
+        // SAFETY: IsIconic tolerates any handle value.
+        unsafe { IsIconic(hwnd(h)) }.as_bool()
+    }
+
     fn no_tiling(&self, h: Hwnd) -> bool {
         marked_no_tiling(hwnd(h))
     }
