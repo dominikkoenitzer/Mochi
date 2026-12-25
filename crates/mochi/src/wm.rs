@@ -2107,6 +2107,11 @@ impl WindowManager {
         if self.adopting {
             changes.focus = None;
             changes.warp_mouse_to = None;
+            // Stacked under one taken in, the window with the keyboard stays.
+            // The model is pointed back at it and hides the other instead.
+            if let Some(front) = self.platform.foreground_window() {
+                changes.hide.retain(|id| handle(*id) != front);
+            }
         }
         if changes.is_empty() {
             return;
@@ -5138,6 +5143,10 @@ impl WindowManager {
             tracing::error!("could not enumerate the windows, adopting nothing");
             return;
         };
+        let front = self
+            .platform
+            .foreground_window()
+            .filter(|front| self.core.visible_window_ids().contains(&window_id(*front)));
         self.adopting = true;
         for info in windows {
             if self.core.window(window_id(info.hwnd)).is_some() {
@@ -5149,6 +5158,12 @@ impl WindowManager {
             self.manage(&info);
         }
         self.adopting = false;
+        // Before anything else is hidden, or it would be next.
+        if let Some(front) = front
+            && !self.core.visible_window_ids().contains(&window_id(front))
+        {
+            self.window_focused(front);
+        }
     }
 
     /// Points the model back at the window that has the keyboard, after
@@ -15395,5 +15410,34 @@ alt + j : focus down
         assert!(!is_maximized_here(&wm));
         let shows = platform.shows.lock().unwrap().clone();
         assert!(shows.contains(&(Hwnd(1), ShowState::Restore)), "{shows:?}");
+    }
+
+    #[test]
+    fn a_window_stacked_onto_the_one_typed_in_does_not_hide_it() {
+        use mochi_core::model::WindowContainerBehaviour::Append;
+        // Taken in as a pause ends, by a rule, and at a start.
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.core.window_container_behaviour = Append;
+        wm.handle_command(Command::TogglePause);
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        sends(&mut wm, WindowEventKind::Created, 3);
+        wm.handle_command(Command::TogglePause);
+        assert!(!wm.we_hid(Hwnd(1)) && wm.we_hid(Hwnd(3)), "after a pause");
+        assert_eq!(keyboard_moves(&platform).1, 0, "after a pause");
+        assert_the_screen_agrees(&wm);
+
+        let mut odd = window(2, "Tool");
+        odd.ex_style |= crate::platform::types::ex_style::WS_EX_TOOLWINDOW;
+        let class = odd.class.clone();
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Terminal"), odd], Hwnd(1));
+        wm.core.window_container_behaviour = Append;
+        wm.handle_command(Command::ManageRule {
+            identifier: mochi_client::RuleIdentifier::Class,
+            id: class,
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(!wm.we_hid(Hwnd(1)) && wm.we_hid(Hwnd(2)), "after a rule");
+        assert_eq!(keyboard_moves(&platform).1, 0, "after a rule");
+        assert_the_screen_agrees(&wm);
     }
 }
