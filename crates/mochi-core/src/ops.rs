@@ -1516,6 +1516,48 @@ impl State {
         Ok(changes)
     }
 
+    /// Files a floating window under the workspace in view on another monitor.
+    ///
+    /// For a window that already went there by itself: it keeps its place and
+    /// size, so nothing has to be moved or laid out. With `focus` the model's
+    /// focus goes with it, without it every focus stays where it was.
+    ///
+    /// Returns false when there was nothing to do: paused, not floating, or on
+    /// that monitor already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn refile_floating(&mut self, id: WindowId, to: usize, focus: bool) -> Result<bool> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        let floats = self
+            .workspace(from, workspace)?
+            .floating_windows()
+            .position(|window| window.id == id)
+            .is_some();
+        if self.is_paused || from == to || !floats {
+            return Ok(false);
+        }
+        self.workspace(to, target)?;
+        let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
+            return Ok(false);
+        };
+        let destination = self.workspace_mut(to, target)?;
+        if focus {
+            destination.add_floating_window(window);
+            self.monitors_mut().focus(to);
+        } else {
+            destination.floating_windows_mut().push(window);
+        }
+        Ok(true)
+    }
+
     /// Drops a tiled window at a point on the virtual desktop.
     ///
     /// This is the model half of drag and drop: the daemon notices the user
@@ -3713,5 +3755,41 @@ mod tests {
             Some(WindowId(1)),
             "the daemon would cloak the window and then type into it: {changes:?}"
         );
+    }
+
+    #[test]
+    fn a_floating_window_is_refiled_under_the_workspace_in_view() {
+        let mut state = with_windows(2);
+        state.float_window(WindowId(1)).unwrap();
+        state.monitors_mut().get_mut(1).unwrap().focus_workspace(3);
+        assert!(state.refile_floating(WindowId(1), 1, true).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((1, 3)));
+        assert_eq!(focused(&state), Some(WindowId(1)));
+        assert_eq!(
+            state.workspace(0, 0).unwrap().focused_window_id(),
+            Some(WindowId(2))
+        );
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+    }
+
+    #[test]
+    fn refiling_without_the_focus_moves_no_focus() {
+        let mut state = with_windows(3);
+        state.float_window(WindowId(1)).unwrap();
+        state.focus_window(WindowId(2)).unwrap();
+        assert!(state.refile_floating(WindowId(1), 1, false).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((1, 0)));
+        assert_eq!(focused(&state), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn only_a_floating_window_is_refiled_and_never_while_paused() {
+        let mut state = with_windows(2);
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+        state.float_window(WindowId(1)).unwrap();
+        assert!(state.refile_floating(WindowId(1), 7, true).is_err());
+        state.is_paused = true;
+        assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
+        assert_eq!(state.locate_window(WindowId(1)), Some((0, 0)));
     }
 }

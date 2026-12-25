@@ -470,6 +470,16 @@ impl Visuals {
         &self.animation
     }
 
+    /// Whether an animation is still carrying this window to its target.
+    #[must_use]
+    pub fn is_moving(&self, target: Hwnd) -> bool {
+        self.moving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&target)
+            .is_some_and(|move_| move_.until > std::time::Instant::now())
+    }
+
     /// Whether moves are animated right now.
     #[must_use]
     pub const fn is_animating(&self) -> bool {

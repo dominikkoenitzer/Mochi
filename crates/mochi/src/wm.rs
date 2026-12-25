@@ -2510,6 +2510,45 @@ impl WindowManager {
         }
         if let Ok(info) = self.platform.window_info(hwnd) {
             self.visuals.follow_window(hwnd, info.visible_frame());
+            let dragged = self.drag_start.is_some_and(|(held, _)| held == hwnd);
+            if !dragged && !self.visuals.is_moving(hwnd) {
+                self.refile_floating(&info);
+            }
+        }
+    }
+
+    /// Files a floating window under the screen it is on, in the workspace in
+    /// view there.
+    ///
+    /// Without this a window dragged to another screen left it when the
+    /// workspace of its first screen was switched. The window itself is not
+    /// touched, so no layout runs for it.
+    fn refile_floating(&mut self, info: &WindowInfo) {
+        let (hwnd, id) = (info.hwnd, window_id(info.hwnd));
+        if self.core.is_paused
+            || info.minimized
+            || self.we_hid(hwnd)
+            || self.fullscreen.contains_key(&hwnd)
+            || self.scratchpad_holding(hwnd).is_some()
+        {
+            return;
+        }
+        let Some(screen) = info
+            .monitor
+            .and_then(|at| self.core.monitor_idx_for_id(at.0))
+        else {
+            return;
+        };
+        let before = self.focus();
+        let holds_keyboard = self.platform.foreground_window() == Some(hwnd);
+        match self.core.refile_floating(id, screen, holds_keyboard) {
+            Ok(true) => {
+                tracing::debug!(%hwnd, screen, "a floating window went to another screen");
+                self.draw_visuals();
+                self.announce(before);
+            }
+            Ok(false) => {}
+            Err(e) => tracing::debug!(%hwnd, error = %e, "could not refile a floating window"),
         }
     }
 
@@ -3171,11 +3210,10 @@ impl WindowManager {
             return;
         }
         // A floating window keeps whatever the user did to it.
-        if self
-            .core
-            .workspace(monitor, workspace)
-            .is_ok_and(|target| target.floating_windows().position(|w| w.id == id).is_some())
-        {
+        if self.is_floating(id) {
+            if let Ok(info) = self.platform.window_info(hwnd) {
+                self.refile_floating(&info);
+            }
             return;
         }
 
@@ -12660,5 +12698,198 @@ alt + j : focus down
         platform.windows.lock().unwrap().push(window(9, "Updater"));
         sends(&mut wm, WindowEventKind::Shown, 9);
         assert_eq!(*platform.cursor.lock().unwrap(), (-7, -7));
+    }
+
+    /// Player and Editor on the main screen, the player focused; Mail on the other.
+    fn player_editor_and_mail() -> (WindowManager, Arc<FakePlatform>) {
+        let mut mail = window(3, "Mail");
+        mail.monitor = Some(MonitorId(2));
+        manager_on_focused_on(
+            vec![window(1, "Player"), window(2, "Editor"), mail],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(1),
+        )
+    }
+
+    fn goes_over(platform: &FakePlatform, hwnd: isize) {
+        platform.moves_by_itself(Hwnd(hwnd), Rect::new(3900, 100, 4700, 700));
+        alters(platform, hwnd, |w| w.monitor = Some(MonitorId(2)));
+    }
+
+    fn comes_back(platform: &FakePlatform, hwnd: isize) {
+        platform.moves_by_itself(Hwnd(hwnd), Rect::new(100, 100, 900, 700));
+        alters(platform, hwnd, |w| w.monitor = Some(MonitorId(1)));
+    }
+
+    fn screen_of(wm: &WindowManager, hwnd: isize) -> Option<usize> {
+        wm.core.locate_window(WindowId(hwnd)).map(|at| at.0)
+    }
+
+    #[test]
+    fn a_floating_window_dragged_to_the_other_screen_stays_there() {
+        let (mut wm, platform) = player_editor_and_mail();
+        assert!(wm.handle_command(Command::ToggleFloat).0.is_ok());
+        assert!(wm.is_floating(WindowId(1)), "it floats");
+        sends(&mut wm, WindowEventKind::MoveSizeStart, 1);
+        platform.points_at(4000, 300);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        platform.cloaks.lock().unwrap().clear();
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        let gone = platform.cloaks.lock().unwrap().contains(&(Hwnd(1), true));
+        assert!(
+            !gone,
+            "a workspace switch on the main screen hid the window on the other screen"
+        );
+    }
+
+    #[test]
+    fn keys_act_on_the_screen_the_dragged_floating_window_is_on() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        platform.points_at(4000, 300);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        sends(&mut wm, WindowEventKind::Foreground, 3);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        assert_eq!(
+            wm.state().focused_monitor_idx(),
+            1,
+            "the keys go to the other screen"
+        );
+    }
+
+    #[test]
+    fn a_floating_window_dragged_on_its_own_screen_leaves_with_its_workspace() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Player"), window(2, "Editor")], Hwnd(1));
+        wm.handle_command(Command::ToggleFloat);
+        platform.moves_by_itself(Hwnd(1), Rect::new(900, 100, 1700, 700));
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        platform.cloaks.lock().unwrap().clear();
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(platform.cloaks.lock().unwrap().contains(&(Hwnd(1), true)));
+    }
+
+    #[test]
+    fn a_floating_window_sent_over_by_windows_belongs_to_that_screen() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(
+            wm.core.locate_window(window_id(Hwnd(1))).map(|x| x.0),
+            Some(1),
+            "still filed under the first screen"
+        );
+    }
+
+    #[test]
+    fn the_keys_follow_the_dropped_window_at_once() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        sends(&mut wm, WindowEventKind::MoveSizeStart, 1);
+        platform.points_at(4000, 300);
+        goes_over(&platform, 1);
+        platform.focused.lock().unwrap().clear();
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        assert_eq!(
+            wm.state().focused_monitor_idx(),
+            1,
+            "the keys stay on the first screen"
+        );
+        assert!(platform.focused.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_floating_window_sent_over_without_the_keyboard_leaves_the_focus_alone() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        // The first window of the list is the one in front.
+        platform.windows.lock().unwrap().swap(0, 1);
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert_eq!(wm.state().focused_window_id(), Some(WindowId(2)));
+        assert_eq!(
+            wm.state().workspace(1, 0).unwrap().focused_window_id(),
+            Some(WindowId(3)),
+            "the other screen forgot its own focused window"
+        );
+    }
+
+    #[test]
+    fn a_floating_window_dragged_there_and_back_is_home_again() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        comes_back(&platform, 1);
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        assert_eq!(screen_of(&wm, 1), Some(0));
+        assert!(wm.is_floating(WindowId(1)));
+        assert_eq!(wm.state().focused_monitor_idx(), 0);
+    }
+
+    #[test]
+    fn a_floating_window_is_not_refiled_in_the_middle_of_a_drag() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        sends(&mut wm, WindowEventKind::MoveSizeStart, 1);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(screen_of(&wm, 1), Some(0));
+    }
+
+    #[test]
+    fn a_paused_or_minimized_floating_window_is_not_refiled() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        goes_over(&platform, 1);
+        wm.core.is_paused = true;
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(screen_of(&wm, 1), Some(0), "refiled while paused");
+        wm.core.is_paused = false;
+        alters(&platform, 1, |w| w.minimized = true);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(screen_of(&wm, 1), Some(0), "refiled while minimized");
+    }
+
+    #[test]
+    fn a_floating_window_dropped_on_a_monocle_floats_over_it() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        sends(&mut wm, WindowEventKind::Foreground, 3);
+        wm.handle_command(Command::ToggleMonocle);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        goes_over(&platform, 1);
+        let placed = platform.last_placements();
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        let target = wm.state().workspace(1, 0).unwrap();
+        assert!(target.is_monocle(), "the drop ended the monocle");
+        assert!(target.visible_window_ids().contains(&WindowId(1)));
+        assert_eq!(
+            platform.last_placements(),
+            placed,
+            "a layout ran for a drop"
+        );
+    }
+
+    #[test]
+    fn a_floating_window_of_an_unplugged_screen_is_kept() {
+        let (mut wm, platform) = player_editor_and_mail();
+        wm.handle_command(Command::ToggleFloat);
+        goes_over(&platform, 1);
+        sends(&mut wm, WindowEventKind::MoveSizeEnd, 1);
+        platform.set_monitors(vec![main_screen()]);
+        comes_back(&platform, 1);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        wm.refresh_monitors();
+        assert_eq!(screen_of(&wm, 1), Some(0));
+        assert!(wm.is_floating(WindowId(1)));
     }
 }
