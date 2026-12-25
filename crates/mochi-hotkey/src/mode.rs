@@ -4,6 +4,8 @@
 //! thread and switch it on the press that asked, with nothing shared and
 //! nothing allocated.
 
+use mochi_client::Command;
+
 use crate::parse::{Action, Binding, Bindings};
 use crate::trigger::Trigger;
 
@@ -45,7 +47,8 @@ impl ModeId {
 /// fires a [`Action::Mode`] switches to the mode it names before anything else
 /// is looked up, so the next press already belongs to it. A key the active
 /// mode does not bind matches nothing, and the caller hands it to the
-/// application untouched.
+/// application untouched. Turning tiling off or on goes back to the top level,
+/// so a paused Mochi never keeps the plain keys of a mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModeState {
     active: ModeId,
@@ -89,8 +92,10 @@ impl ModeState {
         if !admit(&binding.action) {
             return None;
         }
-        if let Action::Mode(name) = &binding.action {
-            self.active = bindings.mode_id(name).unwrap_or_default();
+        match &binding.action {
+            Action::Mode(name) => self.active = bindings.mode_id(name).unwrap_or_default(),
+            Action::Command(Command::TogglePause) => self.reset(),
+            _ => {}
         }
         Some(binding)
     }
@@ -232,6 +237,41 @@ mode move {
         });
         assert!(taken.is_none());
         assert!(state.active().is_default());
+    }
+
+    #[test]
+    fn turning_tiling_off_or_on_leaves_the_mode() {
+        let bindings = Bindings::parse(
+            "pause : toggle-pause\nalt + s : mode resize\nmode resize {\n    h : resize-axis horizontal decrease\n    pause : toggle-pause\n    esc : mode default\n}\n",
+        )
+        .expect("the test file parses");
+        let mut state = ModeState::new();
+        press(&mut state, &bindings, "alt + s");
+        assert_eq!(bindings.mode_name(state.active()), "resize");
+        assert_eq!(
+            press(&mut state, &bindings, "pause").as_deref(),
+            Some("toggle-pause")
+        );
+        assert!(state.active().is_default());
+        for key in ["h", "esc"] {
+            assert_eq!(press(&mut state, &bindings, key), None, "{key} was taken");
+        }
+    }
+
+    #[test]
+    fn a_pause_the_caller_turns_down_leaves_the_mode_on() {
+        let bindings = Bindings::parse(
+            "alt + s : mode resize\nmode resize {\n    pause : toggle-pause\n    esc : mode default\n}\n",
+        )
+        .expect("the test file parses");
+        let mut state = ModeState::new();
+        press(&mut state, &bindings, "alt + s");
+        assert!(
+            state
+                .press(&bindings, trigger("pause"), |_| false)
+                .is_none()
+        );
+        assert_eq!(bindings.mode_name(state.active()), "resize");
     }
 
     #[test]

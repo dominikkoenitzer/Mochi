@@ -40,7 +40,7 @@ mod parse;
 mod shell;
 mod trigger;
 
-pub use default::DEFAULT;
+pub use default::{DEFAULT, WAY_OUT};
 pub use key::Key;
 pub use mode::{DEFAULT_MODE, ModeId, ModeState};
 pub use parse::{

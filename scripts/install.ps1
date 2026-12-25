@@ -49,7 +49,7 @@
 
 .PARAMETER Uninstall
     Stop Mochi, remove its Run value, the MochiWatchdog task, the Start menu
-    shortcut, the binaries, the <InstallRoot>\bin directory Mochi created, and
+    shortcuts, the binaries, the <InstallRoot>\bin directory Mochi created, and
     the PATH entry unless -SkipPath is given. <InstallRoot> itself is left
     alone, it is a directory you named and it may be older than Mochi. In the
     default folder the copy of Mochi-Setup.exe and its Apps & features entry
@@ -474,11 +474,12 @@ $RunValue = 'Mochi'
 $WatchdogTask = 'MochiWatchdog'
 
 function Get-ShortcutPath {
+    param([string] $Name = 'Mochi')
     $programs = [Environment]::GetFolderPath('Programs')
     if ([string]::IsNullOrWhiteSpace($programs)) {
         $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     }
-    return (Join-Path $programs 'Mochi.lnk')
+    return (Join-Path $programs "$Name.lnk")
 }
 
 # The same command scripts\autostart.ps1 -Enable writes, so that script reports
@@ -576,17 +577,22 @@ function Unregister-Autostart {
 # mochic.exe or powershell.exe directly would open a terminal window on every
 # click, because both are console programs.
 function New-StartMenuShortcut {
-    param([Parameter(Mandatory)][string] $Mochic)
-    $path = Get-ShortcutPath
+    param(
+        [Parameter(Mandatory)][string] $Mochic,
+        [string] $Name = 'Mochi',
+        [string] $Command = 'start',
+        [string] $Description = 'Start Mochi'
+    )
+    $path = Get-ShortcutPath -Name $Name
     if (-not $PSCmdlet.ShouldProcess($path, 'create shortcut')) { return }
     try {
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($path)
         $link.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
-        $link.Arguments = "--headless `"$Mochic`" start"
+        $link.Arguments = "--headless `"$Mochic`" $Command"
         $link.WorkingDirectory = Split-Path -Parent $Mochic
         $link.IconLocation = "$(Join-Path (Split-Path -Parent $Mochic) 'mochi.exe'),0"
-        $link.Description = 'Start Mochi'
+        $link.Description = $Description
         $link.Save()
         Write-Detail $path
     } catch {
@@ -595,9 +601,10 @@ function New-StartMenuShortcut {
 }
 
 function Remove-StartMenuShortcut {
-    $path = Get-ShortcutPath
+    param([string] $Name = 'Mochi')
+    $path = Get-ShortcutPath -Name $Name
     if (-not (Test-Path -LiteralPath $path)) {
-        Write-Detail 'no Start menu shortcut'
+        Write-Detail "no Start menu shortcut $Name"
         return
     }
     if ($PSCmdlet.ShouldProcess($path, 'remove')) {
@@ -616,7 +623,7 @@ function Test-Elevated {
 
 function Write-WayOut {
     Write-Detail 'Pause            turns tiling off and on (alt + f12 without a Pause key)'
-    Write-Detail 'alt + shift + e  stops Mochi and puts every window back'
+    Write-Detail 'alt + shift + e  stops Mochi and brings every window back on screen'
 }
 
 function Start-Mochi {
@@ -930,6 +937,7 @@ function Install-Mochi {
     }
     Write-Step 'Start menu shortcut'
     New-StartMenuShortcut -Mochic $mochic
+    New-StartMenuShortcut -Mochic $mochic -Name 'Stop Mochi' -Command 'stop' -Description 'Stop Mochi'
 
     Write-Step 'done'
     Write-Detail "binaries   $BinDir"
@@ -967,6 +975,7 @@ function Uninstall-Mochi {
 
     Write-Step 'Start menu shortcut'
     Remove-StartMenuShortcut
+    Remove-StartMenuShortcut -Name 'Stop Mochi'
 
     Write-Step "removing binaries from $BinDir"
     foreach ($binary in $Binaries) {

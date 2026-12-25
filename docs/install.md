@@ -19,7 +19,7 @@ irm https://portfolio-izanagi.vercel.app/get/mochi/install.ps1 | iex
 It works in Windows PowerShell 5.1 and PowerShell 7. It downloads the
 latest release,
 checks its SHA256 and installs the same way Setup does: the same folder, PATH
-entry, default files, login start and Start menu entry, and then it starts
+entry, default files, login start and Start menu entries, and then it starts
 Mochi right away, which tiles every window on screen. It adds no Apps & features
 entry; `-Uninstall` below removes what it installed.
 
@@ -42,7 +42,8 @@ stop Mochi first with `alt + shift + e` or `mochic stop`.
 
 Every release also carries `Mochi-x86_64-pc-windows-msvc.zip` with `mochi.exe`,
 `mochic.exe` and `mochi.schema.json`, and a `.sha256` file beside it. Unpack it
-anywhere and run `mochic start`, which starts the `mochi.exe` next to it.
+anywhere, run `mochic quickstart` to write the default `mochi.json` and hotkey
+file, and then run `mochic start`, which starts the `mochi.exe` next to it.
 Nothing is registered: no PATH entry, no login start, no Start menu entry.
 
 ## Watchdog
@@ -83,9 +84,11 @@ and never overwrites yours. A terminal that was already open does not see the
 new PATH: open a new one before you type `mochic`, or it answers that `mochic`
 is not recognized, which reads like the install failed when it did not.
 
+The Start menu entry Stop Mochi stops Mochi and brings every window back on screen.
+
 To remove Mochi, open Settings, Apps, Installed apps, and uninstall Mochi. It
 removes the login start and the watchdog task if there is one, stops Mochi,
-which puts every window back, and then removes the Start menu entry, the
+which brings every window back on screen, and then removes the Start menu entries, the
 program files, the PATH entry and the Apps & features entry. Your settings, hotkeys and log stay.
 To remove those too, delete `%USERPROFILE%\mochi.json`,
 `%USERPROFILE%\.config\mochi` and `%LOCALAPPDATA%\mochi` afterwards.

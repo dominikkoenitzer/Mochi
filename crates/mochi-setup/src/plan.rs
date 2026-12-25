@@ -28,6 +28,7 @@ pub struct Layout {
     pub bin: PathBuf,
     pub setup_copy: PathBuf,
     pub shortcut: PathBuf,
+    pub stop_shortcut: PathBuf,
     pub config: PathBuf,
     pub hotkeys: PathBuf,
     pub legacy_hotkeys: PathBuf,
@@ -43,6 +44,7 @@ impl Layout {
             bin: root.join("bin"),
             setup_copy: root.join(SETUP_NAME),
             shortcut: start_menu_programs.join("Mochi.lnk"),
+            stop_shortcut: start_menu_programs.join("Stop Mochi.lnk"),
             config: profile.join("mochi.json"),
             hotkeys: hotkey_dir.join("hotkeys"),
             legacy_hotkeys: hotkey_dir.join("whkdrc"),
@@ -58,6 +60,28 @@ impl Layout {
     pub fn mochic(&self) -> PathBuf {
         self.bin.join("mochic.exe")
     }
+
+    /// The Start menu entries: one starts Mochi, one stops it.
+    pub fn shortcuts(&self) -> [Shortcut; 2] {
+        let entry = |path: &Path, command: &str, description| Shortcut {
+            path: path.to_path_buf(),
+            arguments: format!("--headless \"{}\" {command}", self.mochic().display()),
+            description,
+        };
+        [
+            entry(&self.shortcut, "start", "Start Mochi"),
+            entry(&self.stop_shortcut, "stop", "Stop Mochi"),
+        ]
+    }
+}
+
+/// A Start menu entry that runs one mochic command through a console nobody sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortcut {
+    pub path: PathBuf,
+    /// What conhost.exe is given.
+    pub arguments: String,
+    pub description: &'static str,
 }
 
 /// A step the setup hands to mochic.
@@ -550,6 +574,27 @@ mod tests {
             Path::new(r"C:\Users\a\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"),
             Path::new(r"C:\Users\a"),
         )
+    }
+
+    #[test]
+    fn the_start_menu_has_an_entry_that_starts_and_one_that_stops() {
+        let l = layout();
+        let shortcuts = l.shortcuts();
+        assert_eq!(shortcuts.len(), 2);
+        assert_eq!(shortcuts[0].path, l.shortcut);
+        assert!(shortcuts[0].arguments.ends_with(" start"), "{shortcuts:?}");
+        let stop = &shortcuts[1];
+        assert_eq!(
+            stop.path.file_name().and_then(|name| name.to_str()),
+            Some("Stop Mochi.lnk")
+        );
+        assert_eq!(stop.path.parent(), l.shortcut.parent());
+        assert!(stop.arguments.ends_with(" stop"), "{stop:?}");
+        assert!(
+            stop.arguments
+                .contains(&format!("\"{}\"", l.mochic().display())),
+            "{stop:?}"
+        );
     }
 
     #[test]

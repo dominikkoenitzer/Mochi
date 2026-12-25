@@ -424,7 +424,35 @@ fn start(
     }
     let administrator = (!dry_run && wants_elevation(config))
         .then(|| administrator_args(config, hotkeys, no_hotkeys));
-    process::start(&process::System, &args, dry_run, administrator.as_deref())
+    // Asked before the start: a daemon that is already up read the file earlier.
+    let unreadable = (!dry_run && !mochi_client::is_running())
+        .then(|| unreadable_config(config))
+        .flatten();
+    process::start(&process::System, &args, dry_run, administrator.as_deref())?;
+    if let Some(reason) = unreadable {
+        eprintln!(
+            "warning: {reason}\nMochi started without the settings in that file; `mochic check` shows what is wrong."
+        );
+    }
+    Ok(())
+}
+
+/// What `mochic check` says first about the configuration the daemon would
+/// load, when that file is there and cannot be read or parsed.
+fn unreadable_config(explicit: Option<&Path>) -> Option<String> {
+    let (path, _) = resolve_config_path(explicit).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    let text = match read_config(&path) {
+        Ok(text) => text,
+        Err(reason) => return Some(reason),
+    };
+    let flattened = Config::from_json(&text).err()?.to_string();
+    parse_failure(&path.display().to_string(), &text, &flattened)
+        .lines()
+        .next()
+        .map(str::to_owned)
 }
 
 /// Whether the configuration the daemon would load asks for `"elevated": true`.
@@ -831,10 +859,10 @@ fn check_run(path: &Path, source: String, daemon_file: bool) -> CheckRun {
 
     // The hotkey file, checked at the same time. It is the other half of a
     // working desktop and there was no offline way to look at it: a typo costs
-    // one binding, a missing file costs all of them, and a MISSING file is
-    // deliberately not an error in the daemon, so the only symptom is that the
-    // keyboard quietly does nothing. Everything here is a warning, because a
-    // broken hotkey file still starts a desktop.
+    // one binding, a missing file costs all but the way out, and a MISSING
+    // file is deliberately not an error in the daemon, so the only symptom is
+    // that most of the keyboard quietly does nothing. Everything here is a
+    // warning, because a broken hotkey file still starts a desktop.
     check_hotkeys(&mut found);
 
     CheckRun {
@@ -894,8 +922,8 @@ fn check_hotkey_file(found: &mut Findings, path: &Path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             found.warnings.push(format!(
-                "no hotkey file at {label}. The daemon treats that as \"bind nothing\" \
-                 rather than an error, so every key would silently do nothing."
+                "no hotkey file at {label}, so the daemon binds only pause, alt + f12 and \
+                 alt + shift + e; `mochic quickstart` writes a starting file."
             ));
             return;
         }
@@ -3351,6 +3379,24 @@ mod tests {
     }
 
     #[test]
+    fn start_names_the_line_and_column_of_a_configuration_that_does_not_parse() {
+        let dir = std::env::temp_dir().join(format!("mochic-start-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mochi.json");
+        std::fs::write(&path, "{\n  \"border\": true,,\n}\n").unwrap();
+        let reason = super::unreadable_config(Some(&path));
+        std::fs::write(&path, "{ \"border\": true }\n").unwrap();
+        let fine = super::unreadable_config(Some(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reason = reason.expect("a broken file is reported");
+        assert!(
+            reason.starts_with(&format!("{}:2:", path.display())),
+            "{reason}"
+        );
+        assert_eq!(fine, None);
+    }
+
+    #[test]
     fn a_missing_hotkey_file_is_warned_about_in_one_sentence() {
         let dir = std::env::temp_dir().join(format!("mochic-nokeys-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3360,7 +3406,7 @@ mod tests {
         assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
         assert!(
             found.warnings[0].ends_with(
-                "treats that as \"bind nothing\" rather than an error, so every key would silently do nothing."
+                "so the daemon binds only pause, alt + f12 and alt + shift + e; `mochic quickstart` writes a starting file."
             ),
             "{:?}",
             found.warnings[0]

@@ -10,7 +10,7 @@ use crate::win;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOWNLOAD: &str = "https://portfolio-izanagi.vercel.app/projects/mochi";
-const WAY_OUT: &str = "Pause (or alt + f12) turns tiling off and on, alt + shift + e stops Mochi and puts every window back.";
+const WAY_OUT: &str = "Pause (or alt + f12) turns tiling off and on, alt + shift + e stops Mochi and brings every window back on screen.";
 const RUN_BACKUP: &str = "RunBackup_Mochi";
 
 struct Payload {
@@ -142,11 +142,13 @@ fn install(options: Options, layout: &Layout) -> i32 {
         false,
     ));
     note(register_autostart(layout));
-    note(win::create_shortcut(
-        &layout.shortcut,
-        &layout.mochic(),
-        &layout.mochi(),
-    ));
+    for shortcut in layout.shortcuts() {
+        note(win::create_shortcut(
+            &shortcut,
+            &layout.mochic(),
+            &layout.mochi(),
+        ));
+    }
     let size = (payload.mochi.len() + payload.mochic.len()) as u64
         + current
             .as_deref()
@@ -162,7 +164,7 @@ fn install(options: Options, layout: &Layout) -> i32 {
         Ok(()) if problems.is_empty() => {
             win::tell(
                 "Mochi is running",
-                "It starts with Windows from now on. alt + shift + e puts every window back.",
+                "It starts with Windows from now on. alt + shift + e brings every window back on screen.",
                 false,
             );
             0
@@ -212,7 +214,9 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     if let Err(message) = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again") {
         return fail(options, "Mochi is still running", &message);
     }
-    note(remove_file(&layout.shortcut));
+    for shortcut in layout.shortcuts() {
+        note(remove_file(&shortcut.path));
+    }
     note(remove_from_path(&layout.bin));
     for problem in remove_other_install(layout) {
         note(Err(problem));

@@ -467,10 +467,15 @@ pub fn announce_environment_change() {
     }
 }
 
-/// The Start menu entry. It runs mochic through a headless console host:
+/// A Start menu entry. It runs mochic through a headless console host:
 /// a shortcut to mochic.exe itself would open a terminal window on every
 /// click, because mochic is a console program.
-pub fn create_shortcut(path: &Path, mochic: &Path, icon: &Path) -> Result<(), String> {
+pub fn create_shortcut(
+    shortcut: &crate::plan::Shortcut,
+    mochic: &Path,
+    icon: &Path,
+) -> Result<(), String> {
+    let path = shortcut.path.as_path();
     let fail = |e: windows_core::Error| {
         crate::plan::could_not(&format!("create {}", path.display()), &e.message())
     };
@@ -481,18 +486,15 @@ pub fn create_shortcut(path: &Path, mochic: &Path, icon: &Path) -> Result<(), St
         let host = system32().join("conhost.exe");
         link.SetPath(&HSTRING::from(host.as_os_str()))
             .map_err(fail)?;
-        link.SetArguments(&HSTRING::from(format!(
-            "--headless \"{}\" start",
-            mochic.display()
-        )))
-        .map_err(fail)?;
+        link.SetArguments(&HSTRING::from(shortcut.arguments.as_str()))
+            .map_err(fail)?;
         if let Some(dir) = mochic.parent() {
             link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))
                 .map_err(fail)?;
         }
         link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)
             .map_err(fail)?;
-        link.SetDescription(&HSTRING::from("Start Mochi"))
+        link.SetDescription(&HSTRING::from(shortcut.description))
             .map_err(fail)?;
         let file: IPersistFile = link.cast().map_err(fail)?;
         if let Some(dir) = path.parent() {
@@ -545,12 +547,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file"), b"").unwrap();
         let folder = dir.join("file").join("Programs");
-        let message = create_shortcut(
-            &folder.join("Mochi.lnk"),
-            &dir.join("mochic.exe"),
-            &dir.join("mochi.exe"),
-        )
-        .unwrap_err();
+        let shortcut = crate::plan::Shortcut {
+            path: folder.join("Mochi.lnk"),
+            arguments: "start".into(),
+            description: "Start Mochi",
+        };
+        let message = create_shortcut(&shortcut, &dir.join("mochic.exe"), &dir.join("mochi.exe"))
+            .unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         let start = format!("Could not create {}. ", folder.display());
         assert!(message.starts_with(&start), "{message}");

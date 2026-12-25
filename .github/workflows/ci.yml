@@ -379,6 +379,7 @@ jobs:
               INSTALL_BIN      = Join-Path $root 'bin'
               INSTALL_SETUP    = Join-Path $root 'Mochi-Setup.exe'
               INSTALL_SHORTCUT = Join-Path ([Environment]::GetFolderPath('Programs')) 'Mochi.lnk'
+              INSTALL_STOP_SHORTCUT = Join-Path ([Environment]::GetFolderPath('Programs')) 'Stop Mochi.lnk'
               USER_CONFIG      = Join-Path $env:USERPROFILE 'mochi.json'
               USER_HOTKEYS     = Join-Path $env:USERPROFILE '.config\mochi\hotkeys'
           }
@@ -522,6 +523,12 @@ jobs:
           if ($link.IconLocation -ne "$mochi,0") { throw "the Start menu entry shows the icon [$($link.IconLocation)], not $mochi,0" }
           if ($link.Description -cne 'Start Mochi') { throw "the Start menu entry is described as [$($link.Description)], not Start Mochi" }
           Write-Output "Start menu: $env:INSTALL_SHORTCUT starts mochic"
+          if (-not (Test-Path -LiteralPath $env:INSTALL_STOP_SHORTCUT -PathType Leaf)) { throw "the Start menu entry $env:INSTALL_STOP_SHORTCUT is missing" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:INSTALL_STOP_SHORTCUT)
+          if ($link.TargetPath -ne $conhost) { throw "the Start menu entry Stop Mochi runs [$($link.TargetPath)], not $conhost" }
+          if ($link.Arguments -cne "--headless `"$mochic`" stop") { throw "the Start menu entry Stop Mochi passes [$($link.Arguments)], not --headless `"$mochic`" stop" }
+          if ($link.Description -cne 'Stop Mochi') { throw "the Start menu entry Stop Mochi is described as [$($link.Description)], not Stop Mochi" }
+          Write-Output "Start menu: $env:INSTALL_STOP_SHORTCUT stops Mochi"
 
           # Apps & features: every value the setup writes, with its kind.
           $entryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mochi'
@@ -630,7 +637,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $bin = $env:INSTALL_BIN
           $left = @(
-              foreach ($path in (Join-Path $bin 'mochi.exe'), (Join-Path $bin 'mochic.exe'), $bin, $env:INSTALL_SETUP, $env:INSTALL_ROOT, $env:INSTALL_SHORTCUT) {
+              foreach ($path in (Join-Path $bin 'mochi.exe'), (Join-Path $bin 'mochic.exe'), $bin, $env:INSTALL_SETUP, $env:INSTALL_ROOT, $env:INSTALL_SHORTCUT, $env:INSTALL_STOP_SHORTCUT) {
                   if (Test-Path -LiteralPath $path) { $path }
               }
               $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
@@ -642,7 +649,7 @@ jobs:
               foreach ($process in @(Get-Process mochi, mochic -ErrorAction SilentlyContinue)) { "a running $($process.Name).exe (pid $($process.Id))" }
           )
           if ($left.Count -gt 0) { throw "the uninstall left behind: $($left -join '; ')" }
-          Write-Output 'files, PATH entry, Run value, Start menu entry, Apps & features entry and state key are gone, and no Mochi runs'
+          Write-Output 'files, PATH entry, Run value, Start menu entries, Apps & features entry and state key are gone, and no Mochi runs'
 
           # The rest of the user PATH is as it was, and of the same kind. The
           # one difference allowed is a trailing ';' the install appended to

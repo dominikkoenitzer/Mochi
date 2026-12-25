@@ -110,14 +110,20 @@ pub fn resolve_hotkeys_path(explicit: Option<&Path>) -> Result<PathBuf> {
 ///
 /// A missing file is not an error and not a warning: hotkeys are optional, and
 /// plenty of setups drive Mochi from a separate hotkey daemon or from scripts.
+/// A missing or unreadable file still binds [`mochi_hotkey::WAY_OUT`], so the
+/// keys that turn tiling off and stop Mochi always work. A setup that wants no
+/// keys at all keeps an empty file, or starts the daemon with `--no-hotkeys`.
 /// A file that is there but has broken lines is loaded anyway, with every bad
 /// line reported: one typo must not cost the user all fifty of their working
 /// bindings. The errors come back so the daemon can log them and `mochic
 /// hotkeys` can show them.
 pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
     if !path.exists() {
-        tracing::info!(path = %path.display(), "no hotkey file, Mochi binds no keys");
-        return (mochi_hotkey::Bindings::default(), Vec::new());
+        tracing::info!(
+            path = %path.display(),
+            "no hotkey file, Mochi binds only the keys that turn tiling off and stop it"
+        );
+        return (way_out(), Vec::new());
     }
 
     let text = match std::fs::read_to_string(path) {
@@ -132,7 +138,7 @@ pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
                 format!("could not read {}: {e}", path.display())
             };
             tracing::error!(message);
-            return (mochi_hotkey::Bindings::default(), vec![message]);
+            return (way_out(), vec![message]);
         }
     };
 
@@ -153,6 +159,11 @@ pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
             .map(std::string::ToString::to_string)
             .collect(),
     )
+}
+
+/// The bindings of [`mochi_hotkey::WAY_OUT`], which the tests hold to the grammar.
+fn way_out() -> mochi_hotkey::Bindings {
+    mochi_hotkey::Bindings::parse(mochi_hotkey::WAY_OUT).unwrap_or_default()
 }
 
 /// The user profile directory, the home of `mochi.json`.
@@ -829,7 +840,7 @@ mod tests {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
             let (bindings, errors) = load_hotkeys(&path);
-            assert!(bindings.is_empty());
+            assert_eq!(bindings.len(), 3, "only the way out is bound");
             assert_eq!(errors.len(), 1, "{errors:?}");
             says_to_save_as_utf8(&path, &errors[0]);
         }
@@ -855,9 +866,35 @@ mod tests {
 
     #[test]
     fn a_missing_hotkey_file_is_not_an_error() {
-        let (bindings, errors) = load_hotkeys(Path::new(r"D:\no\such\hotkeys"));
-        assert!(bindings.is_empty());
+        let (_, errors) = load_hotkeys(Path::new(r"D:\no\such\hotkeys"));
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn a_missing_hotkey_file_still_binds_the_way_out() {
+        let (bindings, _) = load_hotkeys(Path::new(r"D:\no\such\hotkeys"));
+        let bound = |text: &str| {
+            bindings
+                .get(
+                    text.parse::<mochi_hotkey::Trigger>()
+                        .expect("spelled right"),
+                )
+                .map(|binding| binding.source.clone())
+        };
+        assert_eq!(bound("pause").as_deref(), Some("toggle-pause"));
+        assert_eq!(bound("alt + f12").as_deref(), Some("toggle-pause"));
+        assert_eq!(bound("alt + shift + e").as_deref(), Some("stop"));
+        assert_eq!(bindings.len(), 3);
+    }
+
+    #[test]
+    fn an_empty_hotkey_file_binds_no_key() {
+        let path = std::env::temp_dir().join(format!("mochi-keys-empty-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let (bindings, errors) = load_hotkeys(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(bindings.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

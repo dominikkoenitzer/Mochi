@@ -2,8 +2,8 @@
 
 /// The hotkey file `mochic quickstart` writes when there is none.
 ///
-/// It is the whole feature set on one screen: every command worth a key appears
-/// at least once, so the file doubles as the reference. The layout is the one
+/// It holds the everyday commands on one screen; the rest, stacking among them,
+/// are listed by `mochic --help`. The layout is the one
 /// most tiling users already have in their fingers, h j k l for focus and the
 /// same keys with Shift to move.
 ///
@@ -18,9 +18,10 @@ pub const DEFAULT: &str = r"# Mochi hotkeys. Saved changes are picked up at once
 # Modes:    keys inside a `mode <name> { ... }` block work only in that mode.
 #
 # The way out is alt + shift + e. It stops Mochi, puts every window it was
-# hiding back, takes the borders down and unbinds these keys, leaving the
-# desktop the way it found it. It is the last line of this file.
-.shell pwsh
+# hiding back on screen, takes the borders down and unbinds these keys. The
+# windows keep the size and place of their last tile. It is the last line of
+# this file.
+.shell powershell
 
 # Nothing here sits on alt with a bare letter except the focus keys. Alt with
 # a letter is how Windows opens a menu -- alt+f is File, alt+d is the address
@@ -63,10 +64,12 @@ alt + shift + o         : resize-axis vertical increase
 
 # Or resize with the focus keys. alt + shift + s enters resize mode, where h
 # and l make the window narrower and wider and j and k make it taller and
-# shorter, as often as you like. Esc or Enter leaves. In the mode no other
-# Mochi key works and every other key reaches the application, so typing
-# still types. Not alt + r: alt with a bare letter belongs to Windows (see the
-# top of this file), and alt + shift + r reloads this file.
+# shorter, as often as you like. Esc or Enter leaves. In the mode the only
+# other Mochi keys are the way out, Pause, alt + f12 and alt + shift + e, and
+# every other key reaches the application, so typing still types. Pause and
+# alt + f12 leave the mode as well. Not alt + r: alt with a bare letter
+# belongs to Windows (see the top of this file), and alt + shift + r reloads
+# this file.
 alt + shift + s         : mode resize
 
 mode resize {
@@ -76,6 +79,9 @@ mode resize {
     l                   : resize-axis horizontal increase
     esc                 : mode default
     enter               : mode default
+    pause               : toggle-pause
+    alt + f12           : toggle-pause
+    alt + shift + e     : stop
 }
 
 # Window state
@@ -114,6 +120,15 @@ pause                   : toggle-pause
 alt + f12               : toggle-pause
 alt + shift + r         : reload-configuration
 alt + shift + w         : retile
+alt + shift + e         : stop
+";
+
+/// The keys that turn tiling off and stop Mochi, the same lines as in
+/// [`DEFAULT`]. They are bound when the hotkey file is missing or cannot be
+/// read, so the way out never depends on that file.
+pub const WAY_OUT: &str = "\
+pause                   : toggle-pause
+alt + f12               : toggle-pause
 alt + shift + e         : stop
 ";
 
@@ -178,7 +193,7 @@ mod tests {
                 assert_eq!(fired.map(|b| &b.action), Some(&action), "{text}");
             }
             // Typing still types, and the top-level keys are asleep.
-            for text in ["a", "e", "space", "alt + h", "alt + shift + e"] {
+            for text in ["a", "e", "space", "alt + h", "alt + shift + r"] {
                 assert!(
                     state.press(&bindings, key(text), |_| true).is_none(),
                     "{text} was taken in resize mode"
@@ -317,6 +332,133 @@ mod tests {
             DEFAULT.contains("The way out is alt + shift + e"),
             "the file no longer says how to get out of it"
         );
+    }
+
+    #[test]
+    fn the_way_out_on_its_own_is_the_way_out_of_the_shipped_file() {
+        let way_out = Bindings::parse(WAY_OUT).expect("the way out parses");
+        let shipped = Bindings::parse(DEFAULT).expect("the shipped hotkeys parse");
+        assert_eq!(way_out.len(), 3);
+        for key in ["pause", "alt + f12", "alt + shift + e"] {
+            let trigger = key.parse::<Trigger>().expect("spelled right");
+            let source = |bindings: &Bindings| bindings.get(trigger).map(|b| b.source.clone());
+            assert!(source(&way_out).is_some(), "{key} is not in the way out");
+            assert_eq!(source(&way_out), source(&shipped), "{key}");
+        }
+    }
+
+    /// The paragraph of `doc` that starts with `start`, on one line.
+    fn paragraph(doc: &str, start: &str) -> String {
+        let from = doc.find(start).expect("the paragraph is there");
+        let rest = &doc[from..];
+        let text = &rest[..rest.find("\n\n").unwrap_or(rest.len())];
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    const README: &str = include_str!("../../../README.md");
+
+    #[test]
+    fn the_way_out_in_the_readme_says_it_does_not_reach_an_administrator_window() {
+        let way_out = paragraph(README, "Know the way out");
+        assert!(way_out.contains("administrator"), "{way_out}");
+    }
+
+    const HOTKEYS: &str = include_str!("../../../docs/hotkeys.md");
+
+    #[test]
+    fn pause_is_said_to_keep_the_other_workspaces_hidden() {
+        for text in [
+            paragraph(HOTKEYS, "`Pause` turns tiling off and on."),
+            paragraph(README, "Know the way out"),
+        ] {
+            assert!(text.contains("other workspaces stay hidden"), "{text}");
+        }
+    }
+
+    #[test]
+    fn stopping_is_not_said_to_put_windows_back_where_they_were() {
+        assert!(!DEFAULT.contains("the way it found it"));
+        assert!(!HOTKEYS.contains("Nothing about the desktop is left changed"));
+        for text in [
+            paragraph(DEFAULT, "# The way out is alt + shift + e."),
+            paragraph(HOTKEYS, "`alt + shift + e` is the way out for good."),
+        ] {
+            assert!(text.contains("last tile"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_file_runs_its_shell_lines_with_a_shell_every_windows_has() {
+        let bindings = Bindings::parse(DEFAULT).expect("the shipped hotkeys parse");
+        assert!(
+            matches!(
+                bindings.shell(),
+                crate::Shell::Cmd | crate::Shell::Powershell
+            ),
+            "{:?}",
+            bindings.shell()
+        );
+    }
+
+    #[test]
+    fn the_way_out_works_inside_the_shipped_resize_mode() {
+        let bindings = Bindings::parse(DEFAULT).expect("the shipped hotkeys parse");
+        let resize = bindings.mode_id("resize").expect("the mode is there");
+        for (key, command) in [
+            ("alt + shift + e", "stop"),
+            ("pause", "toggle-pause"),
+            ("alt + f12", "toggle-pause"),
+        ] {
+            let trigger = key.parse::<Trigger>().expect("spelled right");
+            assert_eq!(
+                bindings
+                    .get_in(resize, trigger)
+                    .map(|binding| binding.source.as_str()),
+                Some(command),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_in_the_shipped_resize_mode_gives_every_key_back() {
+        let bindings = Bindings::parse(DEFAULT).expect("the shipped hotkeys parse");
+        let key = |text: &str| text.parse::<Trigger>().expect("spelled right");
+        for pause in ["pause", "alt + f12"] {
+            let mut state = crate::ModeState::new();
+            state.press(&bindings, key("alt + shift + s"), |_| true);
+            assert_eq!(bindings.mode_name(state.active()), "resize");
+            let fired = state.press(&bindings, key(pause), |_| true);
+            assert_eq!(fired.map(|b| b.source.as_str()), Some("toggle-pause"));
+            for text in ["h", "j", "k", "l", "esc", "enter"] {
+                assert!(
+                    state.press(&bindings, key(text), |_| true).is_none(),
+                    "{text} is still taken after {pause}"
+                );
+            }
+            let fired = state.press(&bindings, key(pause), |_| true);
+            assert_eq!(fired.map(|b| b.source.as_str()), Some("toggle-pause"));
+            assert!(state.active().is_default());
+        }
+    }
+
+    #[test]
+    fn an_empty_file_binds_no_key_at_all() {
+        for text in ["", "\n", "# no keys here\n"] {
+            let bindings = Bindings::parse(text).expect("an empty file parses");
+            assert!(bindings.is_empty(), "{text:?}");
+        }
+        let text = paragraph(HOTKEYS, "Without the file, only");
+        assert!(text.contains("empty"), "{text}");
+        assert!(text.contains("--no-hotkeys"), "{text}");
+    }
+
+    #[test]
+    fn the_documentation_does_not_say_the_shipped_file_binds_every_command() {
+        // Stacking, for one, has no key in it.
+        assert!(!DEFAULT.contains("cycle-stack"));
+        let text = paragraph(HOTKEYS, "`mochic quickstart` writes a hotkey file");
+        assert!(!text.contains("every command worth a key"), "{text}");
     }
 
     #[test]
