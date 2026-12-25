@@ -829,6 +829,8 @@ impl WindowManager {
                 carried.adopt(recovered.unfinished);
             }
         }
+        // What the recovery could not finish can still be on its way.
+        let returning = carried.handles().into_iter().collect();
         let hidden = Arc::new(Mutex::new(carried));
         let visuals = crate::visuals::Visuals::new(Arc::clone(&platform), Arc::clone(&hidden));
         let no_hook = if session.dry_run {
@@ -851,7 +853,7 @@ impl WindowManager {
             routed: HashSet::new(),
             minimized: HashSet::new(),
             minimize_unseen: HashSet::new(),
-            returning: BTreeSet::new(),
+            returning,
             asked_again: None,
             drag_start: None,
             unmanaged_by_user: HashSet::new(),
@@ -4819,9 +4821,8 @@ impl WindowManager {
                     // clearing the record and then failing left the window
                     // cloaked and invisible to the very command the user would
                     // run again to rescue it.
-                    if self.platform.is_behind(hwnd) {
-                        self.returning.insert(hwnd);
-                    }
+                    // It can still be on its way, as in `show_window`.
+                    self.returning.insert(hwnd);
                     tracing::error!(%hwnd, error = %e, "could not give a window back");
                 }
             }
@@ -13660,6 +13661,36 @@ alt + j : focus down
         alters(&platform, 3, |w| w.visible = false);
         sends(&mut wm, WindowEventKind::Foreground, 1);
         assert!(wm.core.is_managed(WindowId(3)), "it lost its place");
+    }
+
+    #[test]
+    fn a_window_that_never_left_the_screen_is_not_restored_at_the_next_start() {
+        let platform = FakePlatform::new(vec![window(1, "Maximized"), window(2, "Shown")]);
+        let path = std::env::temp_dir().join(format!("mochi-never-{}.json", std::process::id()));
+        let mut hidden = Hidden::with_record(path.clone());
+        hidden.hide(Hwnd(1), HidingBehaviour::Minimize);
+        hidden.hide(Hwnd(2), HidingBehaviour::Hide);
+        let recovered = crate::recover::recover(&platform, &path);
+        assert!(recovered.unfinished.is_empty());
+        assert_eq!(*platform.shows.lock().unwrap(), []);
+        assert!(!path.exists(), "the record still names them");
+    }
+
+    #[test]
+    fn a_rescued_window_that_comes_back_late_leaves_the_record() {
+        let (mut wm, platform) = manager(vec![window(1, "A")]);
+        let mut late = save_box();
+        late.minimized = true;
+        platform.windows.lock().unwrap().push(late);
+        record(&wm.hidden).hide(Hwnd(50), HidingBehaviour::Minimize);
+        platform.stays_hidden.lock().unwrap().push(Hwnd(50));
+        assert!(!wm.handle_command(Command::RestoreWindows).0.is_ok());
+        assert!(wm.we_hid(Hwnd(50)));
+
+        // The restore was posted, and now its program gets to it.
+        platform.windows.lock().unwrap()[1].minimized = false;
+        wm.on_event(Event::RetileMonitor(1));
+        assert!(!wm.we_hid(Hwnd(50)), "the next stop would restore it again");
     }
 
     #[test]

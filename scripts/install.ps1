@@ -666,14 +666,20 @@ function Start-Mochi {
     }
 }
 
-# Asked to stop, not killed: a stop puts back every window Mochi was hiding.
+# The processes of that name in this session. Another user's Mochi is theirs.
+function Get-OwnProcess {
+    param([Parameter(Mandatory)][string[]] $Name)
+    $session = (Get-Process -Id $PID).SessionId
+    Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
+}
+
 # A mochic mcp runs for as long as the program that started it, so its file can
 # be neither replaced nor removed. The rule is holds_on in crates/mochi-setup.
 # One whose command line cannot be read is waited for like any other.
 function Test-HoldsOn {
     param([Parameter(Mandatory)][AllowEmptyCollection()][AllowNull()][AllowEmptyString()][string[]] $CommandLines)
     foreach ($line in $CommandLines) {
-        if ("$line" -match '^\s*(?:"[^"]*"|\S+)\s+"?mcp"?(?:\s|$)') { return $true }
+        if ("$line" -match '^\s*(?:"[^"]*"|[^"\s]\S*)\s+"?mcp"?(?:\s|$)') { return $true }
     }
     return $false
 }
@@ -686,8 +692,9 @@ function Assert-MochicIsFree {
     }
 }
 
+# Asked to stop, not killed: a stop puts back every window Mochi was hiding.
 function Stop-Mochi {
-    $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue)
+    $running = @(Get-OwnProcess -Name mochi)
     if ($running.Count -eq 0) {
         Write-Detail 'Mochi is not running'
         return
@@ -711,15 +718,16 @@ function Stop-Mochi {
     # A mochic that was talking to the daemon notices a moment later that it is
     # gone, and holds its file until then.
     for ($i = 0; $i -lt 50; $i++) {
-        if (-not (Get-Process -Name mochi, mochic -ErrorAction SilentlyContinue)) {
+        if (-not (Get-OwnProcess -Name mochi, mochic)) {
             Write-Detail 'stopped, every window is back'
             return
         }
         Start-Sleep -Milliseconds 200
     }
-    if (-not (Get-Process -Name mochi -ErrorAction SilentlyContinue)) {
+    if (-not (Get-OwnProcess -Name mochi)) {
         Start-Mochi -Mochic $mochic
-        throw 'Something still uses mochic, so Mochi was started again. Close it, then run this again.'
+        $now = if (Get-OwnProcess -Name mochi) { 'Mochi runs again.' } else { 'Mochi is stopped now, open it from the Start menu.' }
+        throw "Something still uses mochic. Close it, then run this again. $now"
     }
     throw 'Mochi did not stop within 10 seconds. Press alt + shift + e, then run this again.'
 }

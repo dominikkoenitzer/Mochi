@@ -17,15 +17,24 @@ pub trait Watches {
 }
 
 /// A watch on its way to one folder.
+///
+/// A watch tells what happens inside a folder and nothing about the folder
+/// itself: one that is deleted ends its watch without a word. So the folder
+/// above is watched as well.
 pub struct Aim {
     folder: PathBuf,
     at: Option<PathBuf>,
+    above: Option<PathBuf>,
 }
 
 impl Aim {
     /// Points nowhere until the first [`Aim::step`].
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, at: None }
+        Self {
+            folder,
+            at: None,
+            above: None,
+        }
     }
 
     /// Whether the folder itself is being watched.
@@ -33,24 +42,51 @@ impl Aim {
         self.at.as_ref() == Some(&self.folder)
     }
 
-    /// Points the watch at the nearest folder that exists now.
+    /// Whether anything is being watched.
+    pub fn is_somewhere(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Points the watch at the nearest folder that exists now, also when it is
+    /// the one from before: it can have been deleted and made again. One that
+    /// cannot be watched leaves the old watch as it was.
     pub fn step(&mut self, watches: &mut impl Watches) -> Result<()> {
         // Again after every move: the next folder can have appeared between
         // the look and the watch, and nothing reports it then.
         loop {
-            let nearest = self.folder.ancestors().find(|folder| folder.is_dir());
-            if nearest == self.at.as_deref() {
-                return Ok(());
-            }
-            if let Some(old) = self.at.take() {
-                watches.unwatch(&old);
-            }
-            let Some(nearest) = nearest else {
+            let Some(nearest) = self.nearest() else {
                 return Ok(());
             };
-            watches.watch(nearest)?;
-            self.at = Some(nearest.to_path_buf());
+            if self.at.as_ref() == Some(&nearest) || self.above.as_ref() == Some(&nearest) {
+                watches.unwatch(&nearest);
+            }
+            watches.watch(&nearest)?;
+            let above = nearest.parent().map(Path::to_path_buf);
+            if let Some(above) = &above
+                && self.above.as_ref() != Some(above)
+                && self.at.as_ref() != Some(above)
+                && let Err(e) = watches.watch(above)
+            {
+                tracing::debug!(error = %e, "a folder that goes away will not be noticed");
+            }
+            for old in [self.at.take(), self.above.take()].into_iter().flatten() {
+                if old != nearest && Some(&old) != above.as_ref() {
+                    watches.unwatch(&old);
+                }
+            }
+            self.at = Some(nearest);
+            self.above = above;
+            if self.nearest() == self.at {
+                return Ok(());
+            }
         }
+    }
+
+    fn nearest(&self) -> Option<PathBuf> {
+        self.folder
+            .ancestors()
+            .find(|folder| folder.is_dir())
+            .map(Path::to_path_buf)
     }
 }
 
@@ -74,10 +110,24 @@ mod tests {
         on: Vec<PathBuf>,
         /// Made as soon as something is watched, right after the look.
         appears: Option<PathBuf>,
+        refuses: Option<PathBuf>,
+        /// Every folder in the order it was watched.
+        all: Vec<PathBuf>,
+    }
+
+    impl Fake {
+        fn is_on(&self, folder: &Path) -> bool {
+            self.on.iter().any(|other| other == folder)
+        }
     }
 
     impl Watches for Fake {
         fn watch(&mut self, folder: &Path) -> Result<()> {
+            if self.refuses.as_deref() == Some(folder) {
+                anyhow::bail!("not this one");
+            }
+            assert!(!self.is_on(folder), "{} twice", folder.display());
+            self.all.push(folder.to_path_buf());
             self.on.push(folder.to_path_buf());
             if let Some(folder) = self.appears.take() {
                 std::fs::create_dir_all(folder).unwrap();
@@ -103,16 +153,57 @@ mod tests {
         let (mut aim, mut fake) = (Aim::new(folder.clone()), Fake::default());
 
         aim.step(&mut fake).unwrap();
-        assert_eq!(fake.on, std::slice::from_ref(&root));
+        assert!(fake.is_on(&root));
         assert!(!aim.has_arrived());
 
         std::fs::create_dir(&config).unwrap();
         aim.step(&mut fake).unwrap();
-        assert_eq!(fake.on, [config]);
+        assert_eq!(fake.on, [root.clone(), config.clone()]);
 
         std::fs::create_dir(&folder).unwrap();
         aim.step(&mut fake).unwrap();
-        assert_eq!(fake.on, [folder]);
+        assert_eq!(fake.on, [config, folder]);
+        assert!(aim.has_arrived());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_that_was_made_again_is_watched_again() {
+        let root = empty_folder("again");
+        let folder = root.join("mochi");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut aim, mut fake) = (Aim::new(folder.clone()), Fake::default());
+        aim.step(&mut fake).unwrap();
+        assert!(fake.is_on(&root), "nobody would hear that it goes");
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        fake.all.clear();
+        aim.step(&mut fake).unwrap();
+        assert_eq!(fake.all, std::slice::from_ref(&folder));
+
+        std::fs::remove_dir(&folder).unwrap();
+        aim.step(&mut fake).unwrap();
+        assert!(!aim.has_arrived() && fake.is_on(&root) && !fake.is_on(&folder));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_watched_leaves_the_watch_above_it() {
+        let root = empty_folder("refused");
+        let folder = root.join("mochi");
+        let mut fake = Fake {
+            refuses: Some(folder.clone()),
+            ..Fake::default()
+        };
+        let mut aim = Aim::new(folder.clone());
+        aim.step(&mut fake).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(aim.step(&mut fake).is_err());
+        assert!(fake.is_on(&root) && !aim.has_arrived());
+
+        fake.refuses = None;
+        aim.step(&mut fake).unwrap();
         assert!(aim.has_arrived());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -127,7 +218,7 @@ mod tests {
         };
         let mut aim = Aim::new(folder.clone());
         aim.step(&mut fake).unwrap();
-        assert_eq!(fake.on, [folder]);
+        assert!(fake.is_on(&folder));
         assert!(aim.has_arrived());
         let _ = std::fs::remove_dir_all(&root);
     }

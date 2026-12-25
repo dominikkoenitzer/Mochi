@@ -344,7 +344,12 @@ fn wait_for_answer(
         // up by whichever daemon does hold the pipe.
         let exit = exited()?;
         if answers() {
-            return Ok(if exit.is_some() {
+            // One that just lost can still be on its way out, so it is asked
+            // once more before the start is claimed.
+            if exit.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return Ok(if exit.is_some() || exited()?.is_some() {
                 Answering::Another
             } else {
                 Answering::Started
@@ -640,6 +645,14 @@ mod tests {
         let limit = std::time::Duration::from_secs(1);
         let answer = wait_for_answer("mochi", || Ok(None), || true, || true, limit);
         assert_eq!(answer.unwrap(), Answering::Started);
+        // The pipe was the other one's, and this one ends a moment later.
+        let mut asked = 0;
+        let ends_late = || {
+            asked += 1;
+            Ok((asked > 1).then(|| "code 1".to_owned()))
+        };
+        let answer = wait_for_answer("mochi", ends_late, || true, || true, limit);
+        assert_eq!(answer.unwrap(), Answering::Another);
     }
 
     /// Stands in for the processes and the pipe, and writes down every call.

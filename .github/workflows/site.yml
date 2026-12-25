@@ -20,7 +20,7 @@ jobs:
     name: Download page in three engines
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The browsers and the fonts they draw with come from this image, so screenshots match from run to run.
+    # The browsers come with this image, the same ones from run to run.
     container: mcr.microsoft.com/playwright:v1.62.1-noble
     env:
       HOME: /root

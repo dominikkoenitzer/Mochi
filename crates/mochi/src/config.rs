@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use mochi_core::config::Config;
 use mochi_core::rules::{RuleSets, load_app_specific_configuration};
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::events::{Event, EventSender};
@@ -378,6 +379,7 @@ pub struct ConfigWatcher {
 }
 
 /// What the thread of a [`ConfigWatcher`] is told.
+#[derive(Debug, PartialEq, Eq)]
 enum Signal {
     /// One of the files changed.
     Changed,
@@ -421,6 +423,8 @@ impl ConfigWatcher {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        // The way to a relative one would end in the middle.
+        let directory = std::path::absolute(&directory).unwrap_or(directory);
         let mut watched = vec![path.clone()];
         watched.extend(others);
 
@@ -428,34 +432,29 @@ impl ConfigWatcher {
         let (files, folder, to_thread) = (watched.clone(), directory.clone(), signals.clone());
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                let Ok(event) = result else {
-                    return;
-                };
-                if !matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                ) {
-                    return;
-                }
-                if event
-                    .paths
-                    .iter()
-                    .any(|p| files.iter().any(|w| same_file(p, w)))
+                if let Ok(event) = result
+                    && let Some(signal) = signal_of(&event, &files, &folder)
                 {
-                    let _ = to_thread.send(Signal::Changed);
-                } else if event.paths.iter().any(|p| leads_to(&folder, p)) {
-                    let _ = to_thread.send(Signal::Folder);
+                    let _ = to_thread.send(signal);
                 }
             })
             .context("could not create a file watcher")?;
 
         let mut aim = Aim::new(directory.clone());
-        aim.step(&mut watcher)?;
+        if let Err(e) = aim.step(&mut watcher) {
+            // Only the folder itself is worth a refused start.
+            if directory.is_dir() {
+                return Err(e);
+            }
+            tracing::warn!(error = %e, "could not watch the way to a folder");
+        }
         if !aim.has_arrived() {
-            tracing::warn!(
-                directory = %directory.display(),
-                "the folder is not there, the file is watched once it is"
-            );
+            let directory = directory.display();
+            if aim.is_somewhere() {
+                tracing::warn!(%directory, "the folder is not there, the file is watched once it is");
+            } else {
+                tracing::warn!(%directory, "nothing of this path is there, the file is not watched");
+            }
         }
 
         let reported = path.clone();
@@ -486,6 +485,35 @@ impl Drop for ConfigWatcher {
         {
             tracing::error!("the file watcher thread panicked");
         }
+    }
+}
+
+/// What a change on disk means for the thread, if anything.
+///
+/// `files` lie in `folder`. The folder above it is watched as well, and a
+/// namesake up there is another file.
+fn signal_of(event: &notify::Event, files: &[PathBuf], folder: &Path) -> Option<Signal> {
+    let moved = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    if !moved && !matches!(event.kind, EventKind::Modify(_)) {
+        return None;
+    }
+    let is_above = |path: &Path| match (path.parent(), folder.parent()) {
+        (Some(parent), Some(above)) => leads_to(above, parent) && leads_to(parent, above),
+        _ => false,
+    };
+    if event
+        .paths
+        .iter()
+        .any(|path| !is_above(path) && files.iter().any(|file| same_file(path, file)))
+    {
+        Some(Signal::Changed)
+    } else if moved && event.paths.iter().any(|path| leads_to(folder, path)) {
+        Some(Signal::Folder)
+    } else {
+        None
     }
 }
 
@@ -971,6 +999,46 @@ mod tests {
     }
 
     #[test]
+    fn only_the_files_and_the_way_to_them_are_told_to_the_thread() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+        let folder = Path::new("/home/a/.config/mochi");
+        let files = [folder.join("hotkeys"), folder.join("whkdrc")];
+        let create = EventKind::Create(CreateKind::Any);
+        let write = EventKind::Modify(ModifyKind::Any);
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        for (kind, path, expected) in [
+            (
+                write,
+                "/home/a/.config/mochi/hotkeys",
+                Some(Signal::Changed),
+            ),
+            (
+                rename,
+                "/home/a/.config/mochi/whkdrc",
+                Some(Signal::Changed),
+            ),
+            (create, "/home/a/.config/hotkeys", None),
+            (create, "/home/a/.config", Some(Signal::Folder)),
+            (rename, "/home/a/.config/mochi", Some(Signal::Folder)),
+            (
+                EventKind::Remove(RemoveKind::Any),
+                "/home/a/.config/mochi",
+                Some(Signal::Folder),
+            ),
+            // Every file made in a folder also changes the folder.
+            (write, "/home/a/.config/mochi", None),
+            (create, "/home/a/notes.txt", None),
+        ] {
+            let event = notify::Event::new(kind).add_path(path.into());
+            assert_eq!(
+                signal_of(&event, &files, folder),
+                expected,
+                "{kind:?} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn a_file_saved_with_its_folder_is_reported_once() {
         let root = std::env::temp_dir().join(format!("mochi-signals-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1028,6 +1096,14 @@ mod tests {
         std::fs::write(&path, "alt + j : retile").unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("and the next one");
+        assert!(rx.recv_timeout(DEBOUNCE * 4).is_err(), "told twice");
+
+        std::fs::remove_dir_all(root.join(".config")).unwrap();
+        while rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok() {}
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "alt + k : retile").unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the folder was made again");
         drop(watcher);
         let _ = std::fs::remove_dir_all(&root);
     }

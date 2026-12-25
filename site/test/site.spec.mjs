@@ -18,6 +18,7 @@ const RELEASE = `https://github.com/${REPO}/releases/latest/download`;
 const LEADS_TO = {
   "/download/windows": `${RELEASE}/Mochi-Setup.exe`,
   "/download/Mochi-Setup.exe": `${RELEASE}/Mochi-Setup.exe`,
+  "/download/v0.0.0/x.zip": `https://github.com/${REPO}/releases/download/v0.0.0/x.zip`,
   "/install.ps1": `${RELEASE}/install.ps1`,
   "/latest": `https://api.github.com/repos/${REPO}/releases/latest`,
   "/schema.json": `https://raw.githubusercontent.com/${REPO}/main/schema.json`,

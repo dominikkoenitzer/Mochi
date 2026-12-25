@@ -34,7 +34,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, EnumChildWindows,
@@ -447,7 +447,7 @@ fn rect(r: RECT) -> Rect {
 /// The button itself, not what it does: with left and right swapped in the
 /// Windows settings a held one is still a held one.
 pub fn is_button_held() -> bool {
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
         .iter()
         // SAFETY: a plain read; the sign bit says that the key is down.
         .any(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0)

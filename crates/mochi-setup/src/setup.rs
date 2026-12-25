@@ -115,15 +115,17 @@ fn install(options: Options, layout: &Layout) -> i32 {
         return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
     }
     let ran = win::mochi_running();
-    if let Err(message) = stop_mochi(layout, Some(&payload), "open Mochi-Setup.exe again") {
-        start_again(ran, layout);
-        return fail(options, "Mochi is still running", &message);
-    }
-    if let Err(message) = put_binaries(&layout.bin, &payload) {
-        start_again(ran, layout);
-        return fail(options, "Mochi could not be installed", &message);
-    }
+    let done = stop_mochi(layout, Some(&payload), "open Mochi-Setup.exe again")
+        .map_err(|message| ("Mochi is still running", message))
+        .and_then(|()| {
+            put_binaries(&layout.bin, &payload)
+                .map_err(|message| ("Mochi could not be installed", message))
+        });
+    // Before anything is started: `mochic start` refuses while it is held.
     drop(lock);
+    if let Err((instruction, message)) = done {
+        return fail(options, instruction, &start_again(ran, layout, message));
+    }
 
     let mut problems = Vec::new();
     let mut note = |result: Result<(), String>| {
@@ -222,15 +224,26 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
             problems.push(message);
         }
     };
-    // Before the stop: the login start and the watchdog would bring back a
-    // Mochi whose files are about to go.
+    // The lock keeps the watchdog from bringing Mochi back while it stops. The
+    // login start and the watchdog go after that, so that an uninstall that
+    // gives up leaves both.
+    let Ok(lock) = hold_install_lock(&installed(layout).bin) else {
+        return fail(
+            options,
+            "A Mochi install is running",
+            "Let it finish, then uninstall Mochi again.",
+        );
+    };
     let ran = win::mochi_running();
-    note(unregister_autostart());
-    remove_watchdog();
-    if let Err(message) = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again") {
-        start_again(ran, layout);
+    let stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
+    if let Err(message) = stopped {
+        drop(lock);
+        let message = start_again(ran, layout, message);
         return fail(options, "Mochi is still running", &message);
     }
+    note(unregister_autostart());
+    remove_watchdog();
+    drop(lock);
     for shortcut in layout.shortcuts() {
         note(remove_file(&shortcut.path));
     }
@@ -285,12 +298,7 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
 /// Answers the titles of the windows Mochi let go of without bringing them
 /// back, and an error when nothing may be removed.
 fn give_windows_back(layout: &Layout) -> Result<Vec<String>, String> {
-    let mut installed = layout.clone();
-    if !installed.mochi().is_file()
-        && let Some(bin) = other_bin(layout)
-    {
-        installed.bin = bin;
-    }
+    let installed = installed(layout);
     let before = off_screen_record();
     let there = installed.mochi().is_file() && installed.mochic().is_file();
     match plan::give_back(win::mochi_running(), there, &before, owed(&before)) {
@@ -354,11 +362,26 @@ fn off_screen_record() -> plan::Record {
     }
 }
 
-/// Starts the Mochi that ran before a setup that gave up.
-fn start_again(ran: bool, layout: &Layout) {
-    if ran && !win::mochi_running() {
-        let _ = start_mochi(layout);
+/// The layout with the folder Mochi is really in, which install.ps1 may have
+/// been told.
+fn installed(layout: &Layout) -> Layout {
+    let mut installed = layout.clone();
+    if !installed.mochi().is_file()
+        && let Some(bin) = other_bin(layout)
+    {
+        installed.bin = bin;
     }
+    installed
+}
+
+/// Starts the Mochi that ran before a setup that gave up. Answers why it gave
+/// up, and says so when Mochi did not come back. The install lock has to be
+/// let go of first.
+fn start_again(ran: bool, layout: &Layout, message: String) -> String {
+    if ran && !win::mochi_running() && start_mochi(&installed(layout)).is_err() {
+        return format!("{message}\nMochi is stopped now. Open it from the Start menu.");
+    }
+    message
 }
 
 /// Asks a running Mochi to stop and waits until it has. The installed mochic

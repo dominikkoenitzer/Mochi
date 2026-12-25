@@ -1029,6 +1029,7 @@ mod tests {
             (Some(r"mochic start"), false),
             (Some(r"mochic subscribe mcp"), false),
             (Some(r#""C:\tools\mcp mcp\mochic.exe" start"#), false),
+            (Some(r#""C:\my mcp tools\mochic.exe" start"#), false),
             (Some(r"C:\Mochi\mochic.exe"), false),
             (Some(""), false),
             (None, false),

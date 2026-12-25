@@ -140,7 +140,7 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Continue'
           Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:TEMP 'mochi-e2e/results.jsonl')
-          $output = cargo test --locked -p mochi --test e2e_testbed -- --test-threads 1 --nocapture 2>&1 | Out-String
+          $output = cargo test --locked -p mochi --test e2e_testbed -- --test-threads 1 --nocapture 2>&1 | Out-String -Width 4096
           $code = $LASTEXITCODE
           Write-Output $output
           $output | Out-File -FilePath e2e-output.txt -Encoding utf8
@@ -154,8 +154,8 @@ jobs:
           Write-Output "tests that really executed: $ran"
           # Two tests need a runner that is an administrator. They say so by
           # name when it is not, and only they may be missing.
-          $unelevated = @([regex]::Matches($output, 'not elevated, skipping (\w+)') |
-              ForEach-Object { $_.Groups[1].Value })
+          $unelevated = @([regex]::Matches($output, 'not elevated, skipping\s+(an_elevated_(?:engine_)?window_is_left_alone_and_the_rest_tile_around_it)') |
+              ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
           $unelevated | ForEach-Object { Write-Output "skipped, the runner is not elevated: $_" }
           $wanted = 37 - $unelevated.Count
           if ($ran -lt $wanted) {
@@ -648,6 +648,7 @@ jobs:
               @('mochic start', $false),
               @('mochic subscribe mcp', $false),
               @('"C:\tools\mcp mcp\mochic.exe" start', $false),
+              @('"C:\my mcp tools\mochic.exe" start', $false),
               @('', $false),
               @($null, $false)
           )

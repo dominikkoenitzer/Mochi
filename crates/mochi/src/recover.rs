@@ -309,7 +309,16 @@ pub fn recover(platform: &dyn Platform, path: &Path) -> Recovered {
                 "clearing the alpha a previous session left on a window"
             );
         }
+        // Written down before it was hidden, and the session ended in between.
+        // A restore would take such a window out of its maximize.
+        let never_left = !platform.is_behind(hwnd)
+            && match entry.behaviour {
+                Some(HidingBehaviour::Minimize) => !info.minimized,
+                Some(HidingBehaviour::Hide) => info.visible,
+                Some(HidingBehaviour::Cloak) | None => false,
+            };
         let result = match entry.behaviour {
+            Some(_) if never_left => Ok(()),
             Some(behaviour) => undo_hiding(platform, hwnd, behaviour),
             // On screen the whole time, only translucent. Clearing the alpha
             // below is the whole of it.
