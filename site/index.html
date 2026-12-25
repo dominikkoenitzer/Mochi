@@ -350,7 +350,7 @@ footer p { margin: 0.3rem 0; }
 <div class="get">
 <a class="btn" id="primary" data-primary href="/download/windows">Download for Windows</a>
 <p class="small">Windows 10 and 11, 64-bit. No admin rights needed.</p>
-<p class="small">The moment it starts, every window becomes a tile. <kbd>Pause</kbd> turns tiling off and on, and <kbd>Alt+Shift+E</kbd> stops Mochi and puts every window back.</p>
+<p class="small">The moment it starts, every window becomes a tile. <kbd>Pause</kbd> turns tiling off and on, and <kbd>Alt+Shift+E</kbd> stops Mochi and brings every window back on screen.</p>
 <p class="small">If Windows says it protected your PC, click More info, then Run anyway.</p>
 <p class="small away" id="away" hidden>Mochi runs on Windows. Open this page on your PC to download it.</p>
 </div>
@@ -444,9 +444,9 @@ footer p { margin: 0.3rem 0; }
 <h2 id="new-h" class="vh">Details</h2>
 <div class="grid2">
 <div class="card">
-<div class="num">Version 0.1.33</div>
+<div class="num">Version 0.1.34</div>
 <h3>What's new</h3>
-<ul><li>A window that opens while a fullscreen window is in front stays behind it, and a window that opened fullscreen stays out of the tiles after it leaves fullscreen.</li></ul>
+<ul><li>Starting Mochi leaves the keyboard in the window you are typing in, and a dialog keeps it when a tile opens or closes beside it.</li><li>A window you float or tile by hand stays that way until you close it, toggle it again or restart Mochi.</li><li>A window that opens maximized is tiled like any other.</li><li>A floating window moved to another screen no longer vanishes when you switch workspaces.</li><li>The Start menu has an entry Stop Mochi, and Pause and <kbd>Alt+Shift+E</kbd> work without a hotkey file too.</li></ul>
 </div>
 <div class="card">
 <div class="num">Requirements</div>
@@ -478,7 +478,7 @@ footer p { margin: 0.3rem 0; }
 <li><span>Float, or tile again</span><kbd><kbd>Alt+Shift+Space</kbd></kbd></li>
 <li><span>Next layout</span><kbd><kbd>Alt+Shift+V</kbd></kbd></li>
 <li><span>Tiling off and on</span><kbd><kbd>Pause</kbd></kbd></li>
-<li><span>Stop Mochi, every window back</span><kbd><kbd>Alt+Shift+E</kbd></kbd></li>
+<li><span>Stop Mochi, every window back on screen</span><kbd><kbd>Alt+Shift+E</kbd></kbd></li>
 </ul>
 </section>
 <section aria-labelledby="basics-h">
@@ -492,12 +492,12 @@ footer p { margin: 0.3rem 0; }
 <div class="card">
 <div class="num">02</div>
 <h3>Updates</h3>
-<p>Download Mochi-Setup.exe again and open it. It stops the running Mochi first and leaves your settings and hotkeys alone.</p>
+<p>Download Mochi-Setup.exe again and open it. It stops the running Mochi first and leaves your settings and hotkeys alone. If a program has <code>mochic mcp</code> open, close that program first.</p>
 </div>
 <div class="card">
 <div class="num">03</div>
 <h3>Removing it</h3>
-<p>Settings, Apps, Installed apps, Mochi, Uninstall. Every window goes back where it was. Your settings and hotkeys stay until you delete them.</p>
+<p>Settings, Apps, Installed apps, Mochi, Uninstall. Every window comes back on screen. Your settings and hotkeys stay until you delete them.</p>
 </div>
 </div>
 </section>
@@ -514,7 +514,7 @@ footer p { margin: 0.3rem 0; }
 </details>
 <details>
 <summary>How do I get my normal desktop back?</summary>
-<div class="answer"><p><kbd>Pause</kbd>, or <kbd>Alt+F12</kbd> on a keyboard without a Pause key, turns tiling off and leaves every window where it is. <kbd>Alt+Shift+E</kbd> stops Mochi and puts every window back.</p></div>
+<div class="answer"><p><kbd>Pause</kbd>, or <kbd>Alt+F12</kbd> on a keyboard without a Pause key, turns tiling off and leaves every window where it is; windows on other workspaces stay hidden. <kbd>Alt+Shift+E</kbd> stops Mochi and brings every window back on screen.</p></div>
 </details>
 <details>
 <summary>A window is not being tiled. Why?</summary>

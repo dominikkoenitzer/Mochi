@@ -60,6 +60,9 @@ mode resize {
     l                   : resize-axis horizontal increase
     esc                 : mode default
     enter               : mode default
+    pause               : toggle-pause
+    alt + f12           : toggle-pause
+    alt + shift + e     : stop
 }
 ```
 
@@ -67,7 +70,7 @@ mode resize {
 - A mode name is letters, digits, `-` and `_`. `default` is taken.
 - Every mode needs a key that leads back to `default`, directly or through another mode. A mode without one is dropped together with every key into it.
 - Blocks do not nest. Close a block with `}` on its own line. A key is bound once per block.
-- Game mode, `mochic set-hotkeys disable` and every reload return to `default`.
+- Game mode, `toggle-pause`, `mochic set-hotkeys disable` and every reload return to `default`.
 - Nothing on screen shows the active mode. `mochic hotkeys` lists mode keys as `resize: h`, and the log records each switch as a `hotkey mode` line.
 
 ## Key names
@@ -98,7 +101,7 @@ This is the file `mochic quickstart` writes.
 | `alt + shift + p` | `resize-axis horizontal increase` |
 | `alt + shift + i` | `resize-axis vertical decrease` |
 | `alt + shift + o` | `resize-axis vertical increase` |
-| `alt + shift + s` | `mode resize` (then `h`, `j`, `k`, `l` resize; `esc` or `enter` leave) |
+| `alt + shift + s` | `mode resize` (then `h`, `j`, `k`, `l` resize; `esc` or `enter` leave; `pause`, `alt + f12` and `alt + shift + e` work in it too) |
 | `alt + shift + space` | `toggle-float` |
 | `alt + plus` | `toggle-maximize` |
 | `alt + shift + f` | `toggle-monocle` |
@@ -126,7 +129,7 @@ This is the file `mochic quickstart` writes.
 
 | Keys | Command | Effect |
 |---|---|---|
-| `pause`, `alt + f12` | `toggle-pause` | Tiling off: Mochi stops touching windows and leaves them where they are, and the borders go. The daemon keeps running, so the same key turns tiling on again, which adopts windows opened meanwhile and retiles. |
+| `pause`, `alt + f12` | `toggle-pause` | Tiling off: Mochi stops touching windows and leaves them where they are, windows on other workspaces stay hidden, and the borders go. The daemon keeps running, so the same key turns tiling on again, which adopts windows opened meanwhile and retiles. |
 | `alt + shift + e` | `stop` | Stops the daemon. It shows every window it was hiding, including those on other workspaces, removes borders and transparency and unbinds every key. |
 | `alt + shift + g` | `toggle-game-mode` | Pauses tiling and suspends every binding except this one. Press again to come back. |
 

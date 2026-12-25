@@ -6,8 +6,8 @@ Install: download Mochi-Setup.exe from https://portfolio-izanagi.vercel.app/get/
 Both install to %LOCALAPPDATA%\Programs\Mochi\bin, add that folder to the user PATH, start Mochi at login and start it right away. Mochi-Setup.exe --quiet installs without asking.
 Config: %USERPROFILE%\mochi.json (JSON). Hotkeys: %USERPROFILE%\.config\mochi\hotkeys. Logs: %LOCALAPPDATA%\mochi, one mochi.log.<date> file per day.
 Both files reload when saved. Run `mochic check` after every edit.
-Pause (or alt + f12) turns tiling off and on. alt + shift + e, or `mochic stop`, stops Mochi and puts every window back.
-Uninstall: Settings, Apps, Installed apps, Mochi; after a PowerShell install, run the installer with -Uninstall. Config, hotkeys and logs stay.
+Pause (or alt + f12) turns tiling off and on. alt + shift + e, or `mochic stop`, stops Mochi and brings every window back on screen.
+Uninstall: Settings, Apps, Installed apps, Mochi; after a PowerShell install, run the installer with -Uninstall. Before an update or an uninstall, close every program that has `mochic mcp` open. Config, hotkeys and logs stay.
 
 ## Agent skill
 

@@ -28,7 +28,7 @@
     "lede": "Mochi arranges every open window side by side so nothing overlaps, and you move between them from the keyboard.",
     "notes": [
       "Windows 10 and 11, 64-bit. No admin rights needed.",
-      "The moment it starts, every window becomes a tile. <kbd>Pause</kbd> turns tiling off and on, and <kbd>Alt+Shift+E</kbd> stops Mochi and puts every window back.",
+      "The moment it starts, every window becomes a tile. <kbd>Pause</kbd> turns tiling off and on, and <kbd>Alt+Shift+E</kbd> stops Mochi and brings every window back on screen.",
       "If Windows says it protected your PC, click More info, then Run anyway."
     ],
     "away": "Mochi runs on Windows. Open this page on your PC to download it.",
@@ -164,9 +164,13 @@
     "code": "{\n  \"mcpServers\": {\n    \"mochi\": {\n      \"command\": \"C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\Programs\\\\Mochi\\\\bin\\\\mochic.exe\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
   },
   "new": {
-    "version": "0.1.33",
+    "version": "0.1.34",
     "items": [
-      "A window that opens while a fullscreen window is in front stays behind it, and a window that opened fullscreen stays out of the tiles after it leaves fullscreen."
+      "Starting Mochi leaves the keyboard in the window you are typing in, and a dialog keeps it when a tile opens or closes beside it.",
+      "A window you float or tile by hand stays that way until you close it, toggle it again or restart Mochi.",
+      "A window that opens maximized is tiled like any other.",
+      "A floating window moved to another screen no longer vanishes when you switch workspaces.",
+      "The Start menu has an entry Stop Mochi, and Pause and <kbd>Alt+Shift+E</kbd> work without a hotkey file too."
     ]
   },
   "requirements": [
@@ -218,7 +222,7 @@
     ],
     [
       "Alt+Shift+E",
-      "Stop Mochi, every window back"
+      "Stop Mochi, every window back on screen"
     ]
   ],
   "keys_note": "From the default hotkey file. Every key can be changed in it.",
@@ -234,13 +238,13 @@
     {
       "title": "Updates",
       "body": [
-        "Download Mochi-Setup.exe again and open it. It stops the running Mochi first and leaves your settings and hotkeys alone."
+        "Download Mochi-Setup.exe again and open it. It stops the running Mochi first and leaves your settings and hotkeys alone. If a program has <code>mochic mcp</code> open, close that program first."
       ]
     },
     {
       "title": "Removing it",
       "body": [
-        "Settings, Apps, Installed apps, Mochi, Uninstall. Every window goes back where it was. Your settings and hotkeys stay until you delete them."
+        "Settings, Apps, Installed apps, Mochi, Uninstall. Every window comes back on screen. Your settings and hotkeys stay until you delete them."
       ]
     }
   ],
@@ -260,7 +264,7 @@
     {
       "q": "How do I get my normal desktop back?",
       "a": [
-        "<kbd>Pause</kbd>, or <kbd>Alt+F12</kbd> on a keyboard without a Pause key, turns tiling off and leaves every window where it is. <kbd>Alt+Shift+E</kbd> stops Mochi and puts every window back."
+        "<kbd>Pause</kbd>, or <kbd>Alt+F12</kbd> on a keyboard without a Pause key, turns tiling off and leaves every window where it is; windows on other workspaces stay hidden. <kbd>Alt+Shift+E</kbd> stops Mochi and brings every window back on screen."
       ]
     },
     {

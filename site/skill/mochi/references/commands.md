@@ -71,7 +71,7 @@ Within a major version, fields are added, never renamed or removed. Error codes 
 
 | Syntax | What it does |
 |---|---|
-| `mochic start [--config PATH] [--hotkeys PATH] [--no-hotkeys] [--dry-run]` | Starts `mochi.exe` detached from the console and waits up to 10 seconds for its pipe. No daemon needed. With `--dry-run` it runs `mochi --dry-run` in this terminal instead and returns when that ends. |
+| `mochic start [--config PATH] [--hotkeys PATH] [--no-hotkeys] [--dry-run]` | Starts `mochi.exe` detached from the console and waits up to 10 seconds for its pipe. When `mochi.json` cannot be read, Mochi starts without it and a warning names the line and column. No daemon needed. With `--dry-run` it runs `mochi --dry-run` in this terminal instead and returns when that ends. |
 | `mochic stop` | Stops the daemon. Before it exits, every window it took off screen is shown again and the transparency it set is cleared. Windows keep the size and place of their last tile. |
 | `mochic toggle-pause` | Pauses window management, or resumes it. |
 | `mochic toggle-game-mode` | Pauses tiling and suspends every hotkey except the one bound to `toggle-game-mode`. Run again to undo. |
@@ -183,7 +183,7 @@ An MCP client starts it itself: the command is the full path to `mochic.exe` (`%
 
 | Syntax | What it does |
 |---|---|
-| `mochic toggle-float` | Switches the focused window between tiled and floating. |
+| `mochic toggle-float` | Switches the focused window between tiled and floating. It stays that way until it is closed or toggled again, or Mochi is restarted, whatever a float rule says. |
 | `mochic toggle-float-override` | Switches whether every new window floats. Windows already open do not move. Lasts until the daemon stops, or until a reload of a `mochi.json` that sets `float_override`. |
 | `mochic toggle-maximize` | Switches the focused window between tiled and maximized. |
 | `mochic toggle-monocle` | Switches monocle mode (whole work area) for the focused window. |

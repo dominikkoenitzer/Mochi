@@ -16,7 +16,7 @@ Mochi runs as a normal user and needs no admin rights. Windows does not let it m
 
 ## Rules for the assistant
 
-1. Before you start Mochi or run the installer, tell the user the way out: `Pause` (or `alt + f12`) turns tiling off and on, and `alt + shift + e` stops Mochi and puts every window back. Starting Mochi rearranges every window on screen.
+1. Before you start Mochi or run the installer, tell the user the way out: `Pause` (or `alt + f12`) turns tiling off and on, and `alt + shift + e` stops Mochi and brings every window back on screen. Starting Mochi rearranges every window on screen.
 2. Never start Mochi from a terminal that runs as administrator. The daemon inherits the elevation. Use a normal terminal or the Mochi entry in the Start menu. The one intended way to an elevated daemon is `"elevated": true` in `mochi.json` and `mochic start` from a normal terminal, which asks through the Windows prompt.
 3. Before you edit `mochi.json` or the hotkey file, copy it to a backup next to it.
 4. After every edit, run `mochic check` and fix every error it reports before the change is used.
@@ -29,10 +29,10 @@ Mochi runs as a normal user and needs no admin rights. Windows does not let it m
 
 The usual way is `Mochi-Setup.exe`, one file with both programs inside. Download it from `https://portfolio-izanagi.vercel.app/projects/mochi` and open it as the normal user. If Windows says it protected the PC, click More info, then Run anyway. It shows the way out and asks once, needs no admin rights, and then:
 
-- stops a running Mochi, which puts every window back,
+- stops a running Mochi, which brings every window back on screen,
 - puts `mochi.exe` and `mochic.exe` in `%LOCALAPPDATA%\Programs\Mochi\bin`, adds that folder to the user PATH and keeps a copy of itself in `%LOCALAPPDATA%\Programs\Mochi`,
 - runs `mochic quickstart`, which writes a default `mochi.json` and hotkey file only where none exists,
-- registers the HKCU Run value `Mochi` so Mochi starts at login, adds Mochi to the Start menu and adds a Mochi entry under Settings, Apps, Installed apps,
+- registers the HKCU Run value `Mochi` so Mochi starts at login, adds Mochi and Stop Mochi to the Start menu and adds a Mochi entry under Settings, Apps, Installed apps,
 - starts Mochi, which tiles every window on screen.
 
 `Mochi-Setup.exe --quiet` installs without asking, and `Mochi-Setup.exe --uninstall --quiet` removes Mochi the same way. Both exit with 0 when everything worked. Setup is a windowed program, so a script that needs the exit code starts it with `Start-Process -Wait -PassThru` and reads `ExitCode`.
@@ -75,11 +75,11 @@ To pass switches, run the script as a script block:
 
 ### Update
 
-Download and open `Mochi-Setup.exe` again. It stops the running Mochi first, replaces the files and starts Mochi again. With the PowerShell line, stop Mochi with `mochic stop` or `alt + shift + e`, then run the install line again. Config and hotkey files are never overwritten.
+Close every program that has `mochic mcp` open first, or the setup refuses. Then download and open `Mochi-Setup.exe` again. It stops the running Mochi first, replaces the files and starts Mochi again. With the PowerShell line, stop Mochi with `mochic stop` or `alt + shift + e`, then run the install line again. Config and hotkey files are never overwritten.
 
 ### Uninstall
 
-Open Settings, Apps, Installed apps, and uninstall Mochi. It removes the Run value and the `MochiWatchdog` scheduled task if one exists, stops Mochi, which puts every window back, and then removes the Start menu entry, the PATH entry, the Installed apps entry, the binaries and the copy of `Mochi-Setup.exe`.
+Open Settings, Apps, Installed apps, and uninstall Mochi. It refuses while another program has `mochic mcp` open. If a Mochi that crashed left windows hidden, it is started once first to bring them back, and nothing is removed while one of them stays hidden. It stops Mochi, which brings every window back on screen, and then removes the Run value, the `MochiWatchdog` scheduled task if one exists, the Start menu entries, the PATH entry, the Installed apps entry, the binaries and the copy of `Mochi-Setup.exe`.
 
 After the PowerShell install:
 
@@ -87,7 +87,7 @@ After the PowerShell install:
 & ([scriptblock]::Create((irm https://portfolio-izanagi.vercel.app/get/mochi/install.ps1))) -Uninstall
 ```
 
-It stops Mochi, which puts every window back, then removes the Run value, the `MochiWatchdog` scheduled task if one exists, the Start menu entry, the binaries and the PATH entry, and in the default folder also a copy of `Mochi-Setup.exe` and its Installed apps entry.
+It refuses while another program has `mochic mcp` open. It stops Mochi, which brings every window back on screen, then removes the Run value, the `MochiWatchdog` scheduled task if one exists, the Start menu entries, the binaries and the PATH entry, and in the default folder also a copy of `Mochi-Setup.exe` and its Installed apps entry.
 
 Both keep `mochi.json`, the hotkey file and the logs in `%LOCALAPPDATA%\mochi`; delete those by hand if the user wants them gone.
 
@@ -111,7 +111,7 @@ The full default table, the file grammar and binding modes are in [references/ho
 
 | Key | Command | Effect |
 |---|---|---|
-| `Pause` or `alt + f12` | `toggle-pause` | Tiling off: Mochi stops touching windows and leaves them where they are. Press again to put them back in their tiles. The daemon keeps running. |
+| `Pause` or `alt + f12` | `toggle-pause` | Tiling off: Mochi stops touching windows and leaves them where they are; windows on other workspaces stay hidden. Press again to put them back in their tiles. The daemon keeps running. |
 | `alt + shift + e` | `stop` | Stops Mochi, shows every window it was hiding, removes borders and transparency, unbinds the keys. Windows keep the size and place of their last tile. |
 | `alt + shift + g` | `toggle-game-mode` | Pauses tiling and frees every key except this one, for games. |
 | `alt + shift + r` | `reload-configuration` | Re-reads `mochi.json` and the hotkey file. |
@@ -258,7 +258,7 @@ Work down the list and stop at the first step that fixes it.
    - Keys were disabled: `mochic set-hotkeys enable`.
    - The file has an error: `mochic hotkeys` lists every line that did not parse. Fix it and save.
    - Windows dropped the keyboard hook: `mochic reload-configuration` installs it again.
-7. Turn tiling off: `Pause` or `mochic toggle-pause`. Windows stay where they are.
+7. Turn tiling off: `Pause` or `mochic toggle-pause`. Windows stay where they are, and those on other workspaces stay hidden.
 8. Stop Mochi: `mochic stop` or `alt + shift + e`. Every window it was hiding comes back.
 9. Mochi was killed or crashed and windows are still missing: run `mochic start` from a normal terminal or open Mochi from the Start menu. On start it first puts back every window listed in `off-screen.json`. Then `mochic stop` if the user wants Mochi off.
 10. The daemon does not answer (`mochic state` fails) but `Get-Process mochi` shows it: tell the user that ending it leaves the windows of other workspaces hidden until Mochi starts again, then end it and do step 9.
