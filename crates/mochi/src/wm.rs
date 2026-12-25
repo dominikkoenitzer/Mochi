@@ -1777,6 +1777,17 @@ impl WindowManager {
             .is_some_and(|workspace| workspace.tile)
     }
 
+    /// How to take a window out of its maximize, and whether it is in front. A
+    /// restore activates, and one behind the window being typed in must not
+    /// take the keyboard for it.
+    fn restore_state(&self, hwnd: Hwnd) -> (ShowState, bool) {
+        if self.platform.foreground_window() == Some(hwnd) {
+            (ShowState::Restore, true)
+        } else {
+            (ShowState::RestoreNoActivate, false)
+        }
+    }
+
     /// Takes the windows that arrived maximized out of it, each once its place
     /// is laid out. Returns the workspaces that now have to be laid out.
     fn restore_arrivals(&mut self) -> Vec<WorkspaceRef> {
@@ -1807,14 +1818,7 @@ impl WindowManager {
                 continue;
             }
             self.ask([hwnd]);
-            // A restore activates. One that opened behind the window being
-            // typed in must not take the keyboard for it.
-            let in_front = self.platform.foreground_window() == Some(hwnd);
-            let state = if in_front {
-                ShowState::Restore
-            } else {
-                ShowState::RestoreNoActivate
-            };
+            let (state, in_front) = self.restore_state(hwnd);
             if let Err(e) = self.platform.show(hwnd, state) {
                 tracing::debug!(%hwnd, error = %e, "could not take a window out of its maximize");
             }
@@ -2126,7 +2130,8 @@ impl WindowManager {
         }
         for id in &changes.restore {
             self.ask([handle(*id)]);
-            match self.platform.show(handle(*id), ShowState::Restore) {
+            let (state, _) = self.restore_state(handle(*id));
+            match self.platform.show(handle(*id), state) {
                 Ok(()) => self.note_return(handle(*id), false),
                 Err(e) => tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore"),
             }
@@ -15308,5 +15313,61 @@ alt + j : focus down
         set_fake_cloaked(&platform, Hwnd(1), false);
         wm.hide_window(Hwnd(1));
         assert_eq!(cloak_calls(&platform, Hwnd(1)), [true, true]);
+    }
+
+    /// A maximized window on the other screen, a game in front on this one.
+    fn a_game_beside_a_maximized_window() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) = two_screens();
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(3));
+        wm.handle_command(Command::ToggleMaximize);
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform.shows.lock().unwrap().clear();
+        (wm, platform)
+    }
+
+    #[test]
+    fn a_window_that_opens_restores_the_maximized_one_without_the_keyboard() {
+        for paused in [false, true] {
+            let (mut wm, platform) = a_game_beside_a_maximized_window();
+            if paused {
+                wm.handle_command(Command::TogglePause);
+            }
+            platform
+                .windows
+                .lock()
+                .unwrap()
+                .push(window_on_portrait(4, "Chat"));
+            wm.on_window_event(WindowEventKind::Created, Hwnd(4));
+            if paused {
+                wm.handle_command(Command::TogglePause);
+            }
+            let shows = platform.shows.lock().unwrap().clone();
+            assert!(
+                shows.contains(&(Hwnd(3), ShowState::RestoreNoActivate)),
+                "{paused}: {shows:?}"
+            );
+            assert!(
+                !shows.contains(&(Hwnd(3), ShowState::Restore)),
+                "{paused}: {shows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_game_that_opens_over_a_maximized_window_keeps_the_keyboard() {
+        let (mut wm, platform) = manager(vec![window(1, "Launcher")]);
+        wm.handle_command(Command::ToggleMaximize);
+        platform.shows.lock().unwrap().clear();
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), main_screen().size);
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(!shows.contains(&(Hwnd(1), ShowState::Restore)), "{shows:?}");
     }
 }
