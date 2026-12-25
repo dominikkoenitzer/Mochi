@@ -290,14 +290,19 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         ],
     );
     let log = daemon.log();
-    let keyboard = TestWindows::spawn_with(&SpawnOptions::new(1, 0))
-        .expect("could not spawn the window that holds the keyboard");
+    // In the order they are tiled: the stand-in goes in the middle, so losing
+    // its place and coming back shows in its tile.
+    let first = TestWindows::spawn(1, 0).expect("could not spawn the first window");
+    let _ = wait_for(Duration::from_secs(10), || managed_count() == 1);
     let engine = TestWindows::spawn_with(&SpawnOptions {
         engine_class: true,
         taskbar: true,
         ..SpawnOptions::new(1, 0)
     })
     .expect("could not spawn the stand-in");
+    let _ = wait_for(Duration::from_secs(10), || managed_count() == 2);
+    let keyboard = TestWindows::spawn_with(&SpawnOptions::new(1, 0))
+        .expect("could not spawn the window that holds the keyboard");
     let keyboard = keyboard.handles()[0];
     let engine = engine.handles()[0];
     let holder = if engine_holds_it { engine } else { keyboard };
@@ -305,8 +310,8 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
     let mut steps = Steps::default();
     let mut place = None;
 
-    steps.step("both windows are managed", || {
-        wait_for(Duration::from_secs(10), || managed_count() == 2)
+    steps.step("all three windows are managed", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 3)
             .map_err(|_| format!("state shows {} managed windows", managed_count()))
     });
 
@@ -381,7 +386,7 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
     });
 
     steps.step("the redrawn window keeps its place", || {
-        wait_for(STEP, || managed_count() == 2)
+        wait_for(STEP, || managed_count() == 3)
             .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
         let now = tile_of(engine);
         check(
@@ -390,6 +395,7 @@ fn a_redraw_with_the_keyboard_on(name: &str, engine_holds_it: bool) {
         )
     });
 
+    drop(first);
     drop(daemon);
     steps.finish(&log);
 }
@@ -423,6 +429,10 @@ fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
 
     // Each stays open for the next round, so the count keeps going up.
     let mut open = Vec::new();
+    let front = beside.handles()[0];
+    steps.step("one of them holds the keyboard", || {
+        mochi_testbed::bring_to_front(front, STEP).map_err(|e| e.to_string())
+    });
     for (count, engine_class) in [(3, false), (4, true)] {
         let name = if engine_class { "an engine" } else { "a plain" };
         let opened = TestWindows::spawn_with(&SpawnOptions {
@@ -432,6 +442,8 @@ fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
         })
         .expect("could not spawn the maximized window");
         let hwnd = opened.handles()[0];
+        // Whether it opened maximized cannot be read here: Mochi may be quicker.
+        // The testbed checks that on its own.
 
         steps.step(&format!("{name} window that opens maximized is tiled"), || {
             wait_for(Duration::from_secs(10), || managed_count() == count)
@@ -453,7 +465,12 @@ fn windows_that_open_maximized_take_a_tile_and_hide_nobody() {
         steps.step(&format!("{name} window leaves the others in view"), || {
             // Longer than Mochi waits before it follows a refused restore.
             std::thread::sleep(Duration::from_secs(4));
-            wait_for_tiling(&beside, 2).map(|_| ())
+            wait_for_tiling(&beside, 2)?;
+            let now = mochi_testbed::foreground_window();
+            check(
+                now == front,
+                format!("the keyboard went from {front} to {now}"),
+            )
         });
         open.push(opened);
     }
