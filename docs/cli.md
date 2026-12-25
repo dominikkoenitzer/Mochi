@@ -96,7 +96,7 @@ the last 14 days are kept.
 
 | Command | Arguments | Does |
 |---|---|---|
-| `toggle-float` | none | Switch the focused window between tiled and floating. |
+| `toggle-float` | none | Switch the focused window between tiled and floating. It stays that way until it is closed or toggled again, whatever a float rule says. |
 | `toggle-float-override` | none | Float every window that appears from now on, and again to stop. Nothing already on screen moves. It lasts until the daemon stops, or until a reload of a `mochi.json` that sets `float_override`, which is the permanent version. |
 | `toggle-maximize` | none | Switch the focused window between tiled and maximized. |
 | `toggle-monocle` | none | Give the focused window the whole work area. |

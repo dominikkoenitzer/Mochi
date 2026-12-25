@@ -134,6 +134,12 @@ pub struct State {
     /// [`State::retile`] runs, which is when they join the focused workspace
     /// through the normal rules.
     pub pending_windows: Vec<Window>,
+    /// The windows the user floated (true) or tiled (false) by hand.
+    ///
+    /// Such a choice outlives the window leaving the layout and wins over every
+    /// float rule, until [`State::forget_choice`] says the window is gone.
+    #[serde(skip)]
+    pub(crate) floats_by_hand: std::collections::HashMap<WindowId, bool>,
     /// The rules that decide what happens to a window when it appears.
     pub rules: RuleSets,
 }
@@ -159,6 +165,7 @@ impl Default for State {
             float_override: false,
             scale_padding_with_dpi: true,
             pending_windows: Vec::new(),
+            floats_by_hand: std::collections::HashMap::new(),
             rules: RuleSets::new(),
         }
     }

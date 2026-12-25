@@ -633,8 +633,12 @@ impl State {
         // layout gives it. `float_window` has always restored it here; this
         // path is the one a key is bound to and did not.
         let maximized = target.maximized_window().map(|window| window.id);
-        target.toggle_float();
+        let toggled = target.focused_window_id();
+        let floats = target.toggle_float();
         let id = target.focused_window_id();
+        if let Some(toggled) = toggled {
+            self.floats_by_hand.insert(toggled, floats);
+        }
         let mut changes = self.retiled(monitor, workspace);
         if let Some(maximized) = maximized
             && !self.workspace(monitor, workspace)?.is_maximized()
@@ -644,6 +648,18 @@ impl State {
         changes.merge(self.focus_changes(id));
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
+    }
+
+    /// Whether the user tiled this window by hand, which no float rule undoes.
+    #[must_use]
+    pub fn is_tiled_by_hand(&self, id: WindowId) -> bool {
+        self.floats_by_hand.get(&id) == Some(&false)
+    }
+
+    /// Drops what the user chose for a window that is gone: its handle can be
+    /// given to another one.
+    pub fn forget_choice(&mut self, id: WindowId) {
+        self.floats_by_hand.remove(&id);
     }
 
     /// Blows the focused container up to fill the workspace, or puts it back.
@@ -1401,6 +1417,7 @@ impl State {
         let before = self.visible_window_ids();
         let stack_it = self.window_container_behaviour == WindowContainerBehaviour::Append;
         let float_override = self.float_override;
+        let by_hand = self.floats_by_hand.get(&window.id).copied();
         let in_view = self
             .monitors()
             .get(monitor)
@@ -1408,7 +1425,8 @@ impl State {
 
         let target = self.workspace_mut(monitor, workspace)?;
         let id = window.id;
-        let floats = decision == RuleDecision::Float || float_override || target.float_override;
+        let floats = by_hand
+            .unwrap_or(decision == RuleDecision::Float || float_override || target.float_override);
         // A window opened on the workspace in front of the user has to be seen.
         // With a window maximized there it would go into the layout underneath
         // and be taken off screen the moment it appeared, which looks exactly

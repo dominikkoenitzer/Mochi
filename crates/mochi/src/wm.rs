@@ -2383,6 +2383,7 @@ impl WindowManager {
                     self.minimized.remove(&hwnd);
                     self.appeared.remove(&hwnd);
                     self.floats_for_life.remove(&hwnd);
+                    self.core.forget_choice(window_id(hwnd));
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
                     self.min_size_checks.remove(&hwnd);
@@ -2894,6 +2895,9 @@ impl WindowManager {
             // keeps its stamp until the settle runs out.
             return;
         }
+        if self.core.is_tiled_by_hand(window_id(hwnd)) {
+            return;
+        }
         self.appeared.remove(&hwnd);
         self.floats_for_life.insert(hwnd);
         match self.core.float_window(window_id(hwnd)) {
@@ -3354,11 +3358,13 @@ impl WindowManager {
         self.set_title(id, &info.title);
         match self.core.rules.decide(&rule_info(&info)) {
             RuleDecision::Ignore => self.unmanage(hwnd, "an ignore rule started matching"),
-            RuleDecision::Float => match self.core.float_window(id) {
-                Ok(changes) => self.apply_changes(changes),
-                Err(e) => tracing::debug!(%hwnd, error = %e, "could not float"),
-            },
-            RuleDecision::Tile => self.contents_changed(&info, id),
+            RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                match self.core.float_window(id) {
+                    Ok(changes) => self.apply_changes(changes),
+                    Err(e) => tracing::debug!(%hwnd, error = %e, "could not float"),
+                }
+            }
+            RuleDecision::Float | RuleDecision::Tile => self.contents_changed(&info, id),
         }
     }
 
@@ -4740,11 +4746,13 @@ impl WindowManager {
         for (id, decision) in windows {
             match decision {
                 RuleDecision::Ignore => self.unmanage(handle(id), "a rule was added"),
-                RuleDecision::Float => match self.core.float_window(id) {
-                    Ok(changes) => self.apply_changes(changes),
-                    Err(e) => tracing::debug!(%id, error = %e, "could not float"),
-                },
-                RuleDecision::Tile => {}
+                RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                    match self.core.float_window(id) {
+                        Ok(changes) => self.apply_changes(changes),
+                        Err(e) => tracing::debug!(%id, error = %e, "could not float"),
+                    }
+                }
+                RuleDecision::Float | RuleDecision::Tile => {}
             }
         }
     }
@@ -12302,6 +12310,142 @@ alt + j : focus down
             None,
             "the game was pulled into a tile after it came back from a minimize"
         );
+    }
+
+    fn change(platform: &FakePlatform, hwnd: isize, change: impl Fn(&mut WindowInfo)) {
+        let mut windows = platform.windows.lock().unwrap();
+        change(windows.iter_mut().find(|w| w.hwnd == Hwnd(hwnd)).unwrap());
+    }
+
+    fn minimize_and_restore(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize) {
+        change(platform, hwnd, |w| w.minimized = true);
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(hwnd));
+        change(platform, hwnd, |w| w.minimized = false);
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(hwnd));
+    }
+
+    /// Notes floats by a rule and holds the focus, Editor is tiled.
+    fn notes_floating_by_rule() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) = manager(vec![window(1, "Notes"), window(2, "Editor")]);
+        wm.push_rule(RuleDecision::Float, titled("Notes"));
+        wm.reapply_rules();
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        assert!(wm.is_floating(WindowId(1)));
+        (wm, platform)
+    }
+
+    #[test]
+    fn a_window_floated_by_hand_still_floats_after_a_minimize() {
+        let (mut wm, platform) = manager(vec![window(1, "Calc"), window(2, "Editor")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleFloat);
+        assert!(wm.is_floating(WindowId(1)));
+        minimize_and_restore(&mut wm, &platform, 1);
+        assert!(wm.state().is_managed(WindowId(1)));
+        assert!(wm.is_floating(WindowId(1)), "it came back as a tile");
+
+        // The second toggle by hand takes the first one back.
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleFloat);
+        minimize_and_restore(&mut wm, &platform, 1);
+        assert!(!wm.is_floating(WindowId(1)), "it came back floating");
+    }
+
+    #[test]
+    fn a_window_tiled_by_hand_is_not_floated_by_a_rule_again() {
+        let (mut wm, platform) = notes_floating_by_rule();
+        wm.handle_command(Command::ToggleFloat);
+        assert!(!wm.is_floating(WindowId(1)));
+
+        change(&platform, 1, |w| w.title = "Notes, page 2".into());
+        wm.push_rule(RuleDecision::Float, titled("Notes, page 2"));
+        wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
+        assert!(!wm.is_floating(WindowId(1)), "a new title floated it");
+        wm.reapply_rules();
+        assert!(!wm.is_floating(WindowId(1)), "a new rule floated it");
+        minimize_and_restore(&mut wm, &platform, 1);
+        assert!(!wm.is_floating(WindowId(1)), "a minimize floated it");
+
+        wm.push_rule(RuleDecision::Ignore, titled("Notes, page 2"));
+        wm.reapply_rules();
+        assert!(
+            !wm.state().is_managed(WindowId(1)),
+            "an ignore rule still wins"
+        );
+    }
+
+    #[test]
+    fn a_float_rule_that_starts_to_match_still_floats() {
+        let (mut wm, platform) = manager(vec![window(1, "Start"), window(2, "Editor")]);
+        wm.push_rule(RuleDecision::Float, titled("Notes"));
+        change(&platform, 1, |w| w.title = "Notes".into());
+        wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
+        assert!(wm.is_floating(WindowId(1)));
+    }
+
+    #[test]
+    fn a_choice_by_hand_holds_over_a_reload() {
+        let (mut wm, platform) = notes_floating_by_rule();
+        wm.handle_command(Command::ToggleFloat);
+        let config = std::env::temp_dir().join("mochi-wm-by-hand-config.json");
+        std::fs::write(
+            &config,
+            r#"{ "floating_applications": [{ "kind": "Title", "id": "Notes", "matching_strategy": "Equals" }] }"#,
+        )
+        .unwrap();
+        wm.session.config_path = config.clone();
+        let reloaded = wm.reload_config();
+        let _ = std::fs::remove_file(&config);
+        reloaded.unwrap();
+        assert!(!wm.is_floating(WindowId(1)), "the reload floated it");
+        wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
+        minimize_and_restore(&mut wm, &platform, 1);
+        assert!(
+            !wm.is_floating(WindowId(1)),
+            "the rule read again floated it"
+        );
+    }
+
+    #[test]
+    fn a_new_window_does_not_inherit_a_choice_made_for_its_handle() {
+        let (mut wm, platform) = manager(vec![window(1, "Calc"), window(2, "Editor")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleFloat);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(1));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(1));
+        platform.windows.lock().unwrap().push(window(1, "Another"));
+        wm.on_window_event(WindowEventKind::Shown, Hwnd(1));
+        assert!(wm.state().is_managed(WindowId(1)));
+        assert!(!wm.is_floating(WindowId(1)));
+    }
+
+    #[test]
+    fn a_toggle_that_changes_nothing_decides_nothing() {
+        let (mut wm, platform) = notes_floating_by_rule();
+        wm.handle_command(Command::TogglePause);
+        wm.handle_command(Command::ToggleFloat);
+        wm.handle_command(Command::TogglePause);
+        assert!(wm.is_floating(WindowId(1)));
+        minimize_and_restore(&mut wm, &platform, 1);
+        assert!(wm.is_floating(WindowId(1)), "the rule no longer counts");
+    }
+
+    #[test]
+    fn a_window_tiled_by_hand_that_comes_back_during_a_pause_is_tiled_after_it() {
+        let (mut wm, platform) = notes_floating_by_rule();
+        wm.handle_command(Command::ToggleFloat);
+        change(&platform, 1, |w| w.minimized = true);
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(1));
+        wm.handle_command(Command::TogglePause);
+        change(&platform, 1, |w| w.minimized = false);
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+        wm.handle_command(Command::TogglePause);
+        assert!(wm.state().is_managed(WindowId(1)));
+        assert!(!wm.is_floating(WindowId(1)));
     }
 
     #[test]
