@@ -1533,45 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn the_users_real_applications_json_no_longer_drops_the_rescued_main_windows() {
-        let path = std::env::var_os("USERPROFILE")
-            .map(|home| std::path::Path::new(&home).join("applications.json"));
-        let Some(text) = path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-        else {
-            eprintln!("no applications.json next to the user profile, nothing to check");
-            return;
-        };
-        let (sets, warnings) =
-            load_app_specific_configuration_reporting_unknown_keys(&text).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        for (name, window) in rescued_main_windows() {
-            assert!(
-                sets.should_manage(&window),
-                "{name}: no manage rule names this window"
-            );
-            assert_ne!(
-                sets.decide(&window),
-                RuleDecision::Ignore,
-                "{name}: still dropped by the merged rule lists"
-            );
-        }
-
-        // The same file, the same two rules, the other two defects: a legacy id
-        // with literal parentheses, and an exe spelled `Voyage.Exe`.
-        let lookup = WindowInfo::new("Lookup", "LOOKUP_(1.5a)", "Lookup.exe", "");
-        assert!(sets.should_manage(&lookup));
-        assert!(sets.is_tray_or_multi_window(&lookup));
-        assert!(sets.should_manage(&WindowInfo::new(
-            "Voyage: Far Shore",
-            "EngineWndClass",
-            "Voyage.exe",
-            ""
-        )));
-    }
-
-    #[test]
     fn a_legacy_id_with_literal_parentheses_matches_the_real_window_class() {
         let lookup = IdWithIdentifier::new(
             ApplicationIdentifier::Class,

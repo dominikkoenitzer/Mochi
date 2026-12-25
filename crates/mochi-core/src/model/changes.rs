@@ -271,22 +271,21 @@ mod tests {
     #[test]
     fn merging_carries_every_field() {
         let mut a = Changes::none();
+        // Every field by name, so a new one has to be added here to compile.
         let b = Changes {
+            retiled: vec![WorkspaceRef::new(1, 2)],
+            show: vec![WindowId(5)],
+            hide: vec![WindowId(6)],
             minimize: vec![WindowId(1)],
             restore: vec![WindowId(2)],
             maximize: Some(WindowId(3)),
             close: Some(WindowId(4)),
+            focus: Some(WindowId(7)),
             warp_mouse_to: Some(Rect::new(0, 0, 1, 1)),
             focused_monitor_changed: true,
-            ..Changes::none()
         };
-        a.merge(b);
-        assert_eq!(a.minimize, vec![WindowId(1)]);
-        assert_eq!(a.restore, vec![WindowId(2)]);
-        assert_eq!(a.maximize, Some(WindowId(3)));
-        assert_eq!(a.close, Some(WindowId(4)));
-        assert!(a.warp_mouse_to.is_some());
-        assert!(a.focused_monitor_changed);
+        a.merge(b.clone());
+        assert_eq!(a, b);
     }
 
     #[test]

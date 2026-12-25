@@ -92,6 +92,7 @@ fn a_move_does_not_wait_for_a_busy_engine_window() {
          and can land in the middle of a minimize"
     );
     wait_for(STALL + STEP, || at_target(hwnd)).expect("the posted move never landed");
+    ran_to_the_end();
 }
 
 #[test]
@@ -120,6 +121,7 @@ fn a_state_change_does_not_wait_for_a_busy_engine_window() {
         wait_for(STALL + STEP, || is_iconic(hwnd) == iconic)
             .unwrap_or_else(|_| panic!("{state:?} never landed"));
     }
+    ran_to_the_end();
 }
 
 /// Hiding and showing are no transition Windows carries a child through, and a
@@ -143,6 +145,7 @@ fn hiding_and_showing_an_engine_window_have_landed_when_the_call_returns() {
             "{state:?} had not landed when the call returned"
         );
     }
+    ran_to_the_end();
 }
 
 /// The two calls of a redraw, on a maximized window.
@@ -169,6 +172,7 @@ fn a_redraw_keeps_a_maximized_engine_window_maximized() {
             .unwrap_or_else(|_| panic!("{state:?} never landed"));
     }
     assert!(zoomed(), "the redraw took the window out of maximized");
+    ran_to_the_end();
 }
 
 /// What a restored window goes through in one go when it comes back to its
@@ -218,6 +222,7 @@ fn a_restore_a_move_and_the_keyboard_land_in_order() {
     });
     wait_for(STEP, || mochi_testbed::foreground_window() == hwnd)
         .expect("the window did not get the keyboard");
+    ran_to_the_end();
 }
 
 /// Everything else still moves the way it always has, because the layout
@@ -244,6 +249,7 @@ fn an_ordinary_window_has_moved_when_the_call_returns() {
         mochi_testbed::frame_bounds(ordinary)
     );
     wait_for(STEP, || at_target(engine)).expect("the posted half of the batch never landed");
+    ran_to_the_end();
 }
 
 /// The redraw after a display change must not move the keyboard, not even for
@@ -810,4 +816,5 @@ fn a_gpu_child_stays_on_its_window_under_animation_frames() {
         displaced, 0,
         "{displaced} of {cycles} cycles left the GPU child off its window; log: {log}"
     );
+    ran_to_the_end();
 }

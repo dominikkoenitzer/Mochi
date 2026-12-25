@@ -13,7 +13,10 @@ use super::*;
 #[test]
 fn an_elevated_window_is_left_alone_and_the_rest_tile_around_it() {
     skip_unless_allowed!("an_elevated_window_is_left_alone_and_the_rest_tile_around_it");
-    an_elevated_window_is_left_alone(false);
+    an_elevated_window_is_left_alone(
+        "an_elevated_window_is_left_alone_and_the_rest_tile_around_it",
+        false,
+    );
 }
 
 /// A window of the browser engine is moved by a posted call, so what keeps it
@@ -21,13 +24,16 @@ fn an_elevated_window_is_left_alone_and_the_rest_tile_around_it() {
 #[test]
 fn an_elevated_engine_window_is_left_alone_and_the_rest_tile_around_it() {
     skip_unless_allowed!("an_elevated_engine_window_is_left_alone_and_the_rest_tile_around_it");
-    an_elevated_window_is_left_alone(true);
+    an_elevated_window_is_left_alone(
+        "an_elevated_engine_window_is_left_alone_and_the_rest_tile_around_it",
+        true,
+    );
 }
 
-fn an_elevated_window_is_left_alone(engine_class: bool) {
+fn an_elevated_window_is_left_alone(name: &str, engine_class: bool) {
     if !integrity::current_is_high() {
         eprintln!(
-            "skipping the elevated window test: \
+            "not elevated, skipping {name}: \
              this process is not elevated, so nothing it opens outranks a daemon it starts"
         );
         return;

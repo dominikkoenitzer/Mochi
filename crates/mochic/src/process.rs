@@ -1090,9 +1090,18 @@ mod tests {
     }
 
     #[test]
-    fn the_token_of_this_process_can_be_read() {
-        // CI runs elevated and a desk does not; either way the answer comes
-        // from the token and the call does not fail
-        let _ = win::is_elevated();
+    fn the_rights_of_this_process_are_read_from_its_token() {
+        // CI runs elevated and a desk does not, so Windows' own tool gives the
+        // second opinion: the high or the system level among the groups.
+        let groups = Command::new("whoami")
+            .args(["/groups", "/fo", "csv", "/nh"])
+            .output()
+            .expect("could not run whoami");
+        let groups = String::from_utf8_lossy(&groups.stdout);
+        assert!(groups.contains("S-1-16-"), "no level in {groups}");
+        let high = ["S-1-16-12288", "S-1-16-16384"]
+            .iter()
+            .any(|level| groups.contains(level));
+        assert_eq!(win::is_elevated(), high);
     }
 }

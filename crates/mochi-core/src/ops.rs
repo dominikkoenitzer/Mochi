@@ -2116,6 +2116,29 @@ mod tests {
     }
 
     #[test]
+    fn up_and_down_move_the_edge_they_name() {
+        for flipped in [false, true] {
+            for direction in [Direction::Up, Direction::Down] {
+                let mut state = with_windows(3);
+                state.change_layout(Layout::Rows).unwrap();
+                if flipped {
+                    state.flip_layout(Axis::Vertical).unwrap();
+                }
+                state.focus_window(WindowId(2)).unwrap();
+                let before = state.rect_for_window(WindowId(2)).unwrap();
+                state.resize_edge(direction, Sizing::Increase).unwrap();
+                let after = state.rect_for_window(WindowId(2)).unwrap();
+                let moved = (before.top - after.top, after.bottom - before.bottom);
+                let what = format!("{direction:?}, flipped {flipped}: {before:?} -> {after:?}");
+                match direction {
+                    Direction::Up => assert!(moved.0 > 0 && moved.1 == 0, "{what}"),
+                    _ => assert!(moved.0 == 0 && moved.1 > 0, "{what}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resize_edge_moves_the_edge_the_key_points_at_even_when_flipped() {
         let mut state = with_windows(3);
         state.change_layout(Layout::Columns).unwrap();

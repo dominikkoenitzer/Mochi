@@ -90,6 +90,14 @@ jobs:
         run: |
           $flags = if ('${{ matrix.profile }}' -eq 'release') { '--release' } else { '' }
           cargo test --locked --workspace --all-features $flags
+      # The ignored tests that stand on their own: one times ten thousand
+      # layouts, one puts a bar on the desktop. Mochic's ignored ones are
+      # helpers that another test starts.
+      - name: Run the ones left out by default
+        shell: pwsh
+        run: |
+          $flags = if ('${{ matrix.profile }}' -eq 'release') { '--release' } else { '' }
+          cargo test --locked -p mochi-core -p mochi-render --lib $flags -- --ignored
       - name: No test windows left behind
         shell: pwsh
         run: |
@@ -144,8 +152,14 @@ jobs:
           # requiring it is the difference between coverage and a badge.
           $ran = ([regex]::Matches($output, 'steps passed')).Count
           Write-Output "tests that really executed: $ran"
-          if ($ran -lt 25) {
-              throw "only $ran end-to-end tests executed; the rest skipped and reported as passed. $(
+          # Two tests need a runner that is an administrator. They say so by
+          # name when it is not, and only they may be missing.
+          $unelevated = @([regex]::Matches($output, 'not elevated, skipping (\w+)') |
+              ForEach-Object { $_.Groups[1].Value })
+          $unelevated | ForEach-Object { Write-Output "skipped, the runner is not elevated: $_" }
+          $wanted = 37 - $unelevated.Count
+          if ($ran -lt $wanted) {
+              throw "only $ran of $wanted end-to-end tests executed; the rest skipped and reported as passed. $(
                   '')Check the runner has an interactive desktop."
           }
       # One line per step of every test that ran, from the results file the
