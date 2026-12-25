@@ -712,6 +712,9 @@ pub struct WindowManager {
     /// started. Mochi's own focus moves wait while a fullscreen window or one
     /// outside the layout is in front; the user's do not.
     asked_by_user: bool,
+    /// Set while windows that are open already are taken in. None of them asks
+    /// for the keyboard.
+    adopting: bool,
     /// The windows asked whether they answer during the change set being
     /// applied, so that none is waited for twice. `None` between change sets.
     asked: Option<BTreeSet<Hwnd>>,
@@ -886,6 +889,7 @@ impl WindowManager {
             appeared: HashMap::new(),
             floats_for_life: HashSet::new(),
             asked_by_user: false,
+            adopting: false,
             asked: None,
             display_changes: 0,
             redraw_owed: HashSet::new(),
@@ -1298,6 +1302,7 @@ impl WindowManager {
             tracing::error!("could not enumerate the windows, managing nothing");
             return;
         };
+        self.adopting = true;
         for info in windows {
             let Some(info) = self.uncloak_stale(info) else {
                 continue;
@@ -1307,6 +1312,7 @@ impl WindowManager {
             }
             self.manage(&info);
         }
+        self.adopting = false;
     }
 
     /// Uncloaks a window that is only unmanageable because it is cloaked.
@@ -2093,7 +2099,11 @@ impl WindowManager {
     /// The order is the one the change set documents, with `restore` pulled in
     /// front of the retile: a window that is still maximized cannot be given a
     /// tile, and restoring it afterwards would undo the move.
-    fn apply_changes(&mut self, changes: Changes) {
+    fn apply_changes(&mut self, mut changes: Changes) {
+        if self.adopting {
+            changes.focus = None;
+            changes.warp_mouse_to = None;
+        }
         if changes.is_empty() {
             return;
         }
@@ -15123,5 +15133,29 @@ alt + j : focus down
         platform.points_at(4000, 100);
         wm.on_window_event(WindowEventKind::MoveSizeEnd, Hwnd(1));
         assert_the_screen_agrees(&wm);
+    }
+
+    fn keyboard_moves(platform: &FakePlatform) -> (Vec<Hwnd>, usize) {
+        (
+            platform.focused.lock().unwrap().clone(),
+            platform.desktop_focus.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn a_start_leaves_the_keyboard_where_it_is() {
+        for front in 0..3 {
+            let mut windows = vec![
+                window(1, "Editor"),
+                window(2, "Mail"),
+                window_on_portrait(3, "Music"),
+            ];
+            // The fake has its first window in front.
+            windows.swap(0, front);
+            let held = windows[0].hwnd;
+            let (wm, platform) = manager_on(windows, vec![main_screen(), portrait_screen()]);
+            assert_eq!(keyboard_moves(&platform), (vec![], 0), "{held} in front");
+            assert_eq!(wm.core.focused_window_id(), Some(window_id(held)));
+        }
     }
 }
