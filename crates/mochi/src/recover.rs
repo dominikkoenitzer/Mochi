@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use mochi_core::model::HidingBehaviour;
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +222,24 @@ pub struct Recovered {
     pub unfinished: Vec<Entry>,
 }
 
+/// Undoes one way of taking a window off screen.
+///
+/// # Errors
+///
+/// When the window refused, and when its program does not answer: the call is
+/// posted then, and nobody knows yet that the window is back.
+pub fn undo_hiding(platform: &dyn Platform, hwnd: Hwnd, behaviour: HidingBehaviour) -> Result<()> {
+    match behaviour {
+        HidingBehaviour::Cloak => return platform.set_cloaked(hwnd, false),
+        HidingBehaviour::Minimize => platform.show(hwnd, ShowState::Restore)?,
+        HidingBehaviour::Hide => platform.show(hwnd, ShowState::ShowNoActivate)?,
+    }
+    if platform.is_silent(hwnd) {
+        anyhow::bail!("its program does not answer, the window comes back once it does");
+    }
+    Ok(())
+}
+
 /// Puts back everything a previous session left off screen.
 ///
 /// Returns what came back and what is still owed.
@@ -234,6 +253,8 @@ pub fn recover(platform: &dyn Platform, path: &Path) -> Recovered {
         let _ = std::fs::remove_file(path);
         return Recovered::default();
     }
+    let recorded: Vec<Hwnd> = entries.iter().map(|entry| Hwnd(entry.hwnd)).collect();
+    platform.ask(&recorded);
     let mut back = Vec::new();
     let mut unfinished = Vec::new();
     for entry in entries {
@@ -264,9 +285,7 @@ pub fn recover(platform: &dyn Platform, path: &Path) -> Recovered {
             );
         }
         let result = match entry.behaviour {
-            Some(HidingBehaviour::Cloak) => platform.set_cloaked(hwnd, false),
-            Some(HidingBehaviour::Minimize) => platform.show(hwnd, ShowState::Restore),
-            Some(HidingBehaviour::Hide) => platform.show(hwnd, ShowState::ShowNoActivate),
+            Some(behaviour) => undo_hiding(platform, hwnd, behaviour),
             // On screen the whole time, only translucent. Clearing the alpha
             // below is the whole of it.
             None => Ok(()),

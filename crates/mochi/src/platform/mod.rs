@@ -4,6 +4,9 @@
 //! swapped for a logger with `--dry-run`, and so the tiling logic in
 //! `mochi-core` can be exercised without a desktop.
 
+use std::collections::BTreeSet;
+use std::sync::{PoisonError, RwLock};
+
 use anyhow::Result;
 use mochi_core::Rect;
 use mochi_core::layout::MinSize;
@@ -41,6 +44,41 @@ impl std::fmt::Display for CloakUnsupported {
 }
 
 impl std::error::Error for CloakUnsupported {}
+
+/// The windows whose program did not answer when it was last asked.
+///
+/// A frozen program holds up every call that waits on its window, and the loop
+/// is one thread: while it waits, no key works and `mochic stop` is not heard.
+#[derive(Debug, Default)]
+pub struct Silent(RwLock<BTreeSet<Hwnd>>);
+
+impl Silent {
+    /// Nobody is silent yet.
+    pub const fn new() -> Self {
+        Self(RwLock::new(BTreeSet::new()))
+    }
+
+    /// Asks each window again and keeps the answer.
+    pub fn ask(&self, windows: &[Hwnd], mut answers: impl FnMut(Hwnd) -> bool) {
+        for &hwnd in windows {
+            let silent = !answers(hwnd);
+            let mut list = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            if !silent {
+                list.remove(&hwnd);
+            } else if list.insert(hwnd) {
+                tracing::info!(%hwnd, "the program does not answer, mochi does not wait for it");
+            }
+        }
+    }
+
+    /// Whether this window did not answer the last time.
+    pub fn contains(&self, hwnd: Hwnd) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&hwnd)
+    }
+}
 
 /// Where a window should end up in the z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,12 +266,29 @@ pub trait Platform: Send + Sync {
         Vec::new()
     }
 
+    /// Asks whether the programs behind these windows answer, and remembers it
+    /// until they are asked again.
+    ///
+    /// Asked before a write that would wait on the window's own thread. The
+    /// write then posts to a window that is silent instead of waiting for it.
+    /// Short for a healthy program, and bounded for a frozen one. The default
+    /// asks nobody, which is right for a platform whose writes never wait.
+    fn ask(&self, _windows: &[Hwnd]) {}
+
+    /// Whether the window did not answer when it was last asked.
+    ///
+    /// What was written to such a window has been posted, not done.
+    fn is_silent(&self, _hwnd: Hwnd) -> bool {
+        false
+    }
+
     // ---- writes ---------------------------------------------------------
 
     /// WRITE. Moves and resizes several windows in one `DeferWindowPos` batch.
     ///
-    /// A window of the browser engine leaves the batch: its move is posted to
-    /// its own thread, so it may not have landed yet when this returns.
+    /// A window of the browser engine and a silent one leave the batch: their
+    /// move is posted to their own thread, so it may not have landed yet when
+    /// this returns.
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()>;
 
     /// WRITE. Moves and resizes one window.
@@ -246,6 +301,7 @@ pub trait Platform: Send + Sync {
 
     /// WRITE. Calls `ShowWindow`. In and out of minimized or maximized, a window
     /// with a GPU child gets it posted, so the state can land after this returns.
+    /// A silent window gets every state posted.
     fn show(&self, hwnd: Hwnd, state: ShowState) -> Result<()>;
 
     /// WRITE. Brings a window to the foreground, thread-input dance included.
@@ -263,6 +319,9 @@ pub trait Platform: Send + Sync {
     fn close(&self, hwnd: Hwnd) -> Result<()>;
 
     /// WRITE. Sets per-window alpha, or clears it with `None`.
+    ///
+    /// A silent window is made opaque and keeps its layered style, which only
+    /// its own thread can take off. That is an error: it is still owed.
     fn set_transparency(&self, hwnd: Hwnd, alpha: Option<u8>) -> Result<()>;
 
     /// WRITE. Adds or removes `WS_EX_TOPMOST`.

@@ -217,6 +217,14 @@ impl Platform for SimulatedMonitors {
         self.inner.take_unreachable()
     }
 
+    fn ask(&self, windows: &[Hwnd]) {
+        self.inner.ask(windows);
+    }
+
+    fn is_silent(&self, hwnd: Hwnd) -> bool {
+        self.inner.is_silent(hwnd)
+    }
+
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
         self.inner.set_positions(placements)
     }

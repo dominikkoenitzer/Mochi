@@ -278,6 +278,9 @@ pub struct TransparencyManager<A: WindowAlpha = Win32Alpha> {
     /// the same way, in being left alone for good, and both have to be, or one
     /// such window costs a failed call and a log line on every focus change.
     refused: BTreeSet<isize>,
+    /// The windows whose program does not answer right now. Their style is not
+    /// written, because that waits for them; an alpha alone does not.
+    silent: BTreeSet<isize>,
 }
 
 impl TransparencyManager<Win32Alpha> {
@@ -298,6 +301,7 @@ impl<A: WindowAlpha> TransparencyManager<A> {
             faded: BTreeMap::new(),
             foreign: BTreeSet::new(),
             refused: BTreeSet::new(),
+            silent: BTreeSet::new(),
         }
     }
 
@@ -311,6 +315,14 @@ impl<A: WindowAlpha> TransparencyManager<A> {
     /// to every window that is still faded.
     pub const fn set_alpha(&mut self, alpha: u8) {
         self.alpha = alpha;
+    }
+
+    /// Names the windows whose program does not answer, until the next call.
+    ///
+    /// None of them is newly faded. One that is faded already is made opaque
+    /// when it should be put back, and keeps its entry until its style can go.
+    pub fn set_silent(&mut self, silent: impl IntoIterator<Item = WindowHandle>) {
+        self.silent = silent.into_iter().map(|handle| handle.0).collect();
     }
 
     /// How many windows are faded right now.
@@ -378,6 +390,9 @@ impl<A: WindowAlpha> TransparencyManager<A> {
             if self.faded.get(&handle.0) == Some(&self.alpha) {
                 continue;
             }
+            if self.silent.contains(&handle.0) && !self.faded.contains_key(&handle.0) {
+                continue;
+            }
             if !self.faded.contains_key(&handle.0) && self.backend.is_layered(*handle) {
                 // Layered, and this manager did not do it. Two very different
                 // situations wear that description, and treating them the same
@@ -430,6 +445,12 @@ impl<A: WindowAlpha> TransparencyManager<A> {
             .filter(|key| !wanted.contains(key))
             .collect();
         for key in stale {
+            if self.silent.contains(&key) {
+                if let Err(error) = self.make_opaque(key) {
+                    failure.get_or_insert(error);
+                }
+                continue;
+            }
             match self.backend.clear_alpha(WindowHandle(key)) {
                 Ok(()) => {
                     self.faded.remove(&key);
@@ -463,6 +484,25 @@ impl<A: WindowAlpha> TransparencyManager<A> {
         }
     }
 
+    /// Takes the alpha off a faded window and leaves its style and its entry.
+    fn make_opaque(&mut self, key: isize) -> Result<()> {
+        if self.faded.get(&key).is_none_or(|&alpha| alpha == OPAQUE) {
+            return Ok(());
+        }
+        match self.backend.set_alpha(WindowHandle(key), OPAQUE) {
+            Ok(()) => {
+                self.faded.insert(key, OPAQUE);
+                Ok(())
+            }
+            // Closed in the meantime, and the alpha went with it.
+            Err(_) if !self.backend.exists(WindowHandle(key)) => {
+                self.faded.remove(&key);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Puts every window this manager faded back, and forgets everything.
     ///
     /// This is the restore path: the daemon calls it when transparency is
@@ -478,7 +518,16 @@ impl<A: WindowAlpha> TransparencyManager<A> {
     pub fn clear_all(&mut self) -> Result<()> {
         let mut failure = None;
         let mut still_faded = BTreeMap::new();
+        for key in self.silent.clone() {
+            if let Err(error) = self.make_opaque(key) {
+                failure.get_or_insert(error);
+            }
+        }
         for (key, alpha) in std::mem::take(&mut self.faded) {
+            if self.silent.contains(&key) {
+                still_faded.insert(key, alpha);
+                continue;
+            }
             if let Err(error) = self.backend.clear_alpha(WindowHandle(key)) {
                 // A window that has gone is not one that could not be put
                 // back. Carrying it would hand the next session a restore
@@ -1022,5 +1071,60 @@ mod tests {
 
         clear_alpha(window.0).expect("and the style comes off");
         assert!(!is_layered(window.0));
+    }
+
+    #[test]
+    fn a_silent_window_goes_opaque_and_keeps_its_entry() {
+        let fake = Fake::default();
+        let mut manager = TransparencyManager::with_backend(200, &fake);
+        manager.update(&[A, B]).unwrap();
+        fake.forget();
+
+        manager.set_silent([A]);
+        manager.update(&[B]).unwrap();
+        manager.update(&[B]).unwrap();
+        assert_eq!(
+            *fake.calls(),
+            [Call::Set(A.0, OPAQUE)],
+            "its style was written"
+        );
+        assert!(manager.is_faded(A), "nobody knows its style is still owed");
+        fake.forget();
+
+        // It loses the focus again while it is still silent.
+        manager.update(&[A, B]).unwrap();
+        assert_eq!(*fake.calls(), [Call::Set(A.0, 200)]);
+        fake.forget();
+
+        manager.set_silent([]);
+        manager.update(&[B]).unwrap();
+        assert_eq!(*fake.calls(), [Call::Clear(A.0)]);
+        assert!(!manager.is_faded(A));
+    }
+
+    #[test]
+    fn a_silent_window_is_not_newly_faded() {
+        let fake = Fake::default();
+        let mut manager = TransparencyManager::with_backend(200, &fake);
+        manager.set_silent([A]);
+        manager.update(&[A, B]).unwrap();
+        assert_eq!(*fake.calls(), [Call::Set(B.0, 200)]);
+        assert!(!manager.is_faded(A));
+        manager.set_silent([]);
+        manager.update(&[A, B]).unwrap();
+        assert!(manager.is_faded(A));
+    }
+
+    #[test]
+    fn clearing_everything_does_not_wait_for_a_silent_window() {
+        let fake = Fake::default();
+        let mut manager = TransparencyManager::with_backend(200, &fake);
+        manager.update(&[A, B]).unwrap();
+        fake.forget();
+        manager.set_silent([A]);
+        manager.clear_all().unwrap();
+        assert_eq!(*fake.calls(), [Call::Set(A.0, OPAQUE), Call::Clear(B.0)]);
+        assert!(manager.is_faded(A));
+        assert!(!manager.is_faded(B));
     }
 }

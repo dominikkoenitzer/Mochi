@@ -511,14 +511,12 @@ pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
         count = windows.len(),
         "restore: putting windows back on screen"
     );
+    let mut touched: BTreeSet<Hwnd> = windows.iter().map(|&(hwnd, _)| hwnd).collect();
+    touched.extend(faded.iter().copied());
+    platform.ask(&touched.into_iter().collect::<Vec<_>>());
     let mut owed = Vec::new();
     for (hwnd, behaviour) in windows {
-        let result = match behaviour {
-            HidingBehaviour::Cloak => platform.set_cloaked(hwnd, false),
-            HidingBehaviour::Minimize => platform.show(hwnd, ShowState::Restore),
-            HidingBehaviour::Hide => platform.show(hwnd, ShowState::ShowNoActivate),
-        };
-        if let Err(e) = result {
+        if let Err(e) = crate::recover::undo_hiding(platform, hwnd, behaviour) {
             // A window that now outranks Mochi will refuse this call today and
             // every time after, so writing it down again only guarantees the
             // same error at the next stop and the next start. The record is
@@ -662,6 +660,9 @@ pub struct WindowManager {
     /// started. Mochi's own focus moves wait while a fullscreen window or one
     /// outside the layout is in front; the user's do not.
     asked_by_user: bool,
+    /// The windows asked whether they answer during the change set being
+    /// applied, so that none is waited for twice. `None` between change sets.
+    asked: Option<BTreeSet<Hwnd>>,
     /// Bumped on every display change, so that only the last one of a burst
     /// redraws the browser engine windows. See [`Redraw`].
     display_changes: u64,
@@ -827,6 +828,7 @@ impl WindowManager {
             appeared: HashMap::new(),
             floats_for_life: HashSet::new(),
             asked_by_user: false,
+            asked: None,
             display_changes: 0,
             redraw_owed: HashSet::new(),
             min_size_checks: HashSet::new(),
@@ -1052,6 +1054,13 @@ impl WindowManager {
         // Nothing reads the channel past here: letting go of it drops queued replies and refuses later sends.
         self.rx = std::sync::mpsc::channel().1;
 
+        // Stopping puts moving windows at their target and faded ones back.
+        let on_screen = self.core.visible_window_ids().into_iter().map(handle);
+        self.ask(
+            on_screen
+                .chain(self.visuals.faded())
+                .collect::<BTreeSet<_>>(),
+        );
         self.visuals.stop();
         self.subscribers
             .notify(Notification::new(NotificationEvent::Stop));
@@ -1136,6 +1145,7 @@ impl WindowManager {
         // just been switched off underneath it, and the next toggle would read
         // the stale value and write the state it was already in.
         self.visual_config = keeping_visuals(loaded.config.clone(), &self.visual_config);
+        self.ask(self.visuals.faded());
         self.visuals.set_settings(&self.visual_config);
         self.session.app_config_path.clone_from(&loaded.app_path);
         // Only `mochic start` can act on this key; here it is written down so
@@ -1585,6 +1595,7 @@ impl WindowManager {
     /// flag reads. A window Mochi hid itself is skipped: that one is off
     /// screen on purpose and is written down.
     fn drop_vanished_windows(&mut self) {
+        self.confirm_returns();
         let vanished: Vec<Hwnd> = self
             .core
             .visible_window_ids()
@@ -1595,6 +1606,29 @@ impl WindowManager {
             .collect();
         for hwnd in vanished {
             self.unmanage(hwnd, "off screen, and not by us");
+        }
+    }
+
+    /// Clears the record of windows whose program did not answer when they were
+    /// shown, once they are back on screen.
+    ///
+    /// Until then the record names them, so they keep their place in the layout
+    /// and `stop` still knows about them. A cloak is left out: undoing one never
+    /// waits for the program.
+    fn confirm_returns(&mut self) {
+        for hwnd in self.core.visible_window_ids().into_iter().map(handle) {
+            let posted = matches!(
+                record(&self.hidden).behaviour_of(hwnd),
+                Some(HidingBehaviour::Hide | HidingBehaviour::Minimize)
+            );
+            if posted
+                && self
+                    .platform
+                    .window_info(hwnd)
+                    .is_ok_and(|info| info.visible && !info.minimized)
+            {
+                record(&self.hidden).show(hwnd);
+            }
         }
     }
 
@@ -1676,11 +1710,21 @@ impl WindowManager {
             tracing::debug!("paused, no window was touched");
             return;
         }
+        let outer = self.asked.is_some();
+        self.asked.get_or_insert_default();
+        self.apply_each(&changes);
+        if !outer {
+            self.asked = None;
+        }
+    }
 
+    /// The body of [`Self::apply_changes`], one change set.
+    fn apply_each(&mut self, changes: &Changes) {
         for id in &changes.hide {
             self.hide_window(handle(*id));
         }
         for id in &changes.restore {
+            self.ask([handle(*id)]);
             if let Err(e) = self.platform.show(handle(*id), ShowState::Restore) {
                 tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore");
             }
@@ -1693,22 +1737,23 @@ impl WindowManager {
             // change set has been placed: the border manager is given the
             // complete set and removes whatever it was not shown, so a pass
             // per monitor would have them deleting each other's borders.
-            let targets = self.visuals_targets();
-            self.visuals.update(&targets);
+            self.draw();
         }
         for id in &changes.show {
             self.show_window(handle(*id));
         }
         for id in &changes.minimize {
+            self.ask([handle(*id)]);
             self.minimized.insert(handle(*id));
             if let Err(e) = self.platform.show(handle(*id), ShowState::Minimize) {
                 tracing::debug!(hwnd = %handle(*id), error = %e, "could not minimize");
             }
         }
-        if let Some(id) = changes.maximize
-            && let Err(e) = self.platform.show(handle(id), ShowState::Maximize)
-        {
-            tracing::debug!(hwnd = %handle(id), error = %e, "could not maximize");
+        if let Some(id) = changes.maximize {
+            self.ask([handle(id)]);
+            if let Err(e) = self.platform.show(handle(id), ShowState::Maximize) {
+                tracing::debug!(hwnd = %handle(id), error = %e, "could not maximize");
+            }
         }
         if let Some(id) = changes.close
             && let Err(e) = self.platform.close(handle(id))
@@ -1722,22 +1767,21 @@ impl WindowManager {
             // without a retile, does not appear in `changes.retiled`, so
             // borders and transparency need their own nudge here or they
             // would only ever follow a layout change.
-            let targets = self.visuals_targets();
-            self.visuals.update(&targets);
-        } else if self.keyboard_was_left_behind(&changes)
+            self.draw();
+        } else if self.keyboard_was_left_behind(changes)
             && (self.asked_by_user
                 || (self.fullscreen_in_front().is_none() && self.untiled_in_front().is_none()))
         {
             // Nothing was named to focus and the keyboard is somewhere the user
             // is no longer looking. Handing it to the desktop is the only thing
             // that makes the model and the real foreground agree again.
+            self.ask(self.platform.foreground_window());
             if let Err(e) = self.platform.focus_desktop() {
                 tracing::debug!(error = %e, "could not take the keyboard off the old window");
             } else {
                 self.foreground = None;
             }
-            let targets = self.visuals_targets();
-            self.visuals.update(&targets);
+            self.draw();
         }
         if let Some(rect) = changes.warp_mouse_to
             && self.core.mouse_follows_focus
@@ -1754,6 +1798,7 @@ impl WindowManager {
 
     /// Takes a window off screen the way the configuration asked for.
     fn hide_window(&mut self, hwnd: Hwnd) {
+        self.ask([hwnd]);
         // Read before the window is taken off screen. A hidden, cloaked or
         // minimized window is exactly the sort `window_info` fails on, and a
         // record that carries pid 0 and no class can never be matched against
@@ -1828,6 +1873,7 @@ impl WindowManager {
 
     /// Brings a window back, undoing whatever took it off screen.
     fn show_window(&mut self, hwnd: Hwnd) {
+        self.ask([hwnd]);
         // Read the record, do not take it. It is cleared further down, once
         // the window is actually back on screen.
         //
@@ -1848,9 +1894,7 @@ impl WindowManager {
         // above was about to.
         let previous = record(&self.hidden).behaviour_of(hwnd);
         let result = match previous {
-            Some(HidingBehaviour::Cloak) => self.platform.set_cloaked(hwnd, false),
-            Some(HidingBehaviour::Minimize) => self.platform.show(hwnd, ShowState::Restore),
-            Some(HidingBehaviour::Hide) => self.platform.show(hwnd, ShowState::ShowNoActivate),
+            Some(behaviour) => crate::recover::undo_hiding(self.platform.as_ref(), hwnd, behaviour),
             // Not hidden by Mochi. Uncloak anyway when something else left it
             // cloaked, but never un-minimize a window the user minimized.
             None => match self.platform.window_info(hwnd) {
@@ -1954,6 +1998,9 @@ impl WindowManager {
             tracing::debug!(%hwnd, %front, "a window outside the layout is in front, the focus stays with it");
             return false;
         }
+        // Both, because the keyboard is taken from one and given to the other.
+        let front = self.platform.foreground_window();
+        self.ask(front.into_iter().chain([hwnd]));
         match self.platform.focus(hwnd) {
             Ok(()) => self.foreground = Some(hwnd),
             Err(e) => tracing::debug!(%hwnd, error = %e, "could not focus"),
@@ -1966,6 +2013,7 @@ impl WindowManager {
         let placements = self.placements_for(monitor, workspace);
         if !placements.is_empty() {
             tracing::debug!(monitor, workspace, windows = placements.len(), "retiling");
+            self.ask(placements.iter().map(|&(hwnd, _)| hwnd));
             self.apply_layout(&placements);
         }
         // The visuals are not drawn here. They belong to the whole desktop at
@@ -2263,7 +2311,7 @@ impl WindowManager {
                 // The restore for the session end emptied the record; paused, the resume does this.
                 if !self.core.is_paused {
                     // It cleared every fade behind the visuals' back; the retile sets them again.
-                    self.visuals.clear();
+                    self.clear_visuals();
                     self.hide_idle_scratchpads();
                     self.hide_what_the_model_hides();
                     self.retile();
@@ -2985,6 +3033,7 @@ impl WindowManager {
             // Marked first. The minimize comes back as an event, and this is
             // what tells that handler the minimize was Mochi's own, so the
             // window keeps its place in the layout.
+            self.ask([hwnd]);
             self.minimized.insert(hwnd);
             match self.platform.show(hwnd, ShowState::MinimizeNoActivate) {
                 Ok(()) => {
@@ -3013,6 +3062,7 @@ impl WindowManager {
             return;
         };
         for &hwnd in &redraw.windows {
+            self.ask([hwnd]);
             if let Err(e) = self.platform.show(hwnd, ShowState::RestoreNoActivate) {
                 tracing::debug!(%hwnd, error = %e, "could not restore a redrawn window");
             }
@@ -3067,8 +3117,7 @@ impl WindowManager {
     fn redraw_visuals(&mut self) {
         // Paused means the visuals are off the desktop on purpose.
         if !self.core.is_paused {
-            let targets = self.visuals_targets();
-            self.visuals.update(&targets);
+            self.draw();
         }
     }
 
@@ -3709,7 +3758,7 @@ impl WindowManager {
                 let response = self.run_op_even_when_paused(CoreState::toggle_pause);
                 tracing::info!(paused = self.core.is_paused, "pause toggled");
                 if self.core.is_paused {
-                    self.visuals.clear();
+                    self.clear_visuals();
                 } else {
                     // Look at the desktop again before tiling it. While paused
                     // the model only ever shrinks: a destroyed, minimized or
@@ -4640,13 +4689,15 @@ impl WindowManager {
             return Response::Ok;
         }
 
+        self.ask(stranded.iter().copied());
         let (mut given_back, mut left_off) = (0, 0);
         for hwnd in stranded {
             let behaviour = record(&self.hidden).show(hwnd);
             let result = match behaviour {
-                Some(HidingBehaviour::Cloak) | None => self.platform.set_cloaked(hwnd, false),
-                Some(HidingBehaviour::Minimize) => self.platform.show(hwnd, ShowState::Restore),
-                Some(HidingBehaviour::Hide) => self.platform.show(hwnd, ShowState::ShowNoActivate),
+                Some(behaviour) => {
+                    crate::recover::undo_hiding(self.platform.as_ref(), hwnd, behaviour)
+                }
+                None => self.platform.set_cloaked(hwnd, false),
             };
             match result {
                 Ok(()) => given_back += 1,
@@ -4766,12 +4817,12 @@ impl WindowManager {
     /// like it had been swallowed.
     fn apply_visuals(&mut self, what: &str) -> Response {
         self.session.settings.apply(&self.visual_config);
+        self.ask(self.visuals.faded());
         self.visuals.set_settings(&self.visual_config);
         // Paused means Mochi has taken its visuals off the desktop on purpose.
         // The settings are kept and the retile that unpauses draws them.
         if !self.core.is_paused {
-            let targets = self.visuals_targets();
-            self.visuals.update(&targets);
+            self.draw();
         }
         tracing::info!(setting = what, "applied");
         Response::Ok
@@ -5010,6 +5061,7 @@ impl WindowManager {
                     self.focus_hwnd(handle(id));
                 }
                 None => {
+                    self.ask(self.platform.foreground_window());
                     if let Err(e) = self.platform.focus_desktop() {
                         tracing::debug!(error = %e, "could not take the keyboard off the scratchpad");
                     }
@@ -5023,7 +5075,8 @@ impl WindowManager {
 
     /// Moves a scratchpad window, without animation: it is off screen or about
     /// to be focused, and there is nothing to watch.
-    fn place_scratchpad(&self, hwnd: Hwnd, rect: Rect) {
+    fn place_scratchpad(&mut self, hwnd: Hwnd, rect: Rect) {
+        self.ask([hwnd]);
         let placement = crate::platform::WindowPlacement::new(hwnd, rect);
         if let Err(e) = self.platform.set_position(&placement) {
             tracing::debug!(%hwnd, error = %e, "could not place the scratchpad window");
@@ -5245,13 +5298,40 @@ impl WindowManager {
         Response::Ok
     }
 
+    /// Asks the programs behind these windows whether they answer, before
+    /// something is written to them. A change set asks each window once.
+    fn ask(&mut self, windows: impl IntoIterator<Item = Hwnd>) {
+        let fresh: Vec<Hwnd> = match &mut self.asked {
+            Some(asked) => windows
+                .into_iter()
+                .filter(|hwnd| asked.insert(*hwnd))
+                .collect(),
+            None => windows.into_iter().collect(),
+        };
+        if !fresh.is_empty() {
+            self.platform.ask(&fresh);
+        }
+    }
+
+    /// [`Self::draw_visuals`] without its check for a pause.
+    fn draw(&mut self) {
+        let targets = self.visuals_targets();
+        self.ask(self.visuals.fades_due(&targets));
+        self.visuals.update(&targets);
+    }
+
+    /// Puts every faded window back and drops the borders.
+    fn clear_visuals(&mut self) {
+        self.ask(self.visuals.faded());
+        self.visuals.clear();
+    }
+
     /// Redraws the borders and the transparency for the desktop as it is now.
     fn draw_visuals(&mut self) {
         if self.core.is_paused {
             return;
         }
-        let targets = self.visuals_targets();
-        self.visuals.update(&targets);
+        self.draw();
     }
 
     /// Adds the scratchpads on screen to a borders and transparency pass.
@@ -5726,6 +5806,14 @@ mod tests {
         min_size_asks: AtomicUsize,
         /// Where the mouse is, for a drop.
         cursor: Mutex<(i32, i32)>,
+        /// Windows whose program is frozen: a call that waits on one stands
+        /// still, unless Mochi asked first and posts instead.
+        frozen: Mutex<Vec<Hwnd>>,
+        silent: crate::platform::Silent,
+        /// Every window asked whether it answers.
+        asks: Mutex<Vec<Hwnd>>,
+        /// The frozen windows something waited for.
+        waited: Mutex<Vec<Hwnd>>,
     }
 
     impl FakePlatform {
@@ -5756,6 +5844,31 @@ mod tests {
                 minimums: Mutex::new(Vec::new()),
                 min_size_asks: AtomicUsize::new(0),
                 cursor: Mutex::new((0, 0)),
+                frozen: Mutex::new(Vec::new()),
+                silent: crate::platform::Silent::new(),
+                asks: Mutex::new(Vec::new()),
+                waited: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn freeze(&self, hwnd: Hwnd) {
+            self.frozen.lock().unwrap().push(hwnd);
+        }
+
+        fn thaw(&self) {
+            self.frozen.lock().unwrap().clear();
+        }
+
+        /// What a call that waits on the window's thread does.
+        fn waits_for(&self, hwnd: Hwnd) {
+            let frozen = |hwnd| self.frozen.lock().unwrap().contains(&hwnd);
+            if !frozen(hwnd) || self.is_silent(hwnd) {
+                return;
+            }
+            self.waited.lock().unwrap().push(hwnd);
+            let since = std::time::Instant::now();
+            while frozen(hwnd) && since.elapsed() < std::time::Duration::from_secs(2) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
 
@@ -5944,7 +6057,18 @@ mod tests {
                 .iter()
                 .any(|w| w.hwnd == hwnd && w.no_tiling)
         }
+        fn ask(&self, windows: &[Hwnd]) {
+            self.asks.lock().unwrap().extend_from_slice(windows);
+            let frozen = self.frozen.lock().unwrap().clone();
+            self.silent.ask(windows, |hwnd| !frozen.contains(&hwnd));
+        }
+        fn is_silent(&self, hwnd: Hwnd) -> bool {
+            self.silent.contains(hwnd)
+        }
         fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
+            for placement in placements {
+                self.waits_for(placement.hwnd);
+            }
             // The real platform falls back to one window at a time when a
             // batch is refused, so the windows it can move still move and only
             // the rest is reported. This mirrors that.
@@ -5993,6 +6117,7 @@ mod tests {
             Ok(())
         }
         fn show(&self, hwnd: Hwnd, state: ShowState) -> Result<()> {
+            self.waits_for(hwnd);
             self.shows.lock().unwrap().push((hwnd, state));
             if matches!(
                 state,
@@ -6003,6 +6128,10 @@ mod tests {
             Ok(())
         }
         fn focus(&self, hwnd: Hwnd) -> Result<()> {
+            if let Some(front) = self.foreground_window() {
+                self.waits_for(front);
+            }
+            self.waits_for(hwnd);
             self.focused.lock().unwrap().push(hwnd);
             Ok(())
         }
@@ -6013,7 +6142,11 @@ mod tests {
         fn close(&self, _hwnd: Hwnd) -> Result<()> {
             Ok(())
         }
-        fn set_transparency(&self, _hwnd: Hwnd, _alpha: Option<u8>) -> Result<()> {
+        fn set_transparency(&self, hwnd: Hwnd, alpha: Option<u8>) -> Result<()> {
+            self.waits_for(hwnd);
+            if alpha.is_none() && self.is_silent(hwnd) {
+                return Err(anyhow::anyhow!("the style stays"));
+            }
             Ok(())
         }
         fn set_topmost(&self, _hwnd: Hwnd, _topmost: bool) -> Result<()> {
@@ -12891,5 +13024,125 @@ alt + j : focus down
         wm.refresh_monitors();
         assert_eq!(screen_of(&wm, 1), Some(0));
         assert!(wm.is_floating(WindowId(1)));
+    }
+
+    /// Three tiles on one screen, the third one frozen.
+    fn one_of_three_freezes() -> (WindowManager, Arc<FakePlatform>) {
+        let (wm, platform) = manager_focused_on(
+            vec![window(1, "Editor"), window(2, "Build"), window(3, "Frozen")],
+            Hwnd(1),
+        );
+        platform.freeze(Hwnd(3));
+        platform.clear_history();
+        platform.asks.lock().unwrap().clear();
+        (wm, platform)
+    }
+
+    fn waited(platform: &FakePlatform) -> Vec<Hwnd> {
+        platform.waited.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_frozen_program_does_not_hold_up_the_layout() {
+        let (mut wm, platform) = one_of_three_freezes();
+        assert!(wm.handle_command(Command::Retile).0.is_ok());
+        assert_eq!(waited(&platform), []);
+        for hwnd in [1, 2, 3] {
+            assert_eq!(
+                platform.rect_of(Hwnd(hwnd)),
+                wm.state().rect_for_window(WindowId(hwnd)),
+                "window {hwnd} was not sent to its tile"
+            );
+        }
+        let mut asked = platform.asks.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, [Hwnd(1), Hwnd(2), Hwnd(3)], "asked more than once");
+
+        platform.thaw();
+        assert!(wm.handle_command(Command::Retile).0.is_ok());
+        assert!(!platform.is_silent(Hwnd(3)), "it answers again");
+    }
+
+    #[test]
+    fn a_key_leads_away_from_a_program_that_has_just_frozen() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Frozen"), window(2, "Build")], Hwnd(1));
+        platform.freeze(Hwnd(1));
+        platform.focused.lock().unwrap().clear();
+        let answer = wm.handle_command(Command::CycleFocus {
+            direction: mochi_client::CycleDirection::Next,
+        });
+        assert!(answer.0.is_ok());
+        assert_eq!(waited(&platform), []);
+        assert_eq!(platform.focused.lock().unwrap().as_slice(), &[Hwnd(2)]);
+    }
+
+    #[test]
+    fn a_frozen_window_waits_for_nothing_on_a_workspace_switch() {
+        for behaviour in [HidingBehaviour::Hide, HidingBehaviour::Minimize] {
+            let (mut wm, platform) = one_of_three_freezes();
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            assert!(wm.we_hid(Hwnd(3)));
+            alters(&platform, 3, |w| w.visible = false);
+
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            assert_eq!(waited(&platform), []);
+            assert!(wm.we_hid(Hwnd(3)), "nobody has seen it come back yet");
+            // The next event of another window finds it still off screen.
+            sends(&mut wm, WindowEventKind::Foreground, 2);
+            assert!(wm.core.is_managed(WindowId(3)), "it lost its place");
+
+            platform.thaw();
+            alters(&platform, 3, |w| w.visible = true);
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+            assert!(!wm.we_hid(Hwnd(3)), "it is back and still in the record");
+        }
+    }
+
+    #[test]
+    fn the_way_out_keeps_what_a_frozen_program_did_not_confirm() {
+        let platform = FakePlatform::new(vec![window(1, "A"), window(2, "Frozen")]);
+        platform.freeze(Hwnd(2));
+        let hidden = Mutex::new(Hidden::default());
+        for hwnd in [Hwnd(1), Hwnd(2)] {
+            hidden.lock().unwrap().hide(hwnd, HidingBehaviour::Hide);
+            hidden.lock().unwrap().fade(hwnd);
+        }
+        restore(&platform, &hidden);
+        assert_eq!(waited(&platform), []);
+        let (owed, faded) = hidden.lock().unwrap().drain();
+        assert_eq!(owed, [(Hwnd(2), HidingBehaviour::Hide)]);
+        assert_eq!(faded, [Hwnd(2)]);
+    }
+
+    #[test]
+    fn keys_and_stop_are_answered_while_a_program_is_frozen() {
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "A"), window(2, "Frozen")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (seen, sender) = (Arc::clone(&platform), tx.clone());
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let state = State::new(PathBuf::from("none.json"), true);
+            let mut wm = WindowManager::new(seen, sender, rx, state).unwrap();
+            wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+            ready.send(()).unwrap();
+            let _ = wm.run();
+        });
+        is_ready.recv().unwrap();
+        platform.freeze(Hwnd(2));
+        for command in [
+            Command::Retile,
+            Command::FocusWorkspace { index: 1 },
+            Command::FocusWorkspace { index: 0 },
+            Command::Stop,
+        ] {
+            let name = command.name();
+            let (reply, answer) = crate::events::Reply::channel();
+            tx.send(Event::command(command, reply)).unwrap();
+            let answered = answer.recv_timeout(std::time::Duration::from_secs(1));
+            assert!(answered.is_ok(), "{name} was not answered");
+        }
+        assert_eq!(waited(&platform), []);
     }
 }

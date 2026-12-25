@@ -1953,6 +1953,94 @@ fn a_window_opening_while_a_fullscreen_window_is_in_front_leaves_it_there() {
     steps.finish(&log);
 }
 
+/// A program that stops taking messages holds up every call that waits on its
+/// window. Mochi asks first, so its loop goes on without that window.
+#[test]
+fn a_frozen_program_does_not_hold_up_the_daemon() {
+    skip_unless_allowed!("a_frozen_program_does_not_hold_up_the_daemon");
+
+    /// Far longer than every step below together may take.
+    const FROZEN: Duration = Duration::from_secs(12);
+    /// One command, with room for a slow runner. Waiting for the window would
+    /// take what is left of [`FROZEN`].
+    const ANSWER: Duration = Duration::from_secs(2);
+
+    let mut daemon = Daemon::start("frozen-program");
+    let log = daemon.log();
+    let healthy = TestWindows::spawn(2, 0).expect("could not spawn the test windows");
+    let frozen = TestWindows::spawn(1, 0).expect("could not spawn the window to freeze");
+    let stuck = frozen.handles()[0];
+    let mut steps = Steps::default();
+
+    steps.step("the daemon tiles all three", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 3)
+            .map_err(|_| format!("state shows {} windows", managed_count()))?;
+        wait_until_still(&healthy);
+        Ok(())
+    });
+
+    steps.step("the frozen window has the keyboard", || {
+        mochi_testbed::bring_to_front(stuck, STEP).map_err(|e| e.to_string())?;
+        wait_for(STEP, || focused_window() == Some(stuck))
+            .map_err(|_| "the daemon never saw it take the focus".to_owned())
+    });
+
+    let since = Instant::now();
+    mochi_testbed::stall_window(stuck, FROZEN).expect("could not freeze the window");
+    let quickly = |cmd: &Command| {
+        let asked = Instant::now();
+        command(cmd)?;
+        let took = asked.elapsed();
+        check(took < ANSWER, format!("{} took {took:?}", cmd.name()))
+    };
+
+    steps.step(
+        "a layout is answered and places the healthy windows",
+        || {
+            let before = visible_frames(&healthy);
+            quickly(&Command::ChangeLayout {
+                layout: Layout::Rows,
+            })?;
+            wait_for(STEP, || visible_frames(&healthy) != before)
+                .map_err(|_| "the healthy windows did not move".to_owned())
+        },
+    );
+
+    steps.step("a key leads away from the frozen window", || {
+        quickly(&Command::CycleFocus {
+            direction: CycleDirection::Next,
+        })?;
+        wait_for(STEP, || {
+            healthy
+                .handles()
+                .contains(&mochi_testbed::foreground_window())
+        })
+        .map_err(|_| "the keyboard stayed with the frozen window".to_owned())
+    });
+
+    steps.step("stop is answered while the window is still frozen", || {
+        let asked = Instant::now();
+        daemon.stop();
+        let took = asked.elapsed();
+        check(
+            since.elapsed() < FROZEN,
+            "the window thawed before stop was tried, this proves nothing",
+        )?;
+        check(took < STEP, format!("stop took {took:?}"))
+    });
+
+    steps.step("every window is on screen at the end", || {
+        wait_for(FROZEN, || {
+            all_infos().iter().all(|w| w.visible && !w.cloaked)
+        })
+        .map_err(|_| "a window stayed hidden after stop".to_owned())
+    });
+
+    drop(frozen);
+    drop(healthy);
+    steps.finish(&log);
+}
+
 // ---------------------------------------------------------------------------
 // the shell cloak, which is the path every real application takes and which no
 // other test in this file can reach

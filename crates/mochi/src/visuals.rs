@@ -168,6 +168,8 @@ impl Visuals {
         }
         let still = match self.transparency.take() {
             Some(mut manager) => {
+                let faded = self.faded.iter().copied();
+                manager.set_silent(Self::silent_of(self.platform.as_ref(), faded));
                 if let Err(e) = manager.clear_all() {
                     tracing::error!(error = %e, "could not clear transparency");
                 }
@@ -222,11 +224,30 @@ impl Visuals {
     /// the setting is on, applied directly through [`Platform::set_positions`]
     /// otherwise. Borders follow every animation frame through
     /// [`BorderManager::follow_frame`].
+    ///
+    /// A silent window is placed once and not animated: every frame would be
+    /// posted to it, and it would play them all when it wakes up.
     pub fn apply_layout(&self, placements: &[(Hwnd, Rect)]) {
-        if placements.is_empty() {
-            return;
-        }
         if let Some(animator) = &self.animator {
+            let (silent, placements): (Vec<_>, Vec<_>) = placements
+                .iter()
+                .copied()
+                .partition(|&(target, _)| self.platform.is_silent(target));
+            if !silent.is_empty() {
+                let mut moving = self
+                    .moving
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (target, _) in &silent {
+                    moving.remove(target);
+                    let _ = animator.cancel(handle(*target));
+                }
+                drop(moving);
+                self.apply_direct(&silent);
+            }
+            if placements.is_empty() {
+                return;
+            }
             let now = std::time::Instant::now();
             let mut moving = self
                 .moving
@@ -292,7 +313,7 @@ impl Visuals {
             drop(moving);
             if let Err(e) = animator.animate(jobs) {
                 tracing::error!(error = %e, "could not animate a layout, applying it directly");
-                self.apply_direct(placements);
+                self.apply_direct(&placements);
             }
         } else {
             self.apply_direct(placements);
@@ -300,6 +321,9 @@ impl Visuals {
     }
 
     fn apply_direct(&self, placements: &[(Hwnd, Rect)]) {
+        if placements.is_empty() {
+            return;
+        }
         let batch: Vec<WindowPlacement> = placements
             .iter()
             .map(|&(target, rect)| WindowPlacement::new(target, rect))
@@ -307,6 +331,23 @@ impl Visuals {
         if let Err(e) = self.platform.set_positions(&batch) {
             tracing::error!(error = %e, count = batch.len(), "could not apply a layout");
         }
+    }
+
+    /// The windows [`Visuals::update`] would fade or put back, which are the
+    /// ones to ask first whether they answer.
+    #[must_use]
+    pub fn fades_due(&self, targets: &VisualsTargets) -> Vec<Hwnd> {
+        if self.transparency.is_none() {
+            return Vec::new();
+        }
+        let wanted: BTreeSet<Hwnd> = targets.unfocused.iter().copied().collect();
+        self.faded.symmetric_difference(&wanted).copied().collect()
+    }
+
+    /// The windows that are faded right now.
+    #[must_use]
+    pub fn faded(&self) -> Vec<Hwnd> {
+        self.faded.iter().copied().collect()
     }
 
     /// Sets the end state for borders and transparency after a layout pass.
@@ -339,6 +380,8 @@ impl Visuals {
 
         if let Some(manager) = &mut self.transparency {
             let wanted: Vec<WindowHandle> = targets.unfocused.iter().copied().map(handle).collect();
+            let touched = targets.unfocused.iter().chain(&self.faded).copied();
+            manager.set_silent(Self::silent_of(self.platform.as_ref(), touched));
             if let Err(e) = manager.update(&wanted) {
                 tracing::error!(error = %e, "could not update transparency");
             }
@@ -378,6 +421,17 @@ impl Visuals {
         {
             tracing::error!(error = %e, "could not move a border after its window");
         }
+    }
+
+    /// Those of `windows` whose program did not answer when it was last asked.
+    fn silent_of(
+        platform: &dyn Platform,
+        windows: impl Iterator<Item = Hwnd>,
+    ) -> BTreeSet<WindowHandle> {
+        windows
+            .filter(|&hwnd| platform.is_silent(hwnd))
+            .map(handle)
+            .collect()
     }
 
     /// Mirrors what [`TransparencyManager`] just faded and put back into
@@ -452,10 +506,12 @@ impl Visuals {
         {
             tracing::error!(error = %e, "could not clear borders");
         }
-        if let Some(manager) = &mut self.transparency
-            && let Err(e) = manager.clear_all()
-        {
-            tracing::error!(error = %e, "could not clear transparency");
+        if let Some(manager) = &mut self.transparency {
+            let faded = self.faded.iter().copied();
+            manager.set_silent(Self::silent_of(self.platform.as_ref(), faded));
+            if let Err(e) = manager.clear_all() {
+                tracing::error!(error = %e, "could not clear transparency");
+            }
         }
         let still = Self::still_faded(&self.faded, self.transparency.as_ref());
         self.unfade_all(&still);
@@ -582,6 +638,7 @@ mod tests {
     struct RecordingPlatform {
         window: WindowInfo,
         moves: Mutex<Vec<WindowPlacement>>,
+        silent: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingPlatform {
@@ -589,6 +646,7 @@ mod tests {
             Self {
                 window,
                 moves: Mutex::new(Vec::new()),
+                silent: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -652,6 +710,10 @@ mod tests {
         }
         fn no_tiling(&self, _hwnd: Hwnd) -> bool {
             false
+        }
+
+        fn is_silent(&self, _hwnd: Hwnd) -> bool {
+            self.silent.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn set_positions(&self, placements: &[WindowPlacement]) -> anyhow::Result<()> {
@@ -935,6 +997,23 @@ mod tests {
             SEEN,
             "the window was left to run a move nobody wants any more"
         );
+        visuals.stop();
+    }
+
+    #[test]
+    fn a_silent_window_is_placed_once_and_not_animated() {
+        let (platform, mut visuals, target, _) = moving_window();
+        platform
+            .silent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let to = Rect::new(0, 0, 640, 480);
+        visuals.apply_layout(&[(target, to)]);
+        // Whatever frame was under way when the move was cancelled has landed.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let moves = platform.moves.lock().expect("not poisoned").clone();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(*platform.moves.lock().expect("not poisoned"), moves);
+        assert_eq!(moves.iter().filter(|m| m.rect == to).count(), 1);
         visuals.stop();
     }
 }

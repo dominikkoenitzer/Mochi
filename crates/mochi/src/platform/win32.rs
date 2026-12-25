@@ -13,8 +13,8 @@ use mochi_core::Rect;
 use mochi_core::layout::MinSize;
 
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError,
-    WIN32_ERROR, WPARAM,
+    COLORREF, CloseHandle, E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE,
+    GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, WM_CLOSE, WM_GETMINMAXINFO, WindowFromPoint,
+    ShowWindow, ShowWindowAsync, WM_CLOSE, WM_GETMINMAXINFO, WM_NULL, WindowFromPoint,
 };
 
 use super::appview::{self, ViewCloakError};
@@ -53,7 +53,7 @@ use super::types::{
     logical_min_frame,
 };
 use super::wide::{file_name, from_wide, to_wide};
-use super::{CloakUnsupported, Platform, ShowState, WindowPlacement, ZOrder};
+use super::{CloakUnsupported, Platform, ShowState, Silent, WindowPlacement, ZOrder};
 
 /// `MONITORINFOF_PRIMARY`, missing from the `windows` crate metadata.
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -66,7 +66,8 @@ const TITLE_BUFFER: usize = 512;
 const CLASS_BUFFER: usize = 257;
 /// `MAX_PATH` is a lie on modern Windows, so use a generous buffer.
 const PATH_BUFFER: usize = 1024;
-/// How long a window gets to say how small it can go, in milliseconds.
+/// How long a window gets to say how small it can go, or that it answers at
+/// all, in milliseconds.
 ///
 /// The question runs on the loop's own thread, so a window busy with
 /// something else must not be waited on for long; one that misses it is
@@ -98,6 +99,36 @@ static DENIED: LazyLock<RwLock<HashMap<isize, u32>>> =
 /// windows it names, because they are discovered mid-layout, on a thread that
 /// holds no model.
 static UNREPORTED: LazyLock<RwLock<Vec<Hwnd>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+
+/// The windows whose program did not answer, for the write calls below.
+static SILENT: Silent = Silent::new();
+
+/// Whether the thread behind a window still takes messages.
+///
+/// Only a timeout is a no. A window that is gone, or one Windows does not let
+/// Mochi ask, holds nothing up.
+fn answers(h: HWND) -> bool {
+    let mut result = 0_usize;
+    // SAFETY: WM_NULL carries nothing and does nothing; any handle is tolerated.
+    let answered = unsafe {
+        SetLastError(WIN32_ERROR(0));
+        SendMessageTimeoutW(
+            h,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            MIN_SIZE_TIMEOUT_MS,
+            Some(&raw mut result),
+        )
+    };
+    if answered.0 != 0 {
+        return true;
+    }
+    // SAFETY: a plain read of this thread's last error.
+    let error = unsafe { GetLastError() };
+    error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_WINDOW_HANDLE || !is_window(from_hwnd(h))
+}
 
 /// The process that owns a window, or 0 when it has gone.
 fn owner_pid(h: HWND) -> u32 {
@@ -364,9 +395,10 @@ fn cloak_refused(
     }
 }
 
-/// `ShowWindow`, posted to the window's own thread when [`holds_gpu_child`] says so.
+/// `ShowWindow`, posted to the window's own thread when [`holds_gpu_child`]
+/// says so or its program does not answer.
 fn set_show_state(h: HWND, cmd: SHOW_WINDOW_CMD) -> Result<()> {
-    if !holds_gpu_child(h) {
+    if !holds_gpu_child(h) && !SILENT.contains(from_hwnd(h)) {
         // Answers with the previous visibility, not with a success flag.
         let _ = unsafe { ShowWindow(h, cmd) };
         return Ok(());
@@ -919,6 +951,9 @@ enum Raise {
 /// target over a running game while the game kept the keyboard: an elevated
 /// game refuses the attach, so the focus is refused, and the raise alone drew
 /// a browser window over it.
+///
+/// A program that does not answer is not attached to: its input queue would
+/// become Mochi's, and Mochi would hang with it.
 fn take_foreground(target: HWND, raise: Raise) -> bool {
     let current = unsafe { GetCurrentThreadId() };
     let target_thread = unsafe { GetWindowThreadProcessId(target, None) };
@@ -935,12 +970,15 @@ fn take_foreground(target: HWND, raise: Raise) -> bool {
         && covers_its_monitor(foreground)
         && on_one_monitor(foreground, target);
 
+    let target_answers = !SILENT.contains(from_hwnd(target));
     let attached_foreground = foreground_thread != 0
         && foreground_thread != current
+        && !SILENT.contains(from_hwnd(foreground))
         && unsafe { AttachThreadInput(current, foreground_thread, true) }.as_bool();
     let attached_target = target_thread != 0
         && target_thread != current
         && target_thread != foreground_thread
+        && target_answers
         && unsafe { AttachThreadInput(current, target_thread, true) }.as_bool();
 
     // Over a fullscreen window nothing is restored or raised before the focus
@@ -953,7 +991,12 @@ fn take_foreground(target: HWND, raise: Raise) -> bool {
         let _ = set_show_state(target, SW_RESTORE);
     }
     if raise == Raise::Yes && (ok || !over_fullscreen) {
-        let _ = unsafe { BringWindowToTop(target) };
+        if target_answers {
+            let _ = unsafe { BringWindowToTop(target) };
+        } else {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            let _ = unsafe { SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, flags) };
+        }
     }
 
     if attached_target {
@@ -1153,11 +1196,32 @@ impl Platform for Win32Platform {
         std::mem::take(&mut *UNREPORTED.write().unwrap_or_else(PoisonError::into_inner))
     }
 
+    fn ask(&self, windows: &[Hwnd]) {
+        // One frozen thread is waited for once, however many windows it has.
+        let mut silent_threads = Vec::new();
+        SILENT.ask(windows, |h| {
+            // SAFETY: tolerates any handle value, a dead one reads as 0.
+            let thread = unsafe { GetWindowThreadProcessId(hwnd(h), None) };
+            if silent_threads.contains(&thread) {
+                return false;
+            }
+            let answered = answers(hwnd(h));
+            if !answered {
+                silent_threads.push(thread);
+            }
+            answered
+        });
+    }
+
+    fn is_silent(&self, h: Hwnd) -> bool {
+        SILENT.contains(h)
+    }
+
     fn set_positions(&self, placements: &[WindowPlacement]) -> Result<()> {
         let (posted, batched): (Vec<WindowPlacement>, Vec<WindowPlacement>) = placements
             .iter()
             .copied()
-            .partition(|p| holds_gpu_child(hwnd(p.hwnd)));
+            .partition(|p| SILENT.contains(p.hwnd) || holds_gpu_child(hwnd(p.hwnd)));
         // Posted first: those return at once, while the batch blocks on every
         // application in it.
         let moved = self.set_positions_individually(&posted, SWP_ASYNCWINDOWPOS);
@@ -1204,7 +1268,7 @@ impl Platform for Win32Platform {
         // maximized. Hiding and showing are not that, and whoever reads the
         // window next has to find it as it was told to be.
         let posted = !matches!(state, ShowState::ShowNoActivate | ShowState::Hide);
-        if posted {
+        if posted || SILENT.contains(h) {
             return set_show_state(hwnd(h), cmd);
         }
         let _ = unsafe { ShowWindow(hwnd(h), cmd) };
@@ -1227,6 +1291,7 @@ impl Platform for Win32Platform {
         if shell.is_invalid() {
             return Err(anyhow!("there is no shell window to hand the keyboard to"));
         }
+        self.ask(&[from_hwnd(shell)]);
         // Not raised. The desktop belongs underneath everything, and asking for
         // it to be brought to the top is the one thing here that could put it
         // over the windows still visible on the other screen.
@@ -1251,6 +1316,28 @@ impl Platform for Win32Platform {
         }
         let target = hwnd(h);
         let current = unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } as u32;
+        if SILENT.contains(h) {
+            let layered = current & ex_style::WS_EX_LAYERED != 0;
+            if layered {
+                // Does not wait, unlike a change of the style.
+                unsafe {
+                    SetLayeredWindowAttributes(
+                        target,
+                        COLORREF(0),
+                        alpha.unwrap_or(u8::MAX),
+                        LWA_ALPHA,
+                    )
+                }
+                .with_context(|| format!("SetLayeredWindowAttributes failed for {h}"))?;
+            }
+            return if layered == alpha.is_some() {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "the program behind {h} does not answer, its layered style stays"
+                ))
+            };
+        }
         match alpha {
             Some(a) => {
                 if current & ex_style::WS_EX_LAYERED == 0 {
@@ -1297,18 +1384,12 @@ impl Platform for Win32Platform {
         } else {
             HWND_NOTOPMOST
         };
-        unsafe {
-            SetWindowPos(
-                hwnd(h),
-                Some(insert_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if SILENT.contains(h) {
+            flags |= SWP_ASYNCWINDOWPOS;
         }
-        .with_context(|| format!("SetWindowPos topmost={topmost} failed for {h}"))
+        unsafe { SetWindowPos(hwnd(h), Some(insert_after), 0, 0, 0, 0, flags) }
+            .with_context(|| format!("SetWindowPos topmost={topmost} failed for {h}"))
     }
 
     fn set_cursor_position(&self, x: i32, y: i32) -> Result<()> {
