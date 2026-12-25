@@ -4296,6 +4296,7 @@ impl WindowManager {
                     // is dropped while paused. The retile only ever shows.
                     self.hide_what_the_model_hides();
                     self.refile_after_pause();
+                    self.follow_front();
                     self.retile();
                 }
                 self.notify(NotificationEvent::Pause {
@@ -5092,6 +5093,7 @@ impl WindowManager {
         // which is the one case re-asking the model cannot reach.
         if decision == RuleDecision::Tile {
             self.adopt_newly_eligible();
+            self.follow_front();
         }
         Response::Ok
     }
@@ -5108,6 +5110,7 @@ impl WindowManager {
             tracing::error!("could not enumerate the windows, adopting nothing");
             return;
         };
+        self.adopting = true;
         for info in windows {
             if self.core.window(window_id(info.hwnd)).is_some() {
                 continue;
@@ -5116,6 +5119,18 @@ impl WindowManager {
                 continue;
             }
             self.manage(&info);
+        }
+        self.adopting = false;
+    }
+
+    /// Points the model back at the window that has the keyboard, after
+    /// windows were taken in: the last of them is its focus.
+    fn follow_front(&mut self) {
+        if let Some(front) = self.platform.foreground_window()
+            && self.core.is_managed(window_id(front))
+            && !self.we_hid(front)
+        {
+            self.window_focused(front);
         }
     }
 
@@ -15157,5 +15172,69 @@ alt + j : focus down
             assert_eq!(keyboard_moves(&platform), (vec![], 0), "{held} in front");
             assert_eq!(wm.core.focused_window_id(), Some(window_id(held)));
         }
+    }
+
+    #[test]
+    fn leaving_a_pause_by_key_leaves_the_keyboard_with_the_window_in_front() {
+        for game in [false, true] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Game"), window(2, "Editor")], Hwnd(1));
+            if game {
+                goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+                sends(&mut wm, WindowEventKind::LocationChange, 1);
+            }
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+            wm.handle_command(Command::TogglePause);
+            platform.windows.lock().unwrap().push(window(3, "Chat"));
+            sends(&mut wm, WindowEventKind::Created, 3);
+            platform.focused.lock().unwrap().clear();
+            wm.handle_command(Command::TogglePause);
+            assert_eq!(keyboard_moves(&platform), (vec![], 0), "game: {game}");
+            assert_eq!(
+                wm.core.focused_window_id(),
+                Some(WindowId(1)),
+                "game: {game}"
+            );
+            // And the next key moves it again.
+            wm.handle_command(Command::CycleFocus {
+                direction: mochi_client::CycleDirection::Next,
+            });
+            assert_eq!(platform.focused.lock().unwrap().len(), 1, "game: {game}");
+        }
+    }
+
+    #[test]
+    fn leaving_game_mode_by_key_leaves_the_keyboard_with_the_game() {
+        let _guard = game_mode_guard();
+        let (mut wm, platform) = manager(vec![window(1, "Game"), window(2, "Editor")]);
+        let tx = wm.tx.clone();
+        wm.hotkeys = Some(HotkeyDaemon::start(tx, mochi_hotkey::Bindings::default()).unwrap());
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        wm.handle_command(Command::ToggleGameMode);
+        platform.windows.lock().unwrap().push(window(3, "Chat"));
+        sends(&mut wm, WindowEventKind::Created, 3);
+        platform.focused.lock().unwrap().clear();
+        wm.handle_command(Command::ToggleGameMode);
+        assert_eq!(keyboard_moves(&platform), (vec![], 0));
+    }
+
+    #[test]
+    fn a_rule_that_takes_a_window_in_leaves_the_keyboard() {
+        let mut odd = window(2, "Tool");
+        odd.ex_style |= crate::platform::types::ex_style::WS_EX_TOOLWINDOW;
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Terminal"), odd], Hwnd(1));
+        assert!(!wm.core.is_managed(WindowId(2)));
+        platform.focused.lock().unwrap().clear();
+        let class = platform.window_info(Hwnd(2)).unwrap().class;
+        let said = wm.handle_command(Command::ManageRule {
+            identifier: mochi_client::RuleIdentifier::Class,
+            id: class,
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(wm.core.is_managed(WindowId(2)), "{said:?}");
+        assert_eq!(keyboard_moves(&platform), (vec![], 0));
+        assert_eq!(wm.core.focused_window_id(), Some(WindowId(1)));
     }
 }
