@@ -260,14 +260,14 @@ fn exit_code(status: ExitStatus) -> String {
 
 /// Starts the daemon and waits until it answers on its pipe.
 ///
-/// Success is this daemon answering, not any daemon: two `mochic start` at once
-/// both spawn, the single instance mutex refuses the loser, and the loser would
-/// otherwise see the winner's pipe and report a start that never happened.
+/// Two `mochic start` at once both spawn, and the single instance mutex refuses
+/// the loser. That one waits for the winner's pipe and says that Mochi runs,
+/// not that it started it.
 fn start_daemon(args: &[String]) -> Result<()> {
     let exe = mochi_executable()?;
     let mut child = spawn_detached(&exe, args)?;
     let pid = child.id();
-    wait_for_pipe(&format!("mochi (pid {pid})"), || {
+    let answering = wait_for_pipe(&format!("mochi (pid {pid})"), || {
         child
             .try_wait()
             .with_context(|| format!("could not check on mochi (pid {pid})"))
@@ -275,7 +275,10 @@ fn start_daemon(args: &[String]) -> Result<()> {
     })?;
     // Printed only now: a line on stdout is what a script reads to decide the
     // start worked.
-    println!("started {} (pid {pid})", exe.display());
+    match answering {
+        Answering::Started => println!("started {} (pid {pid})", exe.display()),
+        Answering::Another => println!("mochi is already running"),
+    }
     Ok(())
 }
 
@@ -292,27 +295,68 @@ fn start_daemon_as_administrator(args: &[String]) -> Result<Administrator> {
     let Some(process) = win::run_as_administrator(&exe, args)? else {
         return Ok(Administrator::Declined);
     };
-    wait_for_pipe("mochi (as administrator)", || {
+    let answering = wait_for_pipe("mochi (as administrator)", || {
         Ok(process.exit_code().map(|code| format!("code {code}")))
     })?;
-    println!("started {} as administrator", exe.display());
+    match answering {
+        Answering::Started => println!("started {} as administrator", exe.display()),
+        Answering::Another => println!("mochi is already running"),
+    }
     Ok(Administrator::Started)
+}
+
+/// Which daemon answers after a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answering {
+    /// The one that was started.
+    Started,
+    /// One another start brought up at the same time.
+    Another,
 }
 
 /// Waits until a daemon that was just started answers on the pipe. `exited`
 /// says whether that daemon has already ended, and with which code.
-fn wait_for_pipe(name: &str, mut exited: impl FnMut() -> Result<Option<String>>) -> Result<()> {
-    let deadline = std::time::Instant::now() + START_TIMEOUT;
+fn wait_for_pipe(name: &str, exited: impl FnMut() -> Result<Option<String>>) -> Result<Answering> {
+    wait_for_answer(
+        name,
+        exited,
+        mochi_client::is_running,
+        win::daemon_is_starting,
+        START_TIMEOUT,
+    )
+}
+
+/// [`wait_for_pipe`] with the pipe and the clock handed in.
+///
+/// A daemon that ended while `another` is still coming up has lost against it:
+/// both starts wanted a running Mochi, and there will be one. Only when nobody
+/// answers in the end is the configuration worth a word.
+fn wait_for_answer(
+    name: &str,
+    mut exited: impl FnMut() -> Result<Option<String>>,
+    answers: impl Fn() -> bool,
+    another: impl Fn() -> bool,
+    limit: std::time::Duration,
+) -> Result<Answering> {
+    let deadline = std::time::Instant::now() + limit;
     loop {
-        // Asked before the pipe, so a daemon that was refused is reported as
-        // the exit it is instead of costing the whole timeout, and instead of
-        // being covered up by whichever daemon does hold the pipe.
-        if let Some(code) = exited()? {
-            if mochi_client::is_running() {
-                bail!(
-                    "{name} exited with {code}; another mochi already holds {}, so nothing was started here",
-                    mochi_client::PIPE_NAME
-                );
+        // Asked before the pipe, so a daemon that was refused is not covered
+        // up by whichever daemon does hold the pipe.
+        let exit = exited()?;
+        if answers() {
+            return Ok(if exit.is_some() {
+                Answering::Another
+            } else {
+                Answering::Started
+            });
+        }
+        let late = std::time::Instant::now() >= deadline;
+        if let Some(code) = exit
+            && (late || !another())
+        {
+            // Between the two questions the other one can have come up.
+            if answers() {
+                return Ok(Answering::Another);
             }
             // `mochic check` before the log, on purpose. The daemon is started
             // detached with no stderr, so whatever reason it gave for giving up
@@ -326,10 +370,7 @@ Run `mochic check` to test your configuration, or read the log in %LOCALAPPDATA%
                 mochi_client::PIPE_NAME
             );
         }
-        if mochi_client::is_running() {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
+        if late {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -338,7 +379,7 @@ Run `mochic check` to test your configuration, or read the log in %LOCALAPPDATA%
         "{name} is running but did not open {} within {} seconds.
 Run `mochic check` to test your configuration, or read the log in %LOCALAPPDATA%\\mochi",
         mochi_client::PIPE_NAME,
-        START_TIMEOUT.as_secs()
+        limit.as_secs()
     )
 }
 
@@ -379,7 +420,7 @@ mod win {
 
     use anyhow::{Context, Result, bail};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
+        CloseHandle, E_ACCESSDENIED, ERROR_CANCELLED, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -389,15 +430,31 @@ mod win {
     };
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, OpenMutexW, OpenProcessToken,
+        SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
     };
     use windows::Win32::UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         ShellExecuteExW,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, w};
 
     use super::{CtrlC, quote_argument};
+
+    /// Whether a daemon holds the mutex every daemon takes before anything
+    /// else (`single_instance.rs` in crates/mochi). One that runs as
+    /// administrator does not let it be opened, which is an answer too.
+    pub fn daemon_is_starting() -> bool {
+        let name = w!(r"Local\mochi-single-instance");
+        // SAFETY: the name is a constant, and the handle is closed right away.
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) } {
+            Ok(mutex) => {
+                let _ = unsafe { CloseHandle(mutex) };
+                true
+            }
+            Err(e) => e.code() == E_ACCESSDENIED,
+        }
+    }
 
     /// This process's own Ctrl-C setting.
     pub struct Console;
@@ -539,6 +596,50 @@ mod tests {
         let current = std::env::current_exe().unwrap();
         let stem = current.file_stem().unwrap().to_string_lossy().to_string();
         assert_eq!(find_executable(&stem), Some(current));
+    }
+
+    /// A start whose daemon ended at once, with the pipe of another one there
+    /// from the given question on.
+    fn lost_start(pipe_from: usize, another: bool) -> (Result<Answering>, std::time::Duration) {
+        let asked = std::cell::Cell::new(0);
+        let since = std::time::Instant::now();
+        let answer = wait_for_answer(
+            "mochi",
+            || Ok(Some("code 1".to_owned())),
+            || {
+                asked.set(asked.get() + 1);
+                asked.get() > pipe_from
+            },
+            || another,
+            std::time::Duration::from_millis(600),
+        );
+        (answer, since.elapsed())
+    }
+
+    #[test]
+    fn a_start_that_lost_waits_for_the_one_that_won() {
+        let (answer, _) = lost_start(3, true);
+        assert_eq!(answer.unwrap(), Answering::Another);
+        let (answer, _) = lost_start(0, false);
+        assert_eq!(answer.unwrap(), Answering::Another);
+    }
+
+    #[test]
+    fn a_start_nobody_answers_points_at_the_configuration() {
+        let (answer, took) = lost_start(usize::MAX, true);
+        assert!(format!("{:#}", answer.unwrap_err()).contains("mochic check"));
+        assert!(took >= std::time::Duration::from_millis(600));
+        // Alone, there is nobody to wait for.
+        let (answer, took) = lost_start(usize::MAX, false);
+        assert!(format!("{:#}", answer.unwrap_err()).contains("mochic check"));
+        assert!(took < std::time::Duration::from_millis(600));
+    }
+
+    #[test]
+    fn a_start_that_answers_is_this_one() {
+        let limit = std::time::Duration::from_secs(1);
+        let answer = wait_for_answer("mochi", || Ok(None), || true, || true, limit);
+        assert_eq!(answer.unwrap(), Answering::Started);
     }
 
     /// Stands in for the processes and the pipe, and writes down every call.
