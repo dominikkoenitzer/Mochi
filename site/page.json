@@ -168,8 +168,8 @@
     "items": [
       "A game or video that goes fullscreen on another screen stays there, and its tile returns to its old place when it is over.",
       "A fullscreen game is left alone when it changes the resolution, during a pause and while windows are moving.",
-      "A tile that was away comes back between the neighbours it had, or to its place in the stack.",
-      "A window that ends up on a screen that is no longer there is brought back into view.",
+      "A tile that was fullscreen on another screen comes back between the neighbours it had, or to its place in the stack.",
+      "A window that Mochi moves to a screen just as that screen goes away is brought back into view.",
       "A window that takes the keyboard behind a maximized one is shown, and a scratchpad closed to the tray opens again."
     ]
   },

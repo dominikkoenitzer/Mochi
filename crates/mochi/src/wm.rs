@@ -10617,6 +10617,251 @@ alt + j : focus down
         );
     }
 
+    fn desk_changes(wm: &mut WindowManager, platform: &FakePlatform, screens: &[MonitorInfo]) {
+        platform.set_monitors(screens.to_vec());
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+    }
+
+    /// The stacks on a workspace of the screen with this rectangle.
+    fn stacks_on(wm: &WindowManager, screen: &MonitorInfo, workspace: usize) -> Vec<Vec<Hwnd>> {
+        let at = wm
+            .state()
+            .monitors()
+            .position(|m| m.size == screen.size)
+            .expect("the screen is not there");
+        wm.state()
+            .workspace(at, workspace)
+            .unwrap()
+            .containers()
+            .iter()
+            .map(|c| c.window_ids().map(handle).collect())
+            .collect()
+    }
+
+    fn floats_on(wm: &WindowManager, screen: &MonitorInfo) -> Vec<Hwnd> {
+        let at = wm
+            .state()
+            .monitors()
+            .position(|m| m.size == screen.size)
+            .expect("the screen is not there");
+        let floats = wm.state().workspace(at, 0).unwrap().floating_windows();
+        floats.iter().map(|w| handle(w.id)).collect()
+    }
+
+    fn floats_by_hand(wm: &mut WindowManager, hwnd: isize) {
+        wm.focus_hwnd(Hwnd(hwnd));
+        wm.handle_command(Command::ToggleFloat);
+        assert!(wm.is_floating(WindowId(hwnd)));
+    }
+
+    /// An editor on the main screen. On the portrait one a stack of two, a tile
+    /// and a floating window, and one more on its second workspace.
+    fn full_desk() -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) = manager_on(
+            vec![window(1, "Editor")],
+            vec![main_screen(), portrait_screen()],
+        );
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        let opens = |wm: &mut WindowManager, hwnd: isize| {
+            let info = window_on_portrait(hwnd, "On the portrait screen");
+            platform.windows.lock().unwrap().push(info.clone());
+            wm.manage(&info);
+        };
+        for hwnd in [3, 4] {
+            opens(&mut wm, hwnd);
+        }
+        wm.handle_command(Command::StackAll);
+        opens(&mut wm, 5);
+        opens(&mut wm, 6);
+        floats_by_hand(&mut wm, 6);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        opens(&mut wm, 7);
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        wm.handle_command(Command::FocusMonitor { index: 0 });
+        assert_desk(&wm);
+        (wm, platform)
+    }
+
+    fn assert_desk(wm: &WindowManager) {
+        let h = |ids: &[isize]| ids.iter().map(|id| Hwnd(*id)).collect::<Vec<_>>();
+        let portrait = portrait_screen();
+        assert_eq!(stacks_on(wm, &main_screen(), 0), [h(&[1])]);
+        assert_eq!(stacks_on(wm, &portrait, 0), [h(&[3, 4]), h(&[5])]);
+        assert_eq!(floats_on(wm, &portrait), h(&[6]));
+        assert_eq!(stacks_on(wm, &portrait, 1), [h(&[7])]);
+        assert_eq!(
+            wm.state().focused_monitor().unwrap().size,
+            main_screen().size
+        );
+    }
+
+    #[test]
+    fn a_returning_screen_gets_back_the_windows_it_lost() {
+        let (mut wm, platform) = full_desk();
+        // Twice: what came back is what goes away again.
+        for _ in 0..2 {
+            desk_changes(&mut wm, &platform, &[main_screen()]);
+            assert_eq!(wm.state().all_window_ids().count(), 6);
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            assert_desk(&wm);
+        }
+        let area = portrait_screen().work_area;
+        assert!(area.contains_rect(&platform.rect_of(Hwnd(5)).unwrap()));
+        assert!(record(&wm.hidden).contains(Hwnd(7)));
+    }
+
+    #[test]
+    fn screens_that_sleep_and_wake_one_by_one_keep_their_windows() {
+        let (mut wm, platform) = full_desk();
+        for (last, first) in [
+            (main_screen(), portrait_screen()),
+            (main_screen(), main_screen()),
+            (portrait_screen(), main_screen()),
+            (portrait_screen(), portrait_screen()),
+        ] {
+            desk_changes(&mut wm, &platform, &[last]);
+            desk_changes(&mut wm, &platform, &[]);
+            desk_changes(&mut wm, &platform, &[first]);
+            desk_changes(&mut wm, &platform, &[portrait_screen(), main_screen()]);
+            wm.handle_command(Command::FocusMonitor { index: 1 });
+            assert_desk(&wm);
+        }
+    }
+
+    #[test]
+    fn a_stand_in_screen_during_sleep_keeps_nothing() {
+        let stand_in = |name: &str| MonitorInfo {
+            id: MonitorId(9),
+            device_name: name.into(),
+            device_description: String::new(),
+            size: Rect::new(0, 0, 1024, 768),
+            work_area: Rect::new(0, 0, 1024, 768),
+            dpi: 96,
+            primary: true,
+        };
+        for name in ["WinDisc", r"\\.\DISPLAY1", r"\\.\DISPLAY2"] {
+            let (mut wm, platform) = full_desk();
+            desk_changes(&mut wm, &platform, &[stand_in(name)]);
+            assert_eq!(wm.state().all_window_ids().count(), 6);
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            wm.handle_command(Command::FocusMonitor { index: 0 });
+            assert_desk(&wm);
+        }
+    }
+
+    #[test]
+    fn the_screen_left_over_when_a_lid_closes_is_known_again() {
+        // Alone it is the first screen, under a new handle and maybe the name
+        // of the one that is gone.
+        for name in [r"\\.\DISPLAY1", r"\\.\DISPLAY5"] {
+            let (mut wm, platform) = full_desk();
+            let alone = |id| MonitorInfo {
+                id: MonitorId(id),
+                device_name: name.into(),
+                size: Rect::new(0, 0, 1080, 1920),
+                work_area: Rect::new(0, 0, 1080, 1920),
+                primary: true,
+                ..portrait_screen()
+            };
+            desk_changes(&mut wm, &platform, &[alone(2)]);
+            desk_changes(&mut wm, &platform, &[alone(7)]);
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            wm.handle_command(Command::FocusMonitor { index: 0 });
+            assert_desk(&wm);
+        }
+    }
+
+    #[test]
+    fn a_lost_screen_is_known_by_its_model_at_a_new_resolution_and_no_other_gets_its_windows() {
+        let smaller = MonitorInfo {
+            size: Rect::new(3840, 0, 4560, 1280),
+            work_area: Rect::new(3840, 0, 4560, 1280),
+            ..portrait_screen()
+        };
+        let other = MonitorInfo {
+            device_description: "Another model".into(),
+            ..smaller.clone()
+        };
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        desk_changes(&mut wm, &platform, &[main_screen(), other.clone()]);
+        assert!(stacks_on(&wm, &other, 0).is_empty());
+        assert_eq!(wm.state().all_window_ids().count(), 6);
+
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        desk_changes(&mut wm, &platform, &[main_screen(), smaller.clone()]);
+        let stacks = stacks_on(&wm, &smaller, 0);
+        assert_eq!(stacks, [vec![Hwnd(3), Hwnd(4)], vec![Hwnd(5)]]);
+    }
+
+    #[test]
+    fn a_returning_screen_leaves_what_the_user_moved_or_closed() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        wm.focus_hwnd(Hwnd(5));
+        wm.handle_command(Command::MoveToWorkspace { index: 3 });
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(4));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(4));
+        // Floated by hand here, it stays afloat there.
+        floats_by_hand(&mut wm, 3);
+
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert_eq!(stacks_on(&wm, &main_screen(), 3), [vec![Hwnd(5)]]);
+        assert!(stacks_on(&wm, &portrait_screen(), 0).is_empty());
+        let mut floats = floats_on(&wm, &portrait_screen());
+        floats.sort_unstable();
+        assert_eq!(floats, [Hwnd(3), Hwnd(6)]);
+        assert!(!wm.state().is_managed(WindowId(4)));
+    }
+
+    #[test]
+    fn a_window_minimized_while_its_screen_was_away_goes_back_to_its_workspace() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        alters(&platform, 7, |w| w.minimized = true);
+        sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+        assert!(!wm.state().is_managed(WindowId(7)));
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        alters(&platform, 7, |w| {
+            w.minimized = false;
+            w.monitor = Some(MonitorId(1));
+        });
+        sends(&mut wm, WindowEventKind::MinimizeEnd, 7);
+        assert_eq!(wm.state().locate_window(WindowId(7)), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_returning_screen_has_the_layout_it_had_until_the_file_is_read_again() {
+        for reload in [false, true] {
+            let (mut wm, platform) = full_desk();
+            let entry = r#"{ "workspaces": [ {"name":"1","layout":"BSP"} ] }"#;
+            wm.visual_config =
+                serde_json::from_str(&format!(r#"{{ "monitors": [ {entry}, {entry} ] }}"#))
+                    .unwrap();
+            wm.handle_command(Command::FocusMonitor { index: 1 });
+            wm.handle_command(Command::ChangeLayout {
+                layout: mochi_client::Layout::Columns,
+            });
+            desk_changes(&mut wm, &platform, &[main_screen()]);
+            let wanted = if reload {
+                let config = wm.visual_config.clone();
+                wm.load_config().expect("a missing file is not an error");
+                wm.visual_config = config;
+                mochi_core::layout::Layout::Bsp
+            } else {
+                mochi_core::layout::Layout::Columns
+            };
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            assert_eq!(wm.state().workspace(1, 0).unwrap().layout, wanted);
+            assert_eq!(stacks_on(&wm, &portrait_screen(), 0).len(), 2);
+        }
+    }
+
     #[test]
     fn a_renegotiation_that_renames_the_displays_leaves_the_workspaces_on_their_panels() {
         let (mut wm, platform) = manager_on(
