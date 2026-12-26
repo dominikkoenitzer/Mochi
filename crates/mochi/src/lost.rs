@@ -24,8 +24,11 @@ pub enum Onto {
 /// A screen that went away, as it was then.
 #[derive(Debug)]
 pub struct LostScreen {
+    /// Names it among the lost ones.
     pub key: u64,
+    /// The screen, with its workspaces and windows.
     pub screen: Monitor,
+    /// Where its windows went.
     pub onto: Onto,
     /// The configuration was read again while the screen was gone.
     pub stale: bool,
@@ -38,6 +41,7 @@ pub enum Origin {
     Ring(usize),
     /// One that was lost, by its index.
     Lost(usize),
+    /// One never seen before.
     New,
 }
 
