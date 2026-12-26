@@ -26,7 +26,6 @@ pub mod events;
 pub mod folder_watch;
 pub mod ipc;
 pub mod logging;
-pub mod lost;
 pub mod platform;
 pub mod recover;
 pub mod safety;
