@@ -775,6 +775,24 @@ impl Workspace {
         idx
     }
 
+    /// Puts newer facts about a window it holds in place of the old ones.
+    /// Answers whether it holds that window.
+    pub fn refresh_window(&mut self, window: &Window) -> bool {
+        let mut found = false;
+        let slots = self
+            .containers
+            .iter_mut()
+            .chain(self.monocle_container.as_mut())
+            .filter_map(|container| container.window_mut(window.id))
+            .chain(self.maximized_window.as_mut())
+            .chain(self.floating_windows.iter_mut());
+        for slot in slots.filter(|slot| slot.id == window.id) {
+            slot.clone_from(window);
+            found = true;
+        }
+        found
+    }
+
     /// Appends everything another workspace holds to this one.
     ///
     /// Containers keep their order and their stacks, floating windows stay
@@ -1241,6 +1259,28 @@ mod tests {
     use super::*;
 
     const WORK_AREA: Rect = Rect::new(0, 0, 1920, 1080);
+
+    #[test]
+    fn refreshing_a_window_leaves_every_window_where_it_is() {
+        let mut ws = Workspace::new();
+        for id in 1..=3 {
+            ws.add_window(Window::new(id));
+        }
+        ws.float_window(WindowId(2));
+        let renamed = |id: isize| Window {
+            title: format!("{id} now"),
+            ..Window::new(id)
+        };
+
+        for id in 1..=3 {
+            assert!(ws.refresh_window(&renamed(id)));
+        }
+        assert!(!ws.refresh_window(&renamed(4)));
+
+        assert_eq!(ws.containers().len(), 2);
+        assert_eq!(ws.floating_windows().len(), 1);
+        assert!(ws.all_windows().all(|w| w.title.ends_with(" now")));
+    }
 
     fn workspace_with(count: usize) -> Workspace {
         let mut ws = Workspace::new();
