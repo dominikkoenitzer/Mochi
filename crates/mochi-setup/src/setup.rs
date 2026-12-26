@@ -150,6 +150,7 @@ fn install(options: Options, layout: &Layout) -> i32 {
         false,
     ));
     note(register_autostart(layout));
+    note(repoint_watchdog(layout));
     for shortcut in layout.shortcuts() {
         note(win::create_shortcut(
             &shortcut,
@@ -218,7 +219,7 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
         return fail(options, "Mochi is in use", plan::MOCHIC_IN_USE);
     }
     // Before anything is touched, so that a refusal leaves Mochi as it was.
-    let left_hidden = match give_windows_back(layout) {
+    let mut left_hidden = match give_windows_back(layout) {
         Ok(closing) => closing,
         Err(message) => return fail(options, "Mochi is not removed", &message),
     };
@@ -232,15 +233,30 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     // The lock keeps the watchdog from bringing Mochi back while it stops. The
     // login start and the watchdog go after that, so that an uninstall that
     // gives up leaves both.
-    let Ok(lock) = hold_install_lock(&installed(layout).bin) else {
-        return fail(
-            options,
-            "A Mochi install is running",
-            "Let it finish, then uninstall Mochi again.",
-        );
+    const LET_IT_FINISH: &str = "Let it finish, then uninstall Mochi again.";
+    let Ok(mut lock) = hold_install_lock(&installed(layout).bin) else {
+        return fail(options, "A Mochi install is running", LET_IT_FINISH);
     };
     let ran = win::mochi_running();
-    let stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
+    let mut stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
+    // One that hung and was ended by hand gave no window back. Mochi does not
+    // start while the lock is held.
+    if ran && stopped.is_ok() {
+        drop(lock);
+        left_hidden = match give_windows_back(layout) {
+            Ok(closing) => closing,
+            Err(message) => {
+                let message = start_again(ran, layout, message);
+                return fail(options, "Mochi is not removed", &message);
+            }
+        };
+        let Ok(again) = hold_install_lock(&installed(layout).bin) else {
+            let message = start_again(ran, layout, LET_IT_FINISH.into());
+            return fail(options, "A Mochi install is running", &message);
+        };
+        lock = again;
+        stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
+    }
     if let Err(message) = stopped {
         drop(lock);
         let message = start_again(ran, layout, message);
@@ -629,14 +645,38 @@ fn unregister_autostart() -> Result<(), String> {
     Ok(())
 }
 
-/// The task scripts\autostart.ps1 -Watchdog registers. Left behind, it would
-/// try to start a deleted mochic every five minutes.
+/// Whether scripts\autostart.ps1 -Watchdog registered its task.
+fn has_watchdog(schtasks: &Path) -> bool {
+    matches!(
+        win::run_hidden(schtasks, &["/query", "/tn", plan::WATCHDOG_TASK]),
+        Ok((0, _))
+    )
+}
+
+/// The task names a mochic by its path, and the one in another folder may just
+/// have been removed.
+fn repoint_watchdog(layout: &Layout) -> Result<(), String> {
+    let system = win::system32();
+    if !has_watchdog(&system.join("schtasks.exe")) {
+        return Ok(());
+    }
+    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let script = plan::repoint_watchdog(&layout.mochic());
+    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+    if matches!(win::run_hidden(&powershell, &args), Ok((0, _))) {
+        return Ok(());
+    }
+    Err(format!(
+        "The task {} could not be changed, so it may not start Mochi again after a crash.",
+        plan::WATCHDOG_TASK
+    ))
+}
+
+/// Left behind, the task would try to start a deleted mochic every five
+/// minutes.
 fn remove_watchdog() {
     let schtasks = win::system32().join("schtasks.exe");
-    if matches!(
-        win::run_hidden(&schtasks, &["/query", "/tn", plan::WATCHDOG_TASK]),
-        Ok((0, _))
-    ) {
+    if has_watchdog(&schtasks) {
         let _ = win::run_hidden(&schtasks, &["/delete", "/tn", plan::WATCHDOG_TASK, "/f"]);
     }
 }

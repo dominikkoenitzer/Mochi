@@ -262,6 +262,12 @@ gave it (a captionless window in monocle with no padding). It stays in the
 model, but its monitor is left alone: no retile moves anything there, and no
 border or fading is drawn on it. The other monitors carry on as usual.
 
+A tile that goes fullscreen on another monitor belongs to that monitor while it
+lasts: switching workspaces there takes it along, and its own monitor closes the
+gap. When it leaves fullscreen it goes back to its old tile, or to the workspace
+in view there if you switched in the meantime. While it is away it counts as a
+floating window, so the commands that move a tile leave it alone.
+
 The monitor comes back a quarter of a second after the window leaves
 fullscreen, is minimized or closed, or after a display change, and only that
 monitor is retiled. Pausing and game mode do not change any of this, so leaving
@@ -402,8 +408,8 @@ command that moves the keyboard, a workspace switch among them, does not. It is 
 same way a hidden workspace is, and written into the same record, so `mochic
 stop`, `mochic restore-windows` and the next start after a crash all give it
 back. After a restart it is an ordinary tiled window until the next toggle
-takes it again; no second copy is started. When the window is closed the next
-toggle starts `command` again. Its border has the `floating` colour.
+takes it again; no second copy is started. When the window is closed, to
+the tray as well, the next toggle starts `command` again. Its border has the `floating` colour.
 
 `scratchpad-claim <name>` makes the focused window the scratchpad's, which is
 the way to use one without a `command`. `scratchpad-release <name>` gives the

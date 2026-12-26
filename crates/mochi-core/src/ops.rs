@@ -9,13 +9,97 @@
 //! mode hotkey really does stop the window manager dead.
 
 use crate::error::{Error, Result};
-use crate::geometry::{Axis, Direction};
+use crate::geometry::{Axis, Direction, Rect};
 use crate::layout::{Layout, MinSize, Sizing};
 use crate::model::{
     Changes, Container, CycleDirection, MoveBehaviour, State, Window, WindowContainerBehaviour,
     WindowId, Workspace,
 };
 use crate::rules::RuleDecision;
+
+/// Where a tile stood on its workspace, for the way back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePlace {
+    workspace: usize,
+    /// The windows of every container then, its own among them.
+    row: Vec<Vec<WindowId>>,
+    sizes: Vec<Option<Rect>>,
+}
+
+impl TilePlace {
+    fn on(source: &Workspace, workspace: usize) -> Self {
+        Self {
+            workspace,
+            row: rows_of(source),
+            sizes: (0..source.containers().len())
+                .map(|idx| source.resize_dimension(idx))
+                .collect(),
+        }
+    }
+
+    /// Whether the workspace still is as it was, but for the tiles that left.
+    fn still_fits(&self, source: &Workspace) -> bool {
+        let left: Vec<Vec<WindowId>> = self
+            .row
+            .iter()
+            .map(|stack| {
+                let here = |id: &WindowId| source.container_idx_for_window(*id).is_some();
+                stack.iter().copied().filter(here).collect::<Vec<_>>()
+            })
+            .filter(|stack| !stack.is_empty())
+            .collect();
+        left == rows_of(source)
+    }
+
+    /// Puts the window back between the neighbours it had. Numbers would not
+    /// do: another tile may have left or come since.
+    fn put_back(&self, destination: &mut Workspace, window: Window) {
+        let id = window.id;
+        let own = self.row.iter().position(|stack| stack.contains(&id));
+        let own = own.unwrap_or(self.row.len());
+        let find = |stack: &Vec<WindowId>, destination: &Workspace| {
+            stack
+                .iter()
+                .find_map(|other| destination.container_idx_for_window(*other))
+        };
+        let (before, rest) = self.row.split_at(own);
+        let stack = rest
+            .first()
+            .and_then(|own| Some((own, find(own, destination)?)));
+        if let Some((own, idx)) = stack
+            && let Some(container) = destination.containers_mut().get_mut(idx)
+        {
+            let in_front = own.iter().take_while(|other| **other != id);
+            let at = in_front
+                .filter_map(|other| container.idx_for(*other))
+                .max()
+                .map_or(0, |last| last + 1);
+            container.insert_window(at, window);
+        } else {
+            let at = before
+                .iter()
+                .rev()
+                .find_map(|stack| find(stack, destination))
+                .map(|idx| idx + 1)
+                .or_else(|| rest.iter().find_map(|stack| find(stack, destination)))
+                .unwrap_or_default();
+            destination.insert_window(at, window);
+        }
+        if rows_of(destination) == self.row {
+            for (idx, size) in self.sizes.iter().enumerate() {
+                destination.set_resize_dimension(idx, *size);
+            }
+        }
+    }
+}
+
+fn rows_of(workspace: &Workspace) -> Vec<Vec<WindowId>> {
+    workspace
+        .containers()
+        .iter()
+        .map(|container| container.window_ids().collect())
+        .collect()
+}
 
 impl State {
     // -- internal helpers ---------------------------------------------------
@@ -365,11 +449,34 @@ impl State {
         let (monitor, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
         let before = self.visible_window_ids();
         self.monitors_mut().focus(monitor);
+        let mut called_back = false;
         if let Some(target) = self.monitors_mut().get_mut(monitor) {
+            called_back = target.focused_workspace_idx() != workspace;
             target.focus_workspace(workspace);
         }
-        self.workspace_mut(monitor, workspace)?.focus_window(id);
-        let mut changes = Changes::none().focus(id);
+        let target = self.workspace_mut(monitor, workspace)?;
+        target.focus_window(id);
+        // Under a maximize or a monocle it would have the keyboard and stay
+        // hidden, so whatever covers it ends, as for a window that opens.
+        let mut released = None;
+        let covered = !target.visible_window_ids().contains(&id);
+        if covered {
+            if target.is_maximized() {
+                released = target.maximized_window().map(|w| w.id);
+                target.toggle_maximize();
+            } else if target.is_monocle() {
+                target.toggle_monocle();
+            }
+            target.focus_window(id);
+        }
+        // Its tiles are from when it was last in view, maybe on another screen.
+        let mut changes = if called_back || covered {
+            self.retiled(monitor, workspace)
+        } else {
+            Changes::none()
+        };
+        changes.restore.extend(released);
+        changes.merge(Changes::none().focus(id));
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
     }
@@ -654,6 +761,12 @@ impl State {
     #[must_use]
     pub fn is_tiled_by_hand(&self, id: WindowId) -> bool {
         self.floats_by_hand.get(&id) == Some(&false)
+    }
+
+    /// Whether the user floated this window by hand.
+    #[must_use]
+    pub fn is_floated_by_hand(&self, id: WindowId) -> bool {
+        self.floats_by_hand.get(&id) == Some(&true)
     }
 
     /// Drops what the user chose for a window that is gone: its handle can be
@@ -1566,6 +1679,13 @@ impl State {
         let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
             return Ok(false);
         };
+        self.float_on(to, target, window, focus)?;
+        Ok(true)
+    }
+
+    /// Adds a window to the floating ones of a workspace. Without `focus`
+    /// every focus stays where it was.
+    fn float_on(&mut self, to: usize, target: usize, window: Window, focus: bool) -> Result<()> {
         let destination = self.workspace_mut(to, target)?;
         if focus {
             destination.add_floating_window(window);
@@ -1576,7 +1696,128 @@ impl State {
         } else {
             destination.floating_windows_mut().push(window);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Files a tile that covers another monitor under the workspace in view
+    /// there. It floats, so the tiles there keep their places.
+    ///
+    /// Returns where it stood, for [`State::return_tile`], or `None` when it
+    /// had no tile. `away` are the places of tiles lent before: while nothing
+    /// else changed they know the row, and its sizes, from before any left.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn lend_tile<'a>(
+        &mut self,
+        id: WindowId,
+        to: usize,
+        focus: bool,
+        away: impl Iterator<Item = &'a TilePlace>,
+    ) -> Result<(Changes, Option<TilePlace>)> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        if self.is_paused || from == to {
+            return Ok((Changes::none(), None));
+        }
+        self.workspace(to, target)?;
+        let before = self.visible_window_ids();
+        let source = self.workspace_mut(from, workspace)?;
+        // Both modes take it out of its tile, and end with it.
+        let maximized = source.maximized_window().is_some_and(|w| w.id == id);
+        if maximized {
+            source.toggle_maximize();
+        } else if source.monocle_container().is_some_and(|c| c.contains(id)) {
+            source.toggle_monocle();
+        }
+        let place = source.container_idx_for_window(id).map(|_| {
+            let known = |place: &&TilePlace| {
+                place.workspace == workspace
+                    && place.row.iter().flatten().any(|other| *other == id)
+                    && place.still_fits(source)
+            };
+            away.filter(known)
+                .max_by_key(|place| place.row.iter().flatten().count())
+                .cloned()
+                .unwrap_or_else(|| TilePlace::on(source, workspace))
+        });
+        let Some(window) = source.remove_window(id) else {
+            return Ok((Changes::none(), None));
+        };
+        self.float_on(to, target, window, focus)?;
+        let mut changes = self.retiled(from, workspace);
+        if maximized {
+            changes.restore.push(id);
+        }
+        self.visibility_delta(&before, &mut changes);
+        Ok((changes, place))
+    }
+
+    /// Makes a window a tile of the workspace in view on a monitor: in its old
+    /// place when that is known and in view, at the end otherwise.
+    ///
+    /// With `focus` it has the keyboard, so a monocle or a maximize there ends
+    /// rather than hiding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn return_tile(
+        &mut self,
+        id: WindowId,
+        to: usize,
+        place: Option<&TilePlace>,
+        focus: bool,
+    ) -> Result<Changes> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        if self.is_paused {
+            return Ok(Changes::none());
+        }
+        self.workspace(to, target)?;
+        let before = self.visible_window_ids();
+        let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
+            return Ok(Changes::none());
+        };
+        let destination = self.workspace_mut(to, target)?;
+        let mut released = None;
+        if focus {
+            if destination.is_maximized() {
+                released = destination.maximized_window().map(|w| w.id);
+                destination.toggle_maximize();
+            } else if destination.is_monocle() {
+                destination.toggle_monocle();
+            }
+        }
+        let focused = destination.focused_window_id();
+        match place.filter(|place| place.workspace == target) {
+            Some(place) => place.put_back(destination, window),
+            None => {
+                destination.add_window(window);
+            }
+        }
+        if focus {
+            destination.focus_window(id);
+            self.monitors_mut().focus(to);
+        } else if let Some(focused) = focused {
+            destination.focus_window(focused);
+        }
+        self.refresh(from, workspace);
+        let mut changes = self.retiled(to, target).retile(from, workspace);
+        changes.restore.extend(released);
+        self.visibility_delta(&before, &mut changes);
+        Ok(changes)
     }
 
     /// Drops a tiled window at a point on the virtual desktop.
@@ -3835,5 +4076,106 @@ mod tests {
         state.is_paused = true;
         assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
         assert_eq!(state.locate_window(WindowId(1)), Some((0, 0)));
+    }
+
+    /// Lends a window to the other screen, does `meanwhile`, takes it back.
+    fn row_after(state: &mut State, id: isize, meanwhile: impl FnOnce(&mut State)) -> Vec<isize> {
+        let none = std::iter::empty();
+        let (_, place) = state.lend_tile(WindowId(id), 1, false, none).unwrap();
+        meanwhile(state);
+        state
+            .return_tile(WindowId(id), 0, place.as_ref(), false)
+            .unwrap();
+        let row = rows_of(state.workspace(0, 0).unwrap());
+        row.into_iter().flatten().map(|id| id.0).collect()
+    }
+
+    #[test]
+    fn a_tile_goes_back_beside_the_neighbours_it_had() {
+        let mut state = with_windows(3);
+        assert_eq!(row_after(&mut state, 3, |_| ()), [1, 2, 3]);
+        // A tile that came to the front of the row does not come between.
+        let front = |state: &mut State| {
+            let workspace = state.workspace_mut(0, 0).unwrap();
+            workspace.insert_window(0, Window::new(9));
+        };
+        assert_eq!(row_after(&mut state, 1, front), [9, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_size_from_before_is_not_put_on_another_row() {
+        let mut state = with_windows(3);
+        let sized = Some(Rect::new(0, 0, 100, 0));
+        let workspace = state.workspace_mut(0, 0).unwrap();
+        workspace.set_resize_dimension(1, sized);
+        row_after(&mut state, 1, |state| {
+            state.remove_window(WindowId(3)).unwrap();
+            let workspace = state.workspace_mut(0, 0).unwrap();
+            workspace.clear_resize_dimensions();
+        });
+        let workspace = state.workspace(0, 0).unwrap();
+        assert_eq!(workspace.resize_dimension(1), None);
+    }
+
+    #[test]
+    fn a_row_that_changed_since_another_tile_left_is_read_anew() {
+        let mut state = with_windows(3);
+        let none = std::iter::empty();
+        let (_, first) = state.lend_tile(WindowId(1), 1, false, none).unwrap();
+        // The two that stayed change places: 3, 2.
+        let workspace = state.workspace_mut(0, 0).unwrap();
+        let moved = workspace.remove_window(WindowId(3)).unwrap();
+        workspace.insert_window(0, moved);
+        let (_, second) = state
+            .lend_tile(WindowId(2), 1, false, first.iter())
+            .unwrap();
+        state
+            .return_tile(WindowId(2), 0, second.as_ref(), false)
+            .unwrap();
+        let row = rows_of(state.workspace(0, 0).unwrap());
+        assert_eq!(row, [[WindowId(3)], [WindowId(2)]]);
+    }
+
+    #[test]
+    fn focusing_a_window_under_a_maximize_releases_it() {
+        let mut state = with_windows(3);
+        state.toggle_maximize().unwrap();
+        let changes = state.focus_window(WindowId(1)).unwrap();
+        assert!(!state.workspace(0, 0).unwrap().is_maximized());
+        assert_eq!(changes.restore, vec![WindowId(3)], "{changes:?}");
+        assert!(changes.show.contains(&WindowId(1)), "{changes:?}");
+        assert!(!changes.retiled.is_empty(), "{changes:?}");
+        assert_eq!(focused(&state), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn focusing_a_window_under_a_monocle_ends_it() {
+        let mut state = with_windows(3);
+        state.toggle_monocle().unwrap();
+        let changes = state.focus_window(WindowId(1)).unwrap();
+        assert!(!state.workspace(0, 0).unwrap().is_monocle());
+        assert!(changes.show.contains(&WindowId(1)), "{changes:?}");
+        assert!(changes.restore.is_empty(), "{changes:?}");
+        assert_eq!(focused(&state), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn focusing_a_window_in_view_leaves_a_maximize_and_a_monocle_alone() {
+        for maximize in [true, false] {
+            let mut state = with_windows(2);
+            state.toggle_float().unwrap();
+            state.focus_window(WindowId(1)).unwrap();
+            if maximize {
+                state.toggle_maximize().unwrap();
+            } else {
+                state.toggle_monocle().unwrap();
+            }
+            for id in [2, 1] {
+                let changes = state.focus_window(WindowId(id)).unwrap();
+                assert!(changes.retiled.is_empty(), "{changes:?}");
+            }
+            let workspace = state.workspace(0, 0).unwrap();
+            assert!(workspace.is_maximized() || workspace.is_monocle());
+        }
     }
 }
