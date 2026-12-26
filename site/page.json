@@ -164,13 +164,13 @@
     "code": "{\n  \"mcpServers\": {\n    \"mochi\": {\n      \"command\": \"C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\Programs\\\\Mochi\\\\bin\\\\mochic.exe\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
   },
   "new": {
-    "version": "0.1.34",
+    "version": "0.1.35",
     "items": [
-      "Starting Mochi leaves the keyboard in the window you are typing in, and a dialog keeps it when a tile opens or closes beside it.",
-      "A window you float or tile by hand stays that way until you close it, toggle it again or restart Mochi.",
-      "A window that opens maximized is tiled like any other.",
-      "A floating window moved to another screen no longer vanishes when you switch workspaces.",
-      "The Start menu has an entry Stop Mochi, and Pause and <kbd>Alt+Shift+E</kbd> work without a hotkey file too."
+      "A game or video that goes fullscreen on another screen stays there, and its tile returns to its old place when it is over.",
+      "A fullscreen game is left alone when it changes the resolution, during a pause and while windows are moving.",
+      "A tile that was away comes back between the neighbours it had, or to its place in the stack.",
+      "A window that ends up on a screen that is no longer there is brought back into view.",
+      "A window that takes the keyboard behind a maximized one is shown, and a scratchpad closed to the tray opens again."
     ]
   },
   "requirements": [
