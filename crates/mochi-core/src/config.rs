@@ -546,11 +546,11 @@ pub struct Config {
     /// [`MIN_TILE_SIZE`](crate::layout::MIN_TILE_SIZE), which is what every
     /// layout used before this key existed.
     ///
-    /// The layouts take one minimum per cut, not one per axis, so the floor
-    /// that binds on both axes is the larger of this and
-    /// `minimum_window_height`. A value too large for the screen is not an
-    /// error: the layouts scale a minimum that cannot fit back down, so the
-    /// tiles still cover the area exactly.
+    /// Every cut a layout makes divides one axis and takes the floor of that
+    /// axis, so this binds widths and `minimum_window_height` binds heights.
+    /// A value too large for the screen is not an error: the layouts scale a
+    /// minimum that cannot fit back down, so the tiles still cover the area
+    /// exactly.
     pub minimum_window_width: Option<i32>,
     /// The height below which a tile is not allowed to shrink. The
     /// counterpart of `minimum_window_width`, in the same units.

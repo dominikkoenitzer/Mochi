@@ -242,7 +242,7 @@
       "default": null
     },
     "minimum_window_width": {
-      "description": "The width below which a tile is not allowed to shrink.\n\nIn logical pixels, the same units as `default_workspace_padding` and\nscaled the same way: the number in the file is the value at 100\npercent, and it is multiplied by the scale factor of the monitor the\nworkspace lands on, so a floor of `300` is 450 physical pixels on a\ndisplay at 150 percent. Defaults to\n[`MIN_TILE_SIZE`](crate::layout::MIN_TILE_SIZE), which is what every\nlayout used before this key existed.\n\nThe layouts take one minimum per cut, not one per axis, so the floor\nthat binds on both axes is the larger of this and\n`minimum_window_height`. A value too large for the screen is not an\nerror: the layouts scale a minimum that cannot fit back down, so the\ntiles still cover the area exactly.",
+      "description": "The width below which a tile is not allowed to shrink.\n\nIn logical pixels, the same units as `default_workspace_padding` and\nscaled the same way: the number in the file is the value at 100\npercent, and it is multiplied by the scale factor of the monitor the\nworkspace lands on, so a floor of `300` is 450 physical pixels on a\ndisplay at 150 percent. Defaults to\n[`MIN_TILE_SIZE`](crate::layout::MIN_TILE_SIZE), which is what every\nlayout used before this key existed.\n\nEvery cut a layout makes divides one axis and takes the floor of that\naxis, so this binds widths and `minimum_window_height` binds heights.\nA value too large for the screen is not an error: the layouts scale a\nminimum that cannot fit back down, so the tiles still cover the area\nexactly.",
       "type": [
         "integer",
         "null"

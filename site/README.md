@@ -17,7 +17,8 @@ It names no author and does not link to this repository.
   `jakarta-OFL.txt` is its licence.
 - `og.png` is the 1200x630 card a chat app shows when someone shares the page. It is a picture of
   the page's own hero: rebuild it when the hero screenshot changes.
-- `vercel.json` holds the download addresses, each a temporary redirect:
+- `vercel.json` sends `/` and `/index.html` on to https://portfolio-izanagi.vercel.app/projects/mochi
+  with a permanent redirect, and holds the download addresses, each a temporary redirect:
   - `/install.ps1`
   - `/latest`
   - `/download/windows`

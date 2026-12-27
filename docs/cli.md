@@ -133,7 +133,7 @@ A scratchpad is a window kept out of the layout and shown with one command. The
 | `why` | `--json` | Explain what Mochi makes of the window in front and what to do about it: whether it is being tiled and where, or the reason it is being left alone and the command that would change that. The one thing to run when a window is not tiling and it is not obvious why. `--json` prints the document the paragraph is made of. |
 | `doctor` | `--json` | Check the daemon's picture of the desktop against the real one. Each finding names a window and says what is wrong the way you would see it on screen, for example a tile reserved for a window that is not there. `--json` prints the raw findings document. |
 | `query` | target, `--json` | Print one value. Targets: `focused-monitor-index`, `focused-workspace-index`, `focused-container-index`, `focused-window-index` (the index inside the focused container), `focused-workspace-name`, `monitor-count`, `window-count`, `paused`, `dry-run`, `config-path`, `version`. `--json` prints the value in a document with the target and the `mochic` version. |
-| `subscribe` | name | Create a pipe of that name, register it, and print every event to stdout as one JSON line until Ctrl-C. The one command to watch what the daemon is doing. When what reads it stops reading, as `head -n 1` does after its line, it ends with exit code 0 at the next event. |
+| `subscribe` | name | Create a pipe of that name, register it, and print every event to stdout as one JSON line until Ctrl-C, or until the daemon stops. The one command to watch what the daemon is doing. When what reads it stops reading, as `head -n 1` does after its line, it ends with exit code 0 at the next event. |
 | `subscribe-pipe` | name | Send every event to a named pipe the subscriber created itself, for a bar or a service that owns its own pipe. |
 | `unsubscribe-pipe` | name | Stop sending events to that pipe. |
 | `mcp` | none | Run an MCP server on stdin and stdout, for an AI assistant. The client starts it with the full path to `mochic.exe` and the argument `mcp`. No tool can stop Mochi, close a window or write a file. [mcp.md](mcp.md) lists every tool. |
@@ -212,11 +212,12 @@ in `mochi.json`. [configuration.md](configuration.md) lists all ten.
 | `--no-hotkeys` | Bind no keys at all, for a desktop that drives Mochi from something else. Conflicts with `--hotkeys`. |
 | `--dry-run` | Read everything, move nothing: every write becomes a log line. The only safe way to run Mochi next to another window manager. |
 | `--manage-class CLASS` | Manage only windows of that class, even when they are tool windows, and leave every other window alone. May be repeated. This is the switch `crates/mochi-testbed` needs; see its README. |
+| `--simulate-monitors PATH` | Take the monitors from this JSON file instead of from Windows, for a test that needs more displays than the machine has. |
 
 ## Exit codes
 
 | Code | When |
 |---|---|
 | `0` | The daemon accepted the command. |
-| `1` | The daemon answered with an error, or was not reachable. The message goes to stderr. |
+| `1` | The daemon answered with an error, or was not reachable. The message goes to stderr, or with `--json` an error document goes to stdout. |
 | `2` | The command line itself was wrong: an unknown command, a missing argument, a value outside the list. This one comes from the argument parser before anything is sent, so the message is a usage hint rather than an answer from the daemon. With `--json` on the line, the hint comes out as an error document with the code `usage`. |

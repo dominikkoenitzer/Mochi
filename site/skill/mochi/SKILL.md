@@ -193,7 +193,7 @@ Replace `you` with the user's folder name. JSON needs every backslash doubled.
 
 The action tools answer with a JSON object that holds `"ok": true` and `sent`, the list of commands sent to Mochi. The read-only tools carry the MCP read-only hint.
 
-Given a `window`, `move_window_to_workspace`, `toggle_float` and `toggle_monocle` first focus it the way `focus_window` does, which shows its workspace, and then act on it. A tool that fails after it has sent commands ends its message with `(already sent: ...)`, so you know what changed. Read the state again after every change.
+Given a `window`, `move_window_to_workspace`, `toggle_float` and `toggle_monocle` first focus it the way `focus_window` does, which shows its workspace, and then act on it. `move_window_to_workspace` then switches the view back, so the screen stays as it was, unless `follow` is true. A tool that fails after it has sent commands ends its message with `(already sent: ...)`, so you know what changed. Read the state again after every change.
 
 ## Configure
 

@@ -1,6 +1,6 @@
 # mochic commands
 
-`mochic` sends one command to the running Mochi daemon over the named pipe `\\.\pipe\mochi` and prints the answer. Four subcommands never touch the pipe and work without a daemon: `start`, `quickstart`, `check` and `schema`. Every other subcommand needs a running daemon and otherwise fails with exit code 1 and the message ``mochi is not running. Start it with `mochic start`.`` (with `--json`, an error document with the code `daemon_not_running`). `mcp` also starts without a daemon; its tools that need one answer with an error until Mochi runs.
+`mochic` sends one command to the running Mochi daemon over the named pipe `\\.\pipe\mochi` and prints the answer. Four subcommands work without a daemon: `start`, `quickstart`, `check` and `schema`. Every other subcommand needs a running daemon and otherwise fails with exit code 1 and the message ``mochi is not running. Start it with `mochic start`.`` (with `--json`, an error document with the code `daemon_not_running`). `mcp` also starts without a daemon; its tools that need one answer with an error until Mochi runs.
 
 ## Basics
 

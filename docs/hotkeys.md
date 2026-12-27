@@ -1,9 +1,9 @@
 # Hotkeys
 
 Mochi binds keys itself. There is no second program to install, start or keep
-alive, and a bound key does not spawn anything: the press is matched inside the
-daemon and turned straight into the command, so it acts on the frame it was
-pressed.
+alive, and a key bound to a Mochi command does not spawn anything: the press is
+matched inside the daemon and turned straight into the command, so it acts on
+the frame it was pressed.
 
 The file lives at `%USERPROFILE%\.config\mochi\hotkeys` and is reloaded the
 moment it is saved. Each line is a key, a colon and a `mochic` command without
@@ -114,8 +114,9 @@ with any spacing. The modifiers are `alt`, `ctrl` (`control`), `shift` and `win`
 (`super`, `meta`).
 
 Right of the colon: a Mochi command, or a command line for the shell. A line is
-a Mochi command when its first word is one `mochic` knows; everything else is
-handed to the shell. `mochic` may be written in front of a command and changes
+a Mochi command when its first word is one `mochic` knows and the whole line
+parses as that command; everything else is handed to the shell, so `start wt`
+stays a shell line. `mochic` may be written in front of a command and changes
 nothing, so a file written for a separate hotkey daemon works unchanged:
 
 ```
