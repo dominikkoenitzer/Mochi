@@ -9,13 +9,23 @@
 //! mode hotkey really does stop the window manager dead.
 
 use crate::error::{Error, Result};
-use crate::geometry::{Axis, Direction};
+use crate::geometry::{Axis, Direction, Rect};
 use crate::layout::{Layout, MinSize, Sizing};
 use crate::model::{
     Changes, Container, CycleDirection, MoveBehaviour, State, Window, WindowContainerBehaviour,
     WindowId, Workspace,
 };
 use crate::rules::RuleDecision;
+
+/// Where a tile stood on its workspace, for the way back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePlace {
+    workspace: usize,
+    container: usize,
+    /// Another window of its stack.
+    beside: Option<WindowId>,
+    sizes: Vec<Option<Rect>>,
+}
 
 impl State {
     // -- internal helpers ---------------------------------------------------
@@ -1566,6 +1576,13 @@ impl State {
         let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
             return Ok(false);
         };
+        self.float_on(to, target, window, focus)?;
+        Ok(true)
+    }
+
+    /// Adds a window to the floating ones of a workspace. Without `focus`
+    /// every focus stays where it was.
+    fn float_on(&mut self, to: usize, target: usize, window: Window, focus: bool) -> Result<()> {
         let destination = self.workspace_mut(to, target)?;
         if focus {
             destination.add_floating_window(window);
@@ -1576,7 +1593,144 @@ impl State {
         } else {
             destination.floating_windows_mut().push(window);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Files a tile that covers another monitor under the workspace in view
+    /// there. It floats, so the tiles there keep their places.
+    ///
+    /// Returns where it stood, for [`State::return_tile`], or `None` when it
+    /// had no tile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn lend_tile(
+        &mut self,
+        id: WindowId,
+        to: usize,
+        focus: bool,
+    ) -> Result<(Changes, Option<TilePlace>)> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        if self.is_paused || from == to {
+            return Ok((Changes::none(), None));
+        }
+        self.workspace(to, target)?;
+        let before = self.visible_window_ids();
+        let source = self.workspace_mut(from, workspace)?;
+        // Both modes take it out of its tile, and end with it.
+        let maximized = source.maximized_window().is_some_and(|w| w.id == id);
+        if maximized {
+            source.toggle_maximize();
+        } else if source.monocle_container().is_some_and(|c| c.contains(id)) {
+            source.toggle_monocle();
+        }
+        let place = source
+            .container_idx_for_window(id)
+            .map(|container| TilePlace {
+                workspace,
+                container,
+                beside: source
+                    .containers()
+                    .get(container)
+                    .and_then(|c| c.window_ids().find(|other| *other != id)),
+                sizes: (0..source.containers().len())
+                    .map(|idx| source.resize_dimension(idx))
+                    .collect(),
+            });
+        let Some(window) = source.remove_window(id) else {
+            return Ok((Changes::none(), None));
+        };
+        self.float_on(to, target, window, focus)?;
+        let mut changes = self.retiled(from, workspace);
+        if maximized {
+            changes.restore.push(id);
+        }
+        self.visibility_delta(&before, &mut changes);
+        Ok((changes, place))
+    }
+
+    /// Makes a window a tile of the workspace in view on a monitor: in its old
+    /// place when that is known and in view, at the end otherwise.
+    ///
+    /// With `focus` it has the keyboard, so a monocle or a maximize there ends
+    /// rather than hiding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window is not managed or the monitor does not
+    /// exist.
+    pub fn return_tile(
+        &mut self,
+        id: WindowId,
+        to: usize,
+        place: Option<&TilePlace>,
+        focus: bool,
+    ) -> Result<Changes> {
+        let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
+        let target = self
+            .monitors()
+            .get(to)
+            .ok_or(Error::MonitorNotFound(to))?
+            .focused_workspace_idx();
+        if self.is_paused {
+            return Ok(Changes::none());
+        }
+        self.workspace(to, target)?;
+        let before = self.visible_window_ids();
+        let Some(window) = self.workspace_mut(from, workspace)?.remove_window(id) else {
+            return Ok(Changes::none());
+        };
+        let destination = self.workspace_mut(to, target)?;
+        let mut released = None;
+        if focus {
+            if destination.is_maximized() {
+                released = destination.maximized_window().map(|w| w.id);
+                destination.toggle_maximize();
+            } else if destination.is_monocle() {
+                destination.toggle_monocle();
+            }
+        }
+        let focused = destination.focused_window_id();
+        match place.filter(|place| place.workspace == target) {
+            Some(place) => {
+                let stack = place
+                    .beside
+                    .and_then(|other| destination.container_idx_for_window(other));
+                if let Some(stack) = stack.and_then(|idx| destination.containers_mut().get_mut(idx))
+                {
+                    stack.add_window(window);
+                } else {
+                    let at = place.container.min(destination.containers().len());
+                    destination.insert_window(at, window);
+                }
+                if destination.containers().len() == place.sizes.len() {
+                    for (idx, size) in place.sizes.iter().enumerate() {
+                        destination.set_resize_dimension(idx, *size);
+                    }
+                }
+            }
+            None => {
+                destination.add_window(window);
+            }
+        }
+        if focus {
+            destination.focus_window(id);
+            self.monitors_mut().focus(to);
+        } else if let Some(focused) = focused {
+            destination.focus_window(focused);
+        }
+        self.refresh(from, workspace);
+        let mut changes = self.retiled(to, target).retile(from, workspace);
+        changes.restore.extend(released);
+        self.visibility_delta(&before, &mut changes);
+        Ok(changes)
     }
 
     /// Drops a tiled window at a point on the virtual desktop.

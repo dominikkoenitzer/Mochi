@@ -39,6 +39,7 @@ use mochi_client::{
 };
 use mochi_core::config::{AnimationConfig, Colour, Config};
 use mochi_core::model::{HidingBehaviour, Monitor, Window, WindowId, WorkspaceRef};
+use mochi_core::ops::TilePlace;
 use mochi_core::rules::{
     ApplicationIdentifier, MatchingRule, MatchingStrategy, RuleDecision, WindowInfo as RuleInfo,
 };
@@ -236,6 +237,15 @@ fn same_panel(previous: &[Monitor], info: &MonitorInfo) -> Option<usize> {
                 .position(|m| !m.device.is_empty() && m.device == info.device_name)
         })
         .or_else(|| previous.iter().position(|m| m.id == info.id.0))
+}
+
+/// Where a tile that is fullscreen on another screen belongs.
+#[derive(Debug)]
+struct Home {
+    monitor: isize,
+    /// Finds the screen again when a display change gave it a new handle.
+    device: String,
+    place: TilePlace,
 }
 
 /// Whether the loop keeps going.
@@ -707,6 +717,9 @@ pub struct WindowManager {
     /// window is destroyed, so a game that is minimized and restored is still
     /// floated when it comes back.
     floats_for_life: HashSet<Hwnd>,
+    /// The tiles that are fullscreen on another screen than their own, and
+    /// where each goes back to. Kept while such a window is minimized.
+    homes: HashMap<Hwnd, Home>,
     /// Set while the user moves the focus: a command from a key or from
     /// `mochic`, the mouse with focus follows mouse, or a scratchpad they
     /// started. Mochi's own focus moves wait while a fullscreen window or one
@@ -888,6 +901,7 @@ impl WindowManager {
             fullscreen: BTreeMap::new(),
             appeared: HashMap::new(),
             floats_for_life: HashSet::new(),
+            homes: HashMap::new(),
             asked_by_user: false,
             adopting: false,
             asked: None,
@@ -2032,6 +2046,10 @@ impl WindowManager {
         }
         // Before the removal, so the retile it triggers places the monitor.
         self.release_fullscreen(hwnd, why);
+        // Only a minimized one comes back to finish what it was doing.
+        if !self.platform.window_info(hwnd).is_ok_and(|w| w.minimized) {
+            self.homes.remove(&hwnd);
+        }
         let Some(window) = self.core.window(id).cloned() else {
             return;
         };
@@ -3279,14 +3297,17 @@ impl WindowManager {
             return None;
         }
         let shape = self.platform.window_shape(hwnd)?;
+        let id = window_id(hwnd);
+        // Over several screens at once it stays with the one it belongs to.
+        let own = self.core.locate_window(id).map(|(monitor, _)| monitor);
         let (monitor, size) = self
             .core
             .monitors()
             .iter()
             .enumerate()
-            .find(|(_, m)| crate::platform::is_fullscreen(shape, m.size, None))
+            .filter(|(_, m)| crate::platform::is_fullscreen(shape, m.size, None))
+            .max_by_key(|(index, _)| (Some(*index) == own, std::cmp::Reverse(*index)))
             .map(|(index, m)| (index, m.size))?;
-        let id = window_id(hwnd);
         let window = self.core.window(id)?;
         if self.core.rules.keeps_fullscreen_tiled(&window.info()) {
             return None;
@@ -3319,6 +3340,7 @@ impl WindowManager {
                 self.defer_monitor_retile(monitor);
             }
         }
+        self.settle_tiles();
     }
 
     /// Whether a fullscreen window holds this monitor right now.
@@ -3381,6 +3403,7 @@ impl WindowManager {
         let now = self.fullscreen_monitor(hwnd);
         let before = self.fullscreen.get(&hwnd).copied();
         if now == before {
+            self.settle_tile(hwnd);
             return now.is_some();
         }
         match now {
@@ -3397,7 +3420,127 @@ impl WindowManager {
             }
             None => self.release_fullscreen(hwnd, "left fullscreen"),
         }
+        self.settle_tile(hwnd);
         now.is_some()
+    }
+
+    /// Files a window under the screen it covers, and gives one that was a tile
+    /// its tile back once it covers none.
+    ///
+    /// Left with its own screen, it was hidden by a switch there and stayed
+    /// through one on the screen it covers.
+    fn settle_tile(&mut self, hwnd: Hwnd) {
+        let covers = self.fullscreen.get(&hwnd).copied();
+        let away = self.homes.contains_key(&hwnd);
+        if (covers.is_none() && !away)
+            || self.core.is_paused
+            || self.we_hid(hwnd)
+            || self.scratchpad_holding(hwnd).is_some()
+        {
+            return;
+        }
+        let id = window_id(hwnd);
+        let Some((at, _)) = self.core.locate_window(id) else {
+            return;
+        };
+        let Some(screen) = covers.filter(|screen| self.home_of(hwnd) != Some(*screen)) else {
+            self.bring_home(hwnd, at);
+            return;
+        };
+        let before = self.focus();
+        let changes = if at == screen {
+            // Minimized and restored, it was taken in as a tile of this screen.
+            if !away || self.is_floating(id) || self.core.is_tiled_by_hand(id) {
+                return;
+            }
+            self.core.float_window(id)
+        } else {
+            let home = self
+                .core
+                .monitors()
+                .get(at)
+                .map(|m| (m.id, m.device.clone()));
+            let in_front = self.platform.foreground_window() == Some(hwnd);
+            self.core
+                .lend_tile(id, screen, in_front)
+                .map(|(changes, place)| {
+                    if !away && let (Some((monitor, device)), Some(place)) = (home, place) {
+                        self.homes.insert(
+                            hwnd,
+                            Home {
+                                monitor,
+                                device,
+                                place,
+                            },
+                        );
+                    }
+                    changes
+                })
+        };
+        match changes {
+            Ok(changes) => {
+                tracing::info!(%hwnd, screen, "filing a fullscreen window under the screen it covers");
+                self.apply_and_retile_later(changes);
+                self.announce(before);
+            }
+            Err(e) => tracing::debug!(%hwnd, error = %e, "could not file a fullscreen window"),
+        }
+    }
+
+    /// The screen a tile that is away goes back to, while it is there.
+    fn home_of(&self, hwnd: Hwnd) -> Option<usize> {
+        let home = self.homes.get(&hwnd)?;
+        self.core.monitor_idx_for_id(home.monitor).or_else(|| {
+            self.core
+                .monitors()
+                .iter()
+                .position(|m| !m.device.is_empty() && m.device == home.device)
+        })
+    }
+
+    /// Gives a window its tile back, or one where it is when its screen is gone.
+    fn bring_home(&mut self, hwnd: Hwnd, at: usize) {
+        let to = self.home_of(hwnd);
+        let Some(home) = self.homes.remove(&hwnd) else {
+            return;
+        };
+        let in_front = self.platform.foreground_window() == Some(hwnd);
+        let before = self.focus();
+        let place = to.map(|_| &home.place);
+        match self
+            .core
+            .return_tile(window_id(hwnd), to.unwrap_or(at), place, in_front)
+        {
+            Ok(changes) => {
+                tracing::info!(%hwnd, "a tile is back from its fullscreen on another screen");
+                self.apply_and_retile_later(changes);
+                self.announce(before);
+            }
+            Err(e) => tracing::debug!(%hwnd, error = %e, "could not bring a tile back"),
+        }
+    }
+
+    /// Applies the changes and lays out a beat later: the window is still
+    /// changing its size, and it can have moved because a screen went that
+    /// Mochi has not heard of yet.
+    fn apply_and_retile_later(&mut self, mut changes: Changes) {
+        for target in std::mem::take(&mut changes.retiled) {
+            self.defer_monitor_retile(target.monitor);
+        }
+        self.apply_changes(changes);
+    }
+
+    /// Settles what went fullscreen or left it during a pause.
+    fn settle_tiles(&mut self) {
+        let windows: BTreeSet<Hwnd> = self
+            .fullscreen
+            .keys()
+            .chain(self.homes.keys())
+            .copied()
+            .collect();
+        for hwnd in windows {
+            self.settle_tile(hwnd);
+        }
     }
 
     /// Whether the window appeared less than [`DISPLAY_SETTLE`] ago.
@@ -3786,6 +3929,8 @@ impl WindowManager {
         // One that refused to leave its maximize is only followed in front.
         self.follow_arrivals();
         self.announce(before);
+        // One that was hidden when it changed screens could not follow then.
+        self.settle_tile(hwnd);
     }
 
     /// The user let go of a title bar or a resize grip.
@@ -4328,6 +4473,7 @@ impl WindowManager {
                     // restored across it, was never managed again and sat
                     // untiled over the layout for the rest of the session.
                     self.adopt_newly_eligible();
+                    self.settle_tiles();
                     // A display change during the pause rehomes windows onto
                     // workspaces nobody is looking at, and the hide it sends
                     // is dropped while paused. The retile only ever shows.
@@ -15545,5 +15691,375 @@ alt + j : focus down
             wm.hide_window(Hwnd(1));
             assert_eq!(platform.shows.lock().unwrap().clone(), [], "{behaviour:?}");
         }
+    }
+
+    // --- a tile that goes fullscreen on another screen -------------------
+
+    /// Window 1, a tile on the main screen, covers the portrait one.
+    fn plays_on_the_other_screen(wm: &mut WindowManager, platform: &FakePlatform) {
+        change(platform, 1, |w| w.monitor = Some(MonitorId(2)));
+        goes_fullscreen(platform, Hwnd(1), portrait_screen().size);
+        sends(wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(wm.fullscreen.get(&Hwnd(1)), Some(&1));
+    }
+
+    /// Runs every retile that is still owed.
+    fn settle_retiles(wm: &mut WindowManager) {
+        while let Ok(event) = wm.rx.recv_timeout(SLOW_APPLICATION_SETTLE * 2) {
+            wm.on_event(event);
+        }
+    }
+
+    fn placed_last(platform: &FakePlatform, hwnd: isize) -> Rect {
+        platform.rect_of(Hwnd(hwnd)).unwrap()
+    }
+
+    #[test]
+    fn a_tile_that_goes_fullscreen_on_another_screen_belongs_to_it() {
+        let (mut wm, platform) = two_screens();
+        let half = placed_last(&platform, 2);
+        plays_on_the_other_screen(&mut wm, &platform);
+        settle_retiles(&mut wm);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert!(
+            placed_last(&platform, 2).width() > half.width(),
+            "the tile left behind is filled"
+        );
+
+        // A switch on the first screen leaves the game, one on its own hides it.
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(!wm.we_hid(Hwnd(1)) && wm.we_hid(Hwnd(2)));
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(1)));
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        assert!(!wm.we_hid(Hwnd(1)));
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_goes_back_to_its_old_screen_when_its_fullscreen_ends() {
+        let (mut wm, platform) = two_screens();
+        let tiles = |platform: &FakePlatform| [1, 2, 3].map(|w| placed_last(platform, w));
+        let before = tiles(&platform);
+        plays_on_the_other_screen(&mut wm, &platform);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        assert_eq!(tiles(&platform), before);
+        assert!(!wm.is_floating(WindowId(1)));
+        assert!(wm.homes.is_empty());
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_out_of_a_stack_goes_back_into_it() {
+        let (mut wm, platform) = two_screens();
+        wm.handle_command(Command::StackAll);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(wm.we_hid(Hwnd(2)));
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert!(!wm.we_hid(Hwnd(2)), "the next one of the stack shows");
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(wm.core.workspace(0, 0).unwrap().containers().len(), 1);
+        assert!(wm.we_hid(Hwnd(2)) && !wm.we_hid(Hwnd(1)));
+    }
+
+    #[test]
+    fn a_tile_whose_old_workspace_was_left_goes_to_the_one_in_view_there() {
+        let (mut wm, platform) = two_screens();
+        plays_on_the_other_screen(&mut wm, &platform);
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 1)));
+        assert!(!wm.we_hid(Hwnd(1)));
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_that_went_fullscreen_elsewhere_during_a_pause_follows_after_it() {
+        let (mut wm, platform) = two_screens();
+        wm.handle_command(Command::TogglePause);
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert_eq!(screen_of(&wm, 1), Some(0));
+        wm.handle_command(Command::TogglePause);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+
+        wm.handle_command(Command::TogglePause);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        wm.handle_command(Command::TogglePause);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_tile_minimized_out_of_its_fullscreen_elsewhere_still_goes_back() {
+        let (mut wm, platform) = two_screens();
+        plays_on_the_other_screen(&mut wm, &platform);
+        change(&platform, 1, |w| w.minimized = true);
+        wm.unmanage(Hwnd(1), "minimized");
+        assert_eq!(screen_of(&wm, 1), None);
+        change(&platform, 1, |w| w.minimized = false);
+        let back = platform.window_info(Hwnd(1)).unwrap();
+        wm.manage(&back);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert!(
+            wm.is_floating(WindowId(1)),
+            "the tiles there keep their places"
+        );
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(screen_of(&wm, 1), Some(0));
+    }
+
+    #[test]
+    fn a_tile_whose_old_screen_is_gone_becomes_a_tile_where_it_is() {
+        for gone in [false, true] {
+            let (mut wm, platform) = two_screens();
+            plays_on_the_other_screen(&mut wm, &platform);
+            // The other screen stays, and the old one goes or gets a new handle.
+            let renewed = MonitorInfo {
+                id: MonitorId(7),
+                ..main_screen()
+            };
+            platform.set_monitors(if gone {
+                vec![portrait_screen()]
+            } else {
+                vec![renewed, portrait_screen()]
+            });
+            wm.on_monitor_event(MonitorEventKind::DisplayChange);
+            give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+            settle_retiles(&mut wm);
+            assert_eq!(screen_of(&wm, 1), Some(0), "gone: {gone}");
+            assert!(!wm.is_floating(WindowId(1)), "gone: {gone}");
+            assert_the_screen_agrees(&wm);
+        }
+    }
+
+    #[test]
+    fn a_tile_that_goes_fullscreen_on_its_own_screen_keeps_its_tile() {
+        let (mut wm, platform) = two_screens();
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        assert!(!wm.is_floating(WindowId(1)) && wm.homes.is_empty());
+    }
+
+    #[test]
+    fn a_tile_that_goes_back_behind_a_monocle_leaves_the_keyboard_in_view() {
+        let (mut wm, platform) = two_screens();
+        plays_on_the_other_screen(&mut wm, &platform);
+        sends(&mut wm, WindowEventKind::Foreground, 2);
+        wm.handle_command(Command::ToggleMonocle);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(screen_of(&wm, 1), Some(0));
+        assert!(!wm.we_hid(Hwnd(1)), "the window in front is hidden");
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_goes_back_to_the_size_the_user_gave_it() {
+        let (mut wm, platform) = two_screens();
+        wm.handle_command(Command::ResizeAxis {
+            axis: mochi_client::Axis::Horizontal,
+            sizing: mochi_client::Sizing::Increase,
+        });
+        let tiles = |platform: &FakePlatform| [1, 2].map(|w| placed_last(platform, w));
+        let before = tiles(&platform);
+        assert_ne!(before[0].width(), before[1].width());
+        plays_on_the_other_screen(&mut wm, &platform);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(tiles(&platform), before);
+    }
+
+    #[test]
+    fn a_tile_that_plays_elsewhere_behind_the_user_leaves_the_focus() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![
+                window(2, "Editor"),
+                window(1, "Player"),
+                window_on_portrait(3, "Portrait"),
+            ],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(2),
+        );
+        platform.focused.lock().unwrap().clear();
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert_eq!(wm.core.focused_window_id(), Some(WindowId(2)));
+        wm.handle_command(Command::ToggleMonocle);
+        platform.focused.lock().unwrap().clear();
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        assert_eq!(wm.core.focused_window_id(), Some(WindowId(2)));
+        assert!(wm.we_hid(Hwnd(1)), "the monocle of the user stays");
+        assert_eq!(platform.focused.lock().unwrap().clone(), []);
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_maximized_tile_that_plays_elsewhere_goes_back_to_its_tile() {
+        let (mut wm, platform) = two_screens();
+        wm.handle_command(Command::ToggleMaximize);
+        assert!(wm.we_hid(Hwnd(2)));
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert!(!wm.we_hid(Hwnd(2)));
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(
+            wm.core
+                .workspace(0, 0)
+                .unwrap()
+                .container_idx_for_window(WindowId(1)),
+            Some(0)
+        );
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_goes_home_when_it_goes_on_fullscreen_there() {
+        let (mut wm, platform) = two_screens();
+        plays_on_the_other_screen(&mut wm, &platform);
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(1)));
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        assert!(!wm.is_floating(WindowId(1)) && wm.homes.is_empty());
+        assert_eq!(wm.fullscreen.get(&Hwnd(1)), Some(&0));
+    }
+
+    #[test]
+    fn a_tile_that_comes_back_behind_the_user_takes_no_focus_there() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![
+                window(2, "Editor"),
+                window(1, "Player"),
+                window(4, "Notes"),
+                window_on_portrait(3, "Portrait"),
+            ],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(2),
+        );
+        plays_on_the_other_screen(&mut wm, &platform);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        assert_eq!(wm.core.focused_window_id(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn a_tile_whose_borrowed_screen_goes_is_home_again() {
+        let (mut wm, platform) = two_screens();
+        plays_on_the_other_screen(&mut wm, &platform);
+        // Windows moves it to the screen that stays, still fullscreen.
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(1)));
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        platform.set_monitors(vec![main_screen()]);
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        assert!(!wm.is_floating(WindowId(1)) && wm.homes.is_empty());
+        assert_eq!(wm.fullscreen.get(&Hwnd(1)), Some(&0));
+    }
+
+    #[test]
+    fn a_floating_game_moved_by_a_display_change_belongs_to_the_screen_it_covers() {
+        let game = WindowInfo {
+            class: "GameWindow".into(),
+            ..window(1, "Game")
+        };
+        let (mut wm, platform) = manager_on(
+            vec![game, window(2, "Editor")],
+            vec![main_screen(), portrait_screen()],
+        );
+        wm.handle_command(Command::ToggleFloat);
+        assert!(wm.is_floating(WindowId(1)));
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(2)));
+        goes_fullscreen(&platform, Hwnd(1), portrait_screen().size);
+        // No move is reported for it, only that the displays changed.
+        wm.follow_fullscreen(Hwnd(1));
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert!(wm.is_floating(WindowId(1)) && wm.homes.is_empty());
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_game_moved_off_a_screen_that_went_lays_nothing_out_there() {
+        // Windows moves the game first and says that the displays changed after.
+        let (mut wm, platform) = manager_on(
+            vec![
+                window_on_portrait(1, "Game"),
+                window_on_portrait(2, "Chat"),
+                window(3, "Editor"),
+            ],
+            vec![main_screen(), portrait_screen()],
+        );
+        platform.clear_history();
+        platform.set_monitors(vec![main_screen()]);
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(1)));
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        assert_eq!(
+            platform.rect_of(Hwnd(2)),
+            None,
+            "placed on the screen that is gone"
+        );
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        settle_retiles(&mut wm);
+        assert_eq!(platform.rect_of(Hwnd(2)), None, "placed behind the game");
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_hidden_game_that_changed_screens_follows_once_it_is_in_front() {
+        let (mut wm, platform) = two_screens();
+        wm.handle_command(Command::FocusMonitor { index: 0 });
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(1)));
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert!(wm.we_hid(Hwnd(1)), "it is not brought up");
+        assert_eq!(wm.core.locate_window(WindowId(1)), Some((0, 0)));
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        assert!(!wm.we_hid(Hwnd(1)));
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_tile_that_plays_elsewhere_behind_the_user_follows_after_a_pause_too() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![
+                window(2, "Editor"),
+                window(1, "Player"),
+                window_on_portrait(3, "Portrait"),
+            ],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(2),
+        );
+        wm.handle_command(Command::TogglePause);
+        plays_on_the_other_screen(&mut wm, &platform);
+        wm.handle_command(Command::TogglePause);
+        assert_eq!(screen_of(&wm, 1), Some(1));
+        assert_eq!(wm.core.focused_window_id(), Some(WindowId(2)));
+        assert_the_screen_agrees(&wm);
+    }
+
+    #[test]
+    fn a_window_over_both_screens_stays_with_its_own() {
+        let (mut wm, platform) = two_screens();
+        for (window, own) in [(1, 0), (3, 1)] {
+            goes_fullscreen(&platform, Hwnd(window), Rect::new(0, 0, 4920, 2160));
+            for _ in 0..2 {
+                sends(&mut wm, WindowEventKind::LocationChange, window);
+                assert_eq!(wm.core.locate_window(WindowId(window)), Some((own, 0)));
+                assert_eq!(wm.fullscreen.get(&Hwnd(window)), Some(&own));
+            }
+        }
+        assert!(wm.homes.is_empty());
     }
 }

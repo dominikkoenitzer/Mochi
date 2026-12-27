@@ -262,6 +262,11 @@ gave it (a captionless window in monocle with no padding). It stays in the
 model, but its monitor is left alone: no retile moves anything there, and no
 border or fading is drawn on it. The other monitors carry on as usual.
 
+A tile that goes fullscreen on another monitor belongs to that monitor while it
+lasts: switching workspaces there takes it along, and its own monitor closes the
+gap. When it leaves fullscreen it goes back to its old tile, or to the workspace
+in view there if you switched in the meantime.
+
 The monitor comes back a quarter of a second after the window leaves
 fullscreen, is minimized or closed, or after a display change, and only that
 monitor is retiled. Pausing and game mode do not change any of this, so leaving
