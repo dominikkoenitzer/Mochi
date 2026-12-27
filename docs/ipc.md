@@ -99,8 +99,9 @@ argument of a `change-layout` command is kebab-case. A subscriber that compares
 against `"bsp"` never matches.
 
 `window` is null on a `focus-change` for a window that had already gone by the
-time the event was read, and `name` is null on a `workspace-change` for a
-workspace that was never named.
+time the event was read. `name` on a `workspace-change` is the workspace's own
+name, or for a workspace that was never named its index counted from 1, as in
+`"3"` for workspace 2 above.
 
 ## Errors on the wire
 
@@ -263,7 +264,8 @@ What can be null:
 | Field | Null when |
 |---|---|
 | `app_config_path` | the configuration names no `app_specific_configuration_path` |
-| `focused_workspace`, `focused_window` | nothing is focused, which is the case before the first window appears |
+| `focused_workspace` | there is no monitor |
+| `focused_window` | nothing is focused, which is the case before the first window appears |
 | `foreground_window` | Windows reports no foreground window, during a switch or while the lock screen is up |
 | `monitors[].last_focused_workspace` | only one workspace has been focused since the daemon started, so `focus-last-workspace` has nowhere to go |
 | `workspaces[].focused_window`, `containers[].focused_window` | that workspace or container is empty |

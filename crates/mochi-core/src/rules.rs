@@ -79,6 +79,7 @@ pub enum MatchingStrategy {
 
 /// One condition: look at `kind`, compare it with `id` using `matching_strategy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct IdWithIdentifier {
     /// Which piece of metadata to look at.
     pub kind: ApplicationIdentifier,
@@ -88,6 +89,8 @@ pub struct IdWithIdentifier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching_strategy: Option<MatchingStrategy>,
 }
+
+object_only!(IdWithIdentifier, ApplicationRules, LegacyApplicationEntry);
 
 impl IdWithIdentifier {
     /// A new condition.
@@ -116,7 +119,7 @@ impl IdWithIdentifier {
     /// `StartsWith`, `EndsWith`, `Contains` and `Regex`, so a single empty
     /// entry in `ignore_rules` would switch the whole window manager off.
     ///
-    /// `Exe` and `Path` are compared without regard to ASCII case, the way
+    /// `Exe` and `Path` are compared without regard to Unicode case, the way
     /// Windows compares file names, so `chat.exe` in a hand written rule
     /// finds the real `Chat.exe`. `Class` and `Title` stay byte exact.
     #[must_use]
@@ -204,7 +207,7 @@ impl IdWithIdentifier {
                     pattern: self.id.clone(),
                     message: regex::Regex::new(&pattern)
                         .err()
-                        .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
+                        .map_or_else(|| "unknown".to_string(), |e| complaint(&e.to_string())),
                 });
             }
         }
@@ -300,6 +303,12 @@ impl MatchingRule {
             .iter()
             .try_for_each(IdWithIdentifier::validate)
     }
+}
+
+/// The last line of the regex library's error, which is the complaint: the lines above it draw the pattern again.
+fn complaint(text: &str) -> String {
+    let last = text.trim_end().rsplit('\n').next().unwrap_or(text);
+    last.strip_prefix("error: ").unwrap_or(last).to_string()
 }
 
 /// The metadata of one window, borrowed for the length of a rule check.
@@ -617,6 +626,7 @@ impl RuleSets {
 /// `applications.json` shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct ApplicationRules {
     /// Goes into [`RuleSets::ignore_rules`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -649,6 +659,7 @@ pub struct ApplicationRules {
 
 /// One entry of the older `applications.json`, which was an array.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct LegacyApplicationEntry {
     /// The application's display name. Not used for matching.
     #[serde(default)]
@@ -821,6 +832,17 @@ pub fn load_app_specific_configuration_reporting_unknown_keys(
     // A byte order mark in front, as a Windows editor saves it, is not JSON.
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::json(json, &e))?;
+    // A file of neither shape is wrong as a whole, so its error names where the file starts.
+    let one_shape = value.is_object()
+        || value
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(serde_json::Value::is_object));
+    if !one_shape && let Err(error) = AppSpecificConfiguration::deserialize(&value) {
+        return Err(Error::wrong_document(
+            json,
+            &crate::error::json_words(&error),
+        ));
+    }
     let mut warnings = Vec::new();
     let value = match value {
         serde_json::Value::Object(mut map) => {
@@ -848,17 +870,125 @@ pub fn load_app_specific_configuration_reporting_unknown_keys(
     };
     // A file of either shape is read as that shape, so a wrong rule in it is named as itself.
     let parsed = match value {
-        serde_json::Value::Object(_) => {
-            AppSpecificConfiguration::Map(serde_json::from_value(value)?)
-        }
+        serde_json::Value::Object(_) => AppSpecificConfiguration::Map(
+            serde_json::from_value(value)
+                .map_err(|plain| placed::<PlacedApplications>(json, plain))?,
+        ),
         serde_json::Value::Array(ref entries)
             if entries.iter().any(serde_json::Value::is_object) =>
         {
-            AppSpecificConfiguration::Legacy(serde_json::from_value(value)?)
+            AppSpecificConfiguration::Legacy(
+                serde_json::from_value(value)
+                    .map_err(|plain| placed::<Vec<LegacyApplicationEntry>>(json, plain))?,
+            )
         }
         other => serde_json::from_value(other)?,
     };
     Ok((parsed.into_rule_sets(), warnings))
+}
+
+/// The mistake that refused a file, read again from its text: only that read knows the line.
+fn placed<'de, T: Deserialize<'de>>(json: &'de str, plain: serde_json::Error) -> Error {
+    match serde_json::from_str::<T>(json) {
+        Err(error) => Error::json(json, &error),
+        Ok(_) => plain.into(),
+    }
+}
+
+/// The current shape read from text for its mistakes alone, skipping what the loader skips.
+struct PlacedApplications;
+
+impl<'de> Deserialize<'de> for PlacedApplications {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Applications;
+
+        impl<'de> serde::de::Visitor<'de> for Applications {
+            type Value = PlacedApplications;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of applications")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PlacedApplications, A::Error> {
+                while let Some(app) = map.next_key::<String>()? {
+                    if app.starts_with('$') {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        map.next_value::<PlacedRules>()?;
+                    }
+                }
+                Ok(PlacedApplications)
+            }
+        }
+
+        deserializer.deserialize_map(Applications)
+    }
+}
+
+/// One application's value: its rule lists when it is an object, skipped when it is not.
+struct PlacedRules;
+
+impl<'de> Deserialize<'de> for PlacedRules {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Rules;
+
+        impl<'de> serde::de::Visitor<'de> for Rules {
+            type Value = PlacedRules;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<PlacedRules, A::Error> {
+                ApplicationRules::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|_| PlacedRules)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<PlacedRules, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PlacedRules)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_str<E>(self, _: &str) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+        }
+
+        deserializer.deserialize_any(Rules)
+    }
 }
 
 fn unknown_key_warning(app: &str, key: &str) -> String {
@@ -910,13 +1040,6 @@ fn regex_matches(pattern: &str, value: &str) -> bool {
     compile(pattern).is_some_and(|re| re.is_match(value))
 }
 
-/// `true` for the identifiers Windows itself compares case insensitively.
-///
-/// File names and paths are case insensitive on Windows, so a rule that writes
-/// `chat.exe` has to find `Chat.exe`. A window class and a window title
-/// are content rather than file names: a class is reported verbatim by the
-/// platform layer and community rule files spell it exactly, and a title is
-/// text the user matches deliberately, so both stay byte exact.
 /// True for the identifiers whose empty value means "could not be read".
 ///
 /// See [`crate::rules::MatchingRule::matches`]: the daemon fills these from the
@@ -929,6 +1052,13 @@ const fn unknowable_when_empty(kind: ApplicationIdentifier) -> bool {
     )
 }
 
+/// `true` for the identifiers Windows itself compares case insensitively.
+///
+/// File names and paths are case insensitive on Windows, so a rule that writes
+/// `chat.exe` has to find `Chat.exe`. A window class and a window title
+/// are content rather than file names: a class is reported verbatim by the
+/// platform layer and community rule files spell it exactly, and a title is
+/// text the user matches deliberately, so both stay byte exact.
 const fn folds_case(kind: ApplicationIdentifier) -> bool {
     matches!(
         kind,
@@ -939,7 +1069,15 @@ const fn folds_case(kind: ApplicationIdentifier) -> bool {
 /// Lower cases `value` when the comparison folds case, and borrows it otherwise.
 fn fold_case(value: &str, fold: bool) -> Cow<'_, str> {
     if fold {
-        Cow::Owned(value.to_lowercase())
+        // Per character, so a sigma lowers the same at the end of a word as inside it,
+        // and a final sigma as σ, as the case-insensitive regex treats it.
+        Cow::Owned(
+            value
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(|c| if c == 'ς' { 'σ' } else { c })
+                .collect(),
+        )
     } else {
         Cow::Borrowed(value)
     }
@@ -1015,6 +1153,12 @@ mod tests {
             MatchingStrategy::Legacy,
         );
         assert!(re.matches(&w));
+        let dots = IdWithIdentifier::new(
+            ApplicationIdentifier::Title,
+            "Picture.in.Picture",
+            MatchingStrategy::Legacy,
+        );
+        assert!(dots.matches(&w));
     }
 
     #[test]

@@ -1982,4 +1982,17 @@ mod tests {
             "the container that was inserted to the left shifted the restore spot"
         );
     }
+
+    #[test]
+    fn a_tile_added_while_a_floating_window_has_the_focus_takes_the_focus() {
+        let mut ws = Workspace::new();
+        ws.add_window(Window::new(1));
+        ws.add_floating_window(Window::new(2));
+        ws.insert_window(1, Window::new(3));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(3)));
+
+        ws.add_floating_window(Window::new(4));
+        ws.insert_container(0, Container::from_window(Window::new(5)));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(5)));
+    }
 }

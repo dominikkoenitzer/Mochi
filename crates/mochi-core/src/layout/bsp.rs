@@ -496,4 +496,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn an_overfull_cut_keeps_only_the_floor_of_the_branch_it_leaves_over() {
+        let floor = MinSize::square(100);
+        let mut mins = vec![floor; 4];
+        mins[0].width = 900;
+        mins[1].width = 400;
+        let rects = super::calculate(Rect::new(0, 0, 1000, 500), 4, &[], &mins, floor);
+        // The 700 left over the floors goes 800 to 200 by what each side asks over its floor.
+        assert_eq!(rects[0], Rect::new(0, 0, 660, 500));
+    }
 }

@@ -1,6 +1,6 @@
 # mochic commands
 
-`mochic` sends one command to the running Mochi daemon over the named pipe `\\.\pipe\mochi` and prints the answer. Four subcommands never touch the pipe and work without a daemon: `start`, `quickstart`, `check` and `schema`. Every other subcommand needs a running daemon and otherwise fails with exit code 1 and the message ``mochi is not running. Start it with `mochic start`.`` (with `--json`, an error document with the code `daemon_not_running`). `mcp` also starts without a daemon; its tools that need one answer with an error until Mochi runs.
+`mochic` sends one command to the running Mochi daemon over the named pipe `\\.\pipe\mochi` and prints the answer. Four subcommands work without a daemon: `start`, `quickstart`, `check` and `schema`. Every other subcommand needs a running daemon and otherwise fails with exit code 1 and the message ``mochi is not running. Start it with `mochic start`.`` (with `--json`, an error document with the code `daemon_not_running`). `mcp` also starts without a daemon; its tools that need one answer with an error until Mochi runs.
 
 ## Basics
 
@@ -30,7 +30,7 @@
 | `subscribe <name>` | One JSON object per line on stdout (status lines on stderr) |
 | `check [PATH]` | Text report; JSON with `--json`. The exit code is the result either way |
 | `mcp` | MCP protocol messages on stdout for an MCP client, until it leaves; its own messages on stderr |
-| `start` | Text line: `started <path> (pid N)` or `mochi is already running`; with `--dry-run`, the dry run's own output in the same terminal until it ends |
+| `start` | Text line: `started <path> (pid N)` or `mochi is already running`, after a `wrote <path>` line when the first start of a copy no installer set up writes the default hotkey file; with `--dry-run`, the dry run's own output in the same terminal until it ends |
 | `quickstart` | Text lines: `wrote <path>` or `<path> already exists, leaving it alone` |
 | every other command | Nothing on success; error text on stderr on failure |
 

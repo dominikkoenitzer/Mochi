@@ -23,7 +23,8 @@ are never renamed. New codes may be added, so treat a code you do not know like
 
 Every success document `mochic` builds itself has a top level `version` field
 with the version of `mochic`. The documents that come from the daemon (`state`,
-`doctor`, `why`, `hotkeys`) and the schema are printed as they are, without it.
+`doctor`, `why`, `hotkeys`) and the schema are printed as they are, without it,
+and so is the array `state --exe` or `--title` picks out of the state.
 The error document has no `version` either.
 
 ## Commands

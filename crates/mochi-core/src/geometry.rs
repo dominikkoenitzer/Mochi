@@ -134,6 +134,7 @@ impl std::str::FromStr for Direction {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
+#[serde(remote = "Self")]
 pub struct Offset {
     /// Pixels taken off the left edge.
     #[serde(default)]
@@ -148,6 +149,8 @@ pub struct Offset {
     #[serde(default)]
     pub bottom: i32,
 }
+
+object_only!(Offset, Rect);
 
 impl Offset {
     /// A new offset.
@@ -170,13 +173,16 @@ impl Offset {
     /// rectangle inverts, `width()` wraps in turn, and windows are positioned
     /// at nonsense coordinates somewhere off screen. Two offsets are applied in
     /// sequence here, so two individually sane values can reach the same place.
+    ///
+    /// Each edge also stops at `EDGE_LIMIT`. An edge left at the end of the
+    /// number range overflows the first width, height or cut taken from it.
     #[must_use]
     pub const fn apply(&self, area: Rect) -> Rect {
         Rect::new(
-            area.left.saturating_add(self.left),
-            area.top.saturating_add(self.top),
-            area.right.saturating_sub(self.right),
-            area.bottom.saturating_sub(self.bottom),
+            within_edge_limit(area.left.saturating_add(self.left)),
+            within_edge_limit(area.top.saturating_add(self.top)),
+            within_edge_limit(area.right.saturating_sub(self.right)),
+            within_edge_limit(area.bottom.saturating_sub(self.bottom)),
         )
     }
 
@@ -197,10 +203,26 @@ impl Offset {
     }
 }
 
+/// How far from the origin an offset may leave an edge of the work area.
+///
+/// No desktop reaches it, and sums of edges and sizes this far apart fit an `i32`.
+const EDGE_LIMIT: i32 = 1 << 24;
+
+const fn within_edge_limit(edge: i32) -> i32 {
+    if edge > EDGE_LIMIT {
+        EDGE_LIMIT
+    } else if edge < -EDGE_LIMIT {
+        -EDGE_LIMIT
+    } else {
+        edge
+    }
+}
+
 /// An axis-aligned rectangle in physical screen pixels.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
+#[serde(remote = "Self")]
 pub struct Rect {
     /// The inclusive left edge.
     pub left: i32,

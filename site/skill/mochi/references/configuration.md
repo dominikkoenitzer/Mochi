@@ -97,7 +97,7 @@ Every rule list takes the same object:
 | `id` | string to compare with | required |
 | `matching_strategy` | `Legacy`, `Equals`, `DoesNotEqual`, `StartsWith`, `DoesNotStartWith`, `EndsWith`, `DoesNotEndWith`, `Contains`, `DoesNotContain`, `Regex` | `Legacy` |
 
-`Exe` is the file name, `Path` the full path of the executable. `Legacy` treats `id` as a regular expression when it contains regex characters and as an exact match otherwise; write an explicit strategy. An entry may be a list of rule objects, and then all of them must match.
+`Exe` is the file name, `Path` the full path of the executable. `Legacy` compares `id` exactly, and when it contains regex characters also as a regular expression that has to match the whole value; write an explicit strategy. An entry may be a list of rule objects, and then all of them must match.
 
 ```json
 "ignore_rules": [
@@ -126,8 +126,8 @@ Each workspace:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | index | Name for `focus-named-workspace` and `mochic state`. |
-| `layout` | layout | `BSP` | Starting layout. |
+| `name` | string | index counted from 1 | Name for `focus-named-workspace` and `mochic state`. Only a name set here works with `focus-named-workspace`. |
+| `layout` | layout | `BSP`, `Rows` on a portrait screen | Starting layout. |
 | `workspace_padding` | integer | `default_workspace_padding` | Gap to the screen edge. |
 | `container_padding` | integer | `default_container_padding` | Gap between tiles. |
 | `layout_rules` | object | none | Window count to layout, for example `{ "1": "BSP", "3": "VerticalStack" }`. |

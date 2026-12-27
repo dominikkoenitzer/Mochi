@@ -208,6 +208,7 @@ pub enum BorderStyle {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct BorderColours {
     /// A focused window that is alone in its container.
     pub single: Option<Colour>,
@@ -226,6 +227,7 @@ pub struct BorderColours {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct AnimationConfig {
     /// Turns animation on.
     pub enabled: Option<bool>,
@@ -293,6 +295,7 @@ pub enum StackbarLabel {
 /// The look of one stackbar tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct StackbarTabs {
     /// Tab width in pixels.
     pub width: Option<i32>,
@@ -313,6 +316,7 @@ pub struct StackbarTabs {
 /// Types only for now; nothing in this crate draws anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct StackbarConfig {
     /// Bar height in pixels.
     pub height: Option<i32>,
@@ -327,6 +331,7 @@ pub struct StackbarConfig {
 /// One workspace, as configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct WorkspaceConfig {
     /// The workspace name, as reported by `mochic state`.
     pub name: Option<String>,
@@ -380,6 +385,7 @@ impl WorkspaceConfig {
 /// One monitor, as configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct MonitorConfig {
     /// The workspaces on this monitor, in order.
     pub workspaces: Vec<WorkspaceConfig>,
@@ -408,6 +414,7 @@ pub const MIN_SCRATCHPAD_FRACTION: f64 = 0.1;
 /// matches, and from then on it is shown centred on the focused monitor and
 /// taken off screen again by the same command. It never takes a tile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct ScratchpadConfig {
     /// The name `toggle-scratchpad`, `scratchpad-claim` and
     /// `scratchpad-release` are given. Case does not matter.
@@ -539,11 +546,11 @@ pub struct Config {
     /// [`MIN_TILE_SIZE`](crate::layout::MIN_TILE_SIZE), which is what every
     /// layout used before this key existed.
     ///
-    /// The layouts take one minimum per cut, not one per axis, so the floor
-    /// that binds on both axes is the larger of this and
-    /// `minimum_window_height`. A value too large for the screen is not an
-    /// error: the layouts scale a minimum that cannot fit back down, so the
-    /// tiles still cover the area exactly.
+    /// Every cut a layout makes divides one axis and takes the floor of that
+    /// axis, so this binds widths and `minimum_window_height` binds heights.
+    /// A value too large for the screen is not an error: the layouts scale a
+    /// minimum that cannot fit back down, so the tiles still cover the area
+    /// exactly.
     pub minimum_window_width: Option<i32>,
     /// The height below which a tile is not allowed to shrink. The
     /// counterpart of `minimum_window_width`, in the same units.
@@ -634,6 +641,16 @@ pub struct Config {
     pub display_index_preferences: Option<BTreeMap<usize, String>>,
 }
 
+object_only!(
+    BorderColours,
+    AnimationConfig,
+    StackbarTabs,
+    StackbarConfig,
+    WorkspaceConfig,
+    MonitorConfig,
+    ScratchpadConfig,
+);
+
 impl Config {
     /// Parses a configuration file.
     ///
@@ -658,17 +675,20 @@ impl Config {
         let shape: serde_json::Value =
             serde_json::from_str(json).map_err(|e| Error::json(json, &e))?;
         if !shape.is_object() {
-            return Err(Error::Json(format!(
-                "a configuration file has to be a JSON object, this one is {}",
-                match shape {
-                    serde_json::Value::Array(_) => "a list",
-                    serde_json::Value::String(_) => "a string",
-                    serde_json::Value::Number(_) => "a number",
-                    serde_json::Value::Bool(_) => "a boolean",
-                    serde_json::Value::Null => "null",
-                    serde_json::Value::Object(_) => unreachable!(),
-                }
-            )));
+            return Err(Error::wrong_document(
+                json,
+                &format!(
+                    "a configuration file has to be a JSON object, this one is {}",
+                    match shape {
+                        serde_json::Value::Array(_) => "a list",
+                        serde_json::Value::String(_) => "a string",
+                        serde_json::Value::Number(_) => "a number",
+                        serde_json::Value::Bool(_) => "a boolean",
+                        serde_json::Value::Null => "null",
+                        serde_json::Value::Object(_) => unreachable!(),
+                    }
+                ),
+            ));
         }
         serde_json::from_str(json).map_err(|e| Error::json(json, &e))
     }
@@ -2573,5 +2593,109 @@ mod tests {
         )
         .unwrap();
         assert!(empty_id.scratchpads.unwrap()[0].validate().is_err());
+    }
+
+    #[test]
+    fn a_display_preference_can_name_the_gdi_device() {
+        let config = Config::from_json(
+            r#"{
+                "display_index_preferences": { "0": "\\\\.\\DISPLAY2" },
+                "monitors": [
+                    { "workspaces": [{ "name": "main" }] },
+                    { "workspaces": [{ "name": "side" }] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY1"));
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY2"));
+
+        assert_eq!(config.monitor_assignments(&state), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_monitor_no_entry_configures_is_reported_to_the_caller() {
+        let config =
+            Config::from_json(r#"{ "monitors": [{ "workspaces": [{ "name": "main" }] }] }"#)
+                .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY2"));
+
+        assert!(config.apply_to_monitor(&mut state, 0));
+        assert!(!config.apply_to_monitor(&mut state, 1));
+    }
+
+    #[test]
+    fn the_float_override_and_the_per_monitor_keys_reach_the_state() {
+        let config = Config::from_json(
+            r#"{
+                "float_override": true,
+                "monitors": [{
+                    "window_based_work_area_offset_limit": 7,
+                    "work_area_offset": { "left": 0, "top": 30, "right": 0, "bottom": 0 },
+                    "workspaces": [{ "container_padding": 13, "float_override": true }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        config.apply_to(&mut state);
+        assert!(state.float_override);
+        let monitor = state.monitors().get(0).unwrap();
+        assert_eq!(monitor.window_based_work_area_offset_limit, 7);
+        let workspace = monitor.workspaces().get(0).unwrap();
+        assert_eq!(workspace.container_padding, Some(13));
+        assert!(workspace.float_override);
+
+        let mut plugged_in = State::new();
+        plugged_in.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        assert!(config.apply_to_monitor(&mut plugged_in, 0));
+        let monitor = plugged_in.monitors().get(0).unwrap();
+        assert_eq!(monitor.window_based_work_area_offset_limit, 7);
+        assert_eq!(monitor.work_area_offset.map(|offset| offset.top), Some(30));
+    }
+
+    #[test]
+    fn an_entry_without_workspaces_leaves_the_fallback_to_the_caller() {
+        let config = Config::from_json(r#"{ "monitors": [{}] }"#).unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        assert!(!config.apply_to_monitor(&mut state, 0));
+    }
+
+    #[test]
+    fn an_unpinned_entry_keeps_its_own_position_past_a_held_entry() {
+        let config = Config::from_json(
+            r#"{
+                "display_index_preferences": { "1": "Not Attached" },
+                "monitors": [{}, {}, {}]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY2"));
+        state.add_monitor(wide_4k(3, r"\\.\DISPLAY3"));
+        assert_eq!(
+            config.monitor_assignments(&state),
+            vec![Some(0), None, Some(2)]
+        );
+    }
+
+    #[test]
+    fn an_empty_display_preference_names_no_display() {
+        let config =
+            Config::from_json(r#"{ "display_index_preferences": { "0": "" }, "monitors": [{}] }"#)
+                .unwrap();
+        let mut state = State::new();
+        state.add_monitor(Monitor::new(
+            1,
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1040),
+        ));
+        assert_eq!(config.monitor_assignments(&state), vec![None]);
     }
 }

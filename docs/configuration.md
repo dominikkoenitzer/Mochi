@@ -10,8 +10,9 @@ Values in the file use `PascalCase` for enums
 (`"BSP"`, `"EaseOutQuad"`, `"Equals"`). Where the same value exists on the
 `mochic` command line it is kebab-case there (`bsp`, `ease-out-quad`,
 `equals`). Not every value exists on both sides: five of the ten matching
-strategies are file only, and `focus_follows_mouse` has a different shape
-altogether. Both are spelled out below.
+strategies and twenty-one of the thirty-one easing styles are file only, and
+`focus_follows_mouse` has a different shape altogether. All three are spelled
+out below.
 
 Write the current schema next to the config and point `$schema` at it:
 
@@ -432,7 +433,7 @@ Each entry of `workspaces`:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | index | Workspace name, shown by bars and `mochic state`. |
+| `name` | string | index counted from 1 | Workspace name, shown by bars and `mochic state`. |
 | `layout` | layout | `BSP`, `Rows` on a portrait screen | Layout this workspace starts with. |
 | `workspace_padding` | integer | `default_workspace_padding` | Gap to the screen edge. |
 | `container_padding` | integer | `default_container_padding` | Gap between containers. |
@@ -463,8 +464,9 @@ Every rule list takes the same object.
 
 Strategies: `Legacy`, `Equals`, `DoesNotEqual`, `StartsWith`, `DoesNotStartWith`,
 `EndsWith`, `DoesNotEndWith`, `Contains`, `DoesNotContain`, `Regex`.
-`Legacy` treats the id as a regular expression when it contains regex
-characters and as an exact comparison otherwise. Prefer an explicit strategy.
+`Legacy` compares the id exactly, and when it contains regex characters also
+as a regular expression that has to match the whole value, not a part of it.
+Prefer an explicit strategy.
 
 The four rule commands, `mochic float-rule`, `ignore-rule`, `manage-rule` and
 `workspace-rule`, take only five of them: `equals`, `contains`, `starts-with`,
@@ -510,6 +512,13 @@ gets its equal share again.
 
 `Linear`, `EaseInSine`, `EaseOutSine`, `EaseInOutSine`, `EaseInQuad`,
 `EaseOutQuad`, `EaseInOutQuad`, `EaseInCubic`, `EaseOutCubic`, `EaseInOutCubic`.
+These ten also work with `mochic animation-style`, in kebab-case.
+
+The file also takes `EaseInQuart`, `EaseOutQuart`, `EaseInOutQuart`,
+`EaseInQuint`, `EaseOutQuint`, `EaseInOutQuint`, `EaseInExpo`, `EaseOutExpo`,
+`EaseInOutExpo`, `EaseInCirc`, `EaseOutCirc`, `EaseInOutCirc`, `EaseInBack`,
+`EaseOutBack`, `EaseInOutBack`, `EaseInElastic`, `EaseOutElastic`,
+`EaseInOutElastic`, `EaseInBounce`, `EaseOutBounce` and `EaseInOutBounce`.
 
 ## Reloading
 

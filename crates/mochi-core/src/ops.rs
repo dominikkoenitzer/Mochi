@@ -2034,6 +2034,14 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_float_override_floats_what_opens_there() {
+        let mut state = state();
+        state.workspace_mut(0, 0).unwrap().float_override = true;
+        state.add_window(Window::new(1)).unwrap();
+        assert_eq!(state.workspace(0, 0).unwrap().floating_windows().len(), 1);
+    }
+
+    #[test]
     fn append_behaviour_stacks_new_windows() {
         let mut state = state();
         state.window_container_behaviour = WindowContainerBehaviour::Append;
@@ -2608,6 +2616,32 @@ mod tests {
 
         state.focus_named_workspace("code").unwrap();
         assert_eq!(state.focused_indices().unwrap(), (0, 3));
+    }
+
+    #[test]
+    fn a_named_workspace_on_the_other_screen_is_focused_there() {
+        let mut state = state();
+        state
+            .monitors_mut()
+            .get_mut(1)
+            .unwrap()
+            .workspaces_mut()
+            .get_mut(3)
+            .unwrap()
+            .name = Some("code".to_string());
+
+        state.focus_named_workspace("code").unwrap();
+        assert_eq!(state.focused_indices().unwrap(), (1, 3));
+    }
+
+    #[test]
+    fn a_monitor_index_one_past_the_last_is_not_found() {
+        let mut state = state();
+        let count = state.monitors().len();
+        assert!(matches!(
+            state.focus_monitor(count),
+            Err(Error::MonitorNotFound(idx)) if idx == count
+        ));
     }
 
     #[test]

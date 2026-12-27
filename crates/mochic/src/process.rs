@@ -417,6 +417,11 @@ fn quote_argument(argument: &str) -> String {
     quoted
 }
 
+/// True when Setup or `scripts\install.ps1` has recorded an install for this user.
+pub fn install_recorded() -> bool {
+    win::install_recorded()
+}
+
 /// The Windows calls behind a start as administrator.
 mod win {
     use std::ffi::{OsStr, c_void};
@@ -434,6 +439,7 @@ mod win {
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     };
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, OpenMutexW, OpenProcessToken,
         SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
@@ -459,6 +465,23 @@ mod win {
             }
             Err(e) => e.code() == E_ACCESSDENIED,
         }
+    }
+
+    /// Whether the `InstallRoot` value both installers write is there.
+    pub fn install_recorded() -> bool {
+        // SAFETY: both names are constant wide strings and no buffer is passed.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Mochi"),
+                w!("InstallRoot"),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                None,
+            )
+        }
+        .is_ok()
     }
 
     /// This process's own Ctrl-C setting.

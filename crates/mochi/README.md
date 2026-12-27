@@ -5,7 +5,7 @@ The daemon. One thread owns all state; everything else is a producer on a single
 
 ```
 main.rs          argument parsing, startup order, shutdown order, Ctrl-C
-cli.rs           --dry-run, --config, --hotkeys, --no-hotkeys, --manage-class
+cli.rs           --dry-run, --config, --hotkeys, --no-hotkeys, --manage-class, --simulate-monitors
 logging.rs       stderr (RUST_LOG, default info) + %LOCALAPPDATA%\mochi\mochi.log, daily rotation
 single_instance.rs   named mutex Local\mochi-single-instance
 safety.rs        panic hook, RestoreGuard, the restore hook the daemon installs
@@ -21,6 +21,7 @@ platform/
   win32.rs       the real implementation, plus compensate_invisible_border
   appview.rs     cloaking other processes' windows through the shell's application views
   dry_run.rs     reads through, writes become log lines
+  simulated.rs   monitors from a file instead of from Windows, the rest real
   dpi.rs         SetProcessDpiAwarenessContext fallback behind the manifest
   user.rs        the desktop user's rights for an elevated daemon: impersonation for profile writes, programs started through the shell
   wide.rs        UTF-16 helpers
@@ -221,7 +222,7 @@ mode, or none: that is a single atomic, because `mochic set-hotkeys disable` has
 to be in force by the time it answers, not once a thread got round to a message.
 
 ```
-mochi --no-hotkeys                       # bind nothing, for a second daemon
+mochi --no-hotkeys                       # bind nothing, keys come from elsewhere
 mochi --hotkeys %TEMP%\keys             # bind a scratch file instead
 mochic hotkeys                           # what it made of the file
 ```
