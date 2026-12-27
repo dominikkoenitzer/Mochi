@@ -848,17 +848,125 @@ pub fn load_app_specific_configuration_reporting_unknown_keys(
     };
     // A file of either shape is read as that shape, so a wrong rule in it is named as itself.
     let parsed = match value {
-        serde_json::Value::Object(_) => {
-            AppSpecificConfiguration::Map(serde_json::from_value(value)?)
-        }
+        serde_json::Value::Object(_) => AppSpecificConfiguration::Map(
+            serde_json::from_value(value)
+                .map_err(|plain| placed::<PlacedApplications>(json, plain))?,
+        ),
         serde_json::Value::Array(ref entries)
             if entries.iter().any(serde_json::Value::is_object) =>
         {
-            AppSpecificConfiguration::Legacy(serde_json::from_value(value)?)
+            AppSpecificConfiguration::Legacy(
+                serde_json::from_value(value)
+                    .map_err(|plain| placed::<Vec<LegacyApplicationEntry>>(json, plain))?,
+            )
         }
         other => serde_json::from_value(other)?,
     };
     Ok((parsed.into_rule_sets(), warnings))
+}
+
+/// The mistake that refused a file, read again from its text: only that read knows the line.
+fn placed<'de, T: Deserialize<'de>>(json: &'de str, plain: serde_json::Error) -> Error {
+    match serde_json::from_str::<T>(json) {
+        Err(error) => Error::json(json, &error),
+        Ok(_) => plain.into(),
+    }
+}
+
+/// The current shape read from text for its mistakes alone, skipping what the loader skips.
+struct PlacedApplications;
+
+impl<'de> Deserialize<'de> for PlacedApplications {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Applications;
+
+        impl<'de> serde::de::Visitor<'de> for Applications {
+            type Value = PlacedApplications;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of applications")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PlacedApplications, A::Error> {
+                while let Some(app) = map.next_key::<String>()? {
+                    if app.starts_with('$') {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        map.next_value::<PlacedRules>()?;
+                    }
+                }
+                Ok(PlacedApplications)
+            }
+        }
+
+        deserializer.deserialize_map(Applications)
+    }
+}
+
+/// One application's value: its rule lists when it is an object, skipped when it is not.
+struct PlacedRules;
+
+impl<'de> Deserialize<'de> for PlacedRules {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Rules;
+
+        impl<'de> serde::de::Visitor<'de> for Rules {
+            type Value = PlacedRules;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<PlacedRules, A::Error> {
+                ApplicationRules::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|_| PlacedRules)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<PlacedRules, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PlacedRules)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_str<E>(self, _: &str) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<PlacedRules, E> {
+                Ok(PlacedRules)
+            }
+        }
+
+        deserializer.deserialize_any(Rules)
+    }
 }
 
 fn unknown_key_warning(app: &str, key: &str) -> String {

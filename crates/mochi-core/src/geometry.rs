@@ -170,13 +170,16 @@ impl Offset {
     /// rectangle inverts, `width()` wraps in turn, and windows are positioned
     /// at nonsense coordinates somewhere off screen. Two offsets are applied in
     /// sequence here, so two individually sane values can reach the same place.
+    ///
+    /// Each edge also stops at `EDGE_LIMIT`. An edge left at the end of the
+    /// number range overflows the first width, height or cut taken from it.
     #[must_use]
     pub const fn apply(&self, area: Rect) -> Rect {
         Rect::new(
-            area.left.saturating_add(self.left),
-            area.top.saturating_add(self.top),
-            area.right.saturating_sub(self.right),
-            area.bottom.saturating_sub(self.bottom),
+            within_edge_limit(area.left.saturating_add(self.left)),
+            within_edge_limit(area.top.saturating_add(self.top)),
+            within_edge_limit(area.right.saturating_sub(self.right)),
+            within_edge_limit(area.bottom.saturating_sub(self.bottom)),
         )
     }
 
@@ -194,6 +197,21 @@ impl Offset {
         }
         let at = |v: i32| (v as f32 * scale).round() as i32;
         Self::new(at(self.left), at(self.top), at(self.right), at(self.bottom))
+    }
+}
+
+/// How far from the origin an offset may leave an edge of the work area.
+///
+/// No desktop reaches it, and sums of edges and sizes this far apart fit an `i32`.
+const EDGE_LIMIT: i32 = 1 << 24;
+
+const fn within_edge_limit(edge: i32) -> i32 {
+    if edge > EDGE_LIMIT {
+        EDGE_LIMIT
+    } else if edge < -EDGE_LIMIT {
+        -EDGE_LIMIT
+    } else {
+        edge
     }
 }
 
