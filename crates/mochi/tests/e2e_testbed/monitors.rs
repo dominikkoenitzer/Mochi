@@ -461,13 +461,27 @@ fn a_monitor_that_goes_and_comes_back_is_tiled_again() {
         },
     );
 
+    steps.step("its own windows are back on it, and no others", || {
+        let frames = wait_for_tiling_on(PORTRAIT, 2)?;
+        stacked_evenly(&frames, &portrait_area()?)?;
+        let mut own = visible_frames(&tall);
+        own.sort_by_key(|f| f.top);
+        let mut there = frames;
+        there.sort_by_key(|f| f.top);
+        check(
+            own == there,
+            format!("{own:?} are its windows, {there:?} are on it"),
+        )?;
+        wait_for_tiling_on(LANDSCAPE_WORK, 2).map(|_| ())
+    });
+
     let late = spawn_on(PORTRAIT, 2);
 
-    steps.step("new windows on the returned screen stack 50/50", || {
+    steps.step("new windows on the returned screen join its stack", || {
         wait_for(Duration::from_secs(10), || managed_count() == 6)
             .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
         let index = monitor_index(PORTRAIT).ok_or("no monitor at the portrait rectangle")?;
-        let on_portrait = wait_for_tiling_on(PORTRAIT, frames_on(PORTRAIT).len().max(2))?;
+        let on_portrait = wait_for_tiling_on(PORTRAIT, 4)?;
         stacked_evenly(&on_portrait, &area_on(index).ok_or("no portrait area")?)
     });
 
