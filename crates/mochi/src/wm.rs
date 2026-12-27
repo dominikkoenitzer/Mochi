@@ -17158,4 +17158,27 @@ alt + j : focus down
         }
         assert!(wm.we_hid(Hwnd(2)), "nobody knows of it any more");
     }
+
+    #[test]
+    fn a_window_that_takes_the_keyboard_behind_a_maximize_or_a_monocle_is_shown() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Hide,
+            HidingBehaviour::Minimize,
+        ] {
+            for cover in [Command::ToggleMaximize, Command::ToggleMonocle] {
+                let (mut wm, platform) =
+                    manager_focused_on(vec![window(1, "Mail"), window(2, "Browser")], Hwnd(1));
+                wm.core.window_hiding_behaviour = behaviour;
+                wm.handle_command(cover.clone());
+                assert!(wm.we_hid(Hwnd(2)), "{behaviour:?}, {cover:?}");
+                // A link in the mail opens in the browser underneath.
+                takes_the_keyboard(&mut wm, &platform, 2);
+                assert!(
+                    !wm.is_put_away(Hwnd(2)),
+                    "{behaviour:?}, {cover:?}: the keyboard is in a window nobody sees"
+                );
+            }
+        }
+    }
 }

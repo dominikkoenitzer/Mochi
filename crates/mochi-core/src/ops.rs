@@ -454,13 +454,28 @@ impl State {
             called_back = target.focused_workspace_idx() != workspace;
             target.focus_workspace(workspace);
         }
-        self.workspace_mut(monitor, workspace)?.focus_window(id);
+        let target = self.workspace_mut(monitor, workspace)?;
+        target.focus_window(id);
+        // Under a maximize or a monocle it would have the keyboard and stay
+        // hidden, so whatever covers it ends, as for a window that opens.
+        let mut released = None;
+        let covered = !target.visible_window_ids().contains(&id);
+        if covered {
+            if target.is_maximized() {
+                released = target.maximized_window().map(|w| w.id);
+                target.toggle_maximize();
+            } else if target.is_monocle() {
+                target.toggle_monocle();
+            }
+            target.focus_window(id);
+        }
         // Its tiles are from when it was last in view, maybe on another screen.
-        let mut changes = if called_back {
+        let mut changes = if called_back || covered {
             self.retiled(monitor, workspace)
         } else {
             Changes::none()
         };
+        changes.restore.extend(released);
         changes.merge(Changes::none().focus(id));
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
@@ -4119,5 +4134,48 @@ mod tests {
             .unwrap();
         let row = rows_of(state.workspace(0, 0).unwrap());
         assert_eq!(row, [[WindowId(3)], [WindowId(2)]]);
+    }
+
+    #[test]
+    fn focusing_a_window_under_a_maximize_releases_it() {
+        let mut state = with_windows(3);
+        state.toggle_maximize().unwrap();
+        let changes = state.focus_window(WindowId(1)).unwrap();
+        assert!(!state.workspace(0, 0).unwrap().is_maximized());
+        assert_eq!(changes.restore, vec![WindowId(3)], "{changes:?}");
+        assert!(changes.show.contains(&WindowId(1)), "{changes:?}");
+        assert!(!changes.retiled.is_empty(), "{changes:?}");
+        assert_eq!(focused(&state), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn focusing_a_window_under_a_monocle_ends_it() {
+        let mut state = with_windows(3);
+        state.toggle_monocle().unwrap();
+        let changes = state.focus_window(WindowId(1)).unwrap();
+        assert!(!state.workspace(0, 0).unwrap().is_monocle());
+        assert!(changes.show.contains(&WindowId(1)), "{changes:?}");
+        assert!(changes.restore.is_empty(), "{changes:?}");
+        assert_eq!(focused(&state), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn focusing_a_window_in_view_leaves_a_maximize_and_a_monocle_alone() {
+        for maximize in [true, false] {
+            let mut state = with_windows(2);
+            state.toggle_float().unwrap();
+            state.focus_window(WindowId(1)).unwrap();
+            if maximize {
+                state.toggle_maximize().unwrap();
+            } else {
+                state.toggle_monocle().unwrap();
+            }
+            for id in [2, 1] {
+                let changes = state.focus_window(WindowId(id)).unwrap();
+                assert!(changes.retiled.is_empty(), "{changes:?}");
+            }
+            let workspace = state.workspace(0, 0).unwrap();
+            assert!(workspace.is_maximized() || workspace.is_monocle());
+        }
     }
 }
