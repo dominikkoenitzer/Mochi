@@ -704,9 +704,9 @@ pub struct WindowManager {
     /// The screens that went away, the one gone longest first.
     lost: Vec<LostScreen>,
     lost_key: u64,
-    /// Windows that were minimized when their screen came back: the handle of
-    /// that screen, and the workspace each belongs on.
-    homeward: HashMap<Hwnd, (isize, usize)>,
+    /// Windows that were minimized when their screen came back: that screen,
+    /// and the workspace each belongs on.
+    homeward: HashMap<Hwnd, (Onto, usize)>,
     /// Set while the user moves the focus: a command from a key or from
     /// `mochic`, the mouse with focus follows mouse, or a scratchpad they
     /// started. Mochi's own focus moves wait while a fullscreen window or one
@@ -1559,12 +1559,10 @@ impl WindowManager {
         if let Some(routed) = self.routed_by_rule(info, window) {
             return routed;
         }
-        if let Some(home) = self.homeward.get(&info.hwnd).and_then(|(id, workspace)| {
-            let monitor = self.core.monitor_idx_for_id(*id)?;
-            self.core.workspace(monitor, *workspace).ok()?;
-            Some((monitor, *workspace))
-        }) {
-            return home;
+        if let Some((Onto::Ring(monitor), workspace)) = self.homeward.get(&info.hwnd)
+            && self.core.workspace(*monitor, *workspace).is_ok()
+        {
+            return (*monitor, *workspace);
         }
 
         let monitor = info
@@ -2079,6 +2077,7 @@ impl WindowManager {
             self.show_window(hwnd);
         }
 
+        self.forget_way_home(id);
         let before = self.focus();
         match self.core.remove_window(id) {
             Ok(mut changes) => {
@@ -4418,12 +4417,27 @@ impl WindowManager {
         self.apply_layout(&stranded);
     }
 
+    /// Strikes a window that is about to leave the layout from every lost
+    /// screen, unless it still is where the loss of that screen put it. Later
+    /// nothing tells that the user had sent it elsewhere.
+    fn forget_way_home(&mut self, id: WindowId) {
+        let here = self.core.locate_window(id);
+        for at in 0..self.lost.len() {
+            let onto = lost::whereabouts(&self.lost, self.lost[at].onto);
+            let workspaces = self.lost[at].screen.workspaces_mut();
+            for (idx, workspace) in workspaces.iter_mut().enumerate() {
+                if here != onto.map(|monitor| (monitor, idx)) {
+                    workspace.remove_window(id);
+                }
+            }
+        }
+    }
+
     /// Takes the screens that are back out of the lost ones, each with the
     /// windows that still are where its loss put them. What the user closed or
     /// sent elsewhere since stays as it is.
     fn take_back(
         &mut self,
-        infos: &[MonitorInfo],
         origins: &[Origin],
         ring: &mut [Option<Monitor>],
     ) -> BTreeMap<usize, LostScreen> {
@@ -4431,23 +4445,17 @@ impl WindowManager {
         // as well by then, and they are not its own.
         let mut back = BTreeMap::new();
         for at in 0..self.lost.len() {
-            if let Some(new) = origins.iter().position(|o| *o == Origin::Lost(at)) {
+            if origins.contains(&Origin::Lost(at)) {
                 let onto = lost::whereabouts(&self.lost, self.lost[at].onto);
-                back.insert(at, (onto, infos[new].id.0));
+                back.insert(at, onto);
             }
         }
         let mut returned = BTreeMap::new();
         for at in back.keys().rev() {
             returned.insert(*at, self.lost.remove(*at));
         }
-        let handles: HashMap<isize, isize> = returned
-            .iter()
-            .filter_map(|(at, lost)| Some((lost.screen.id, back.get(at)?.1)))
-            .collect();
-        for (id, _) in self.homeward.values_mut() {
-            *id = handles.get(id).copied().unwrap_or(*id);
-        }
-        for (at, (onto, id)) in back {
+        let mut down = HashMap::new();
+        for (at, onto) in back {
             let Some(home) = returned.get_mut(&at) else {
                 continue;
             };
@@ -4456,6 +4464,7 @@ impl WindowManager {
                 .and_then(|idx| ring.get_mut(idx))
                 .and_then(Option::as_mut);
             let mut count = 0;
+            let key = home.key;
             for (idx, workspace) in home.screen.workspaces_mut().iter_mut().enumerate() {
                 if workspace.is_maximized() {
                     // Its window took a tile where it went.
@@ -4471,7 +4480,7 @@ impl WindowManager {
                         });
                     let Some((now, floats)) = there else {
                         if self.minimized.contains(&handle(window)) {
-                            self.homeward.entry(handle(window)).or_insert((id, idx));
+                            down.entry(handle(window)).or_insert((key, idx));
                         }
                         workspace.remove_window(window);
                         continue;
@@ -4489,6 +4498,16 @@ impl WindowManager {
                 }
             }
             tracing::info!(count, "a screen is back, and its windows with it");
+        }
+        // A screen lost later held these windows only because they had come to
+        // it, so it has no say in where they belong. One lost earlier has.
+        for (hwnd, (home, workspace)) in down {
+            self.homeward.insert(hwnd, (Onto::Lost(home), workspace));
+            for other in self.lost.iter_mut().filter(|other| other.key > home) {
+                for workspace in other.screen.workspaces_mut().iter_mut() {
+                    workspace.remove_window(window_id(hwnd));
+                }
+            }
         }
         returned
     }
@@ -4508,7 +4527,8 @@ impl WindowManager {
 
         let origins = lost::match_screens(self.core.monitors().elements(), &self.lost, infos);
         let focused_before = self.core.focused_indices().ok().map(|(monitor, _)| monitor);
-        let focused_after = origins
+        let focused_window = self.core.focused_window_id();
+        let mut focused_after = origins
             .iter()
             .position(|origin| matches!(origin, Origin::Ring(idx) if Some(*idx) == focused_before));
 
@@ -4527,7 +4547,7 @@ impl WindowManager {
             .unwrap_or(1)
             .max(1);
 
-        let mut returned = self.take_back(infos, &origins, &mut previous);
+        let mut returned = self.take_back(&origins, &mut previous);
         let brought = !returned.is_empty();
         let mut keys = HashMap::new();
         let mut fresh = Vec::new();
@@ -4585,15 +4605,19 @@ impl WindowManager {
             gone_keys.insert(at, self.lost_key);
             vanished.push(monitor);
         }
-        for lost in &mut self.lost {
-            lost.onto = match lost.onto {
+        let ways = self.lost.iter_mut().map(|lost| &mut lost.onto);
+        let ways = ways.chain(self.homeward.values_mut().map(|(home, _)| home));
+        for way in ways {
+            *way = match *way {
                 Onto::Ring(at) => origins
                     .iter()
                     .position(|origin| *origin == Origin::Ring(at))
                     .map(Onto::Ring)
                     .or_else(|| gone_keys.get(&at).map(|key| Onto::Lost(*key)))
                     .unwrap_or(Onto::Ring(0)),
-                Onto::Lost(key) => keys.get(&key).map_or(lost.onto, |idx| Onto::Ring(*idx)),
+                Onto::Lost(key) => keys
+                    .get(&key)
+                    .map_or(Onto::Lost(key), |idx| Onto::Ring(*idx)),
             };
         }
         let mut new_keys: Vec<u64> = gone_keys.into_values().collect();
@@ -4634,6 +4658,20 @@ impl WindowManager {
                     target.absorb(workspace);
                 }
             }
+        }
+
+        // The window in use may be one that went home. The focus goes with it,
+        // or the next command acts on a window the user is not in.
+        if let Some(id) = focused_window
+            && let Some((monitor, workspace)) = self.core.locate_window(id)
+            && matches!(origins.get(monitor), Some(Origin::Lost(_)))
+            && let Some(screen) = self.core.monitors_mut().get_mut(monitor)
+        {
+            screen.workspaces_mut().focus(workspace);
+            if let Some(workspace) = screen.workspaces_mut().get_mut(workspace) {
+                workspace.focus_window(id);
+            }
+            focused_after = Some(monitor);
         }
 
         // Then make the screen agree about what is off it. The retile that
@@ -4899,7 +4937,14 @@ impl WindowManager {
             }
             Command::ToggleMaximize => self.run_op(CoreState::toggle_maximize),
             Command::ToggleMonocle => self.run_op(CoreState::toggle_monocle),
-            Command::Minimize => self.run_op(CoreState::minimize_focused_window),
+            Command::Minimize => {
+                if let Some(id) = self.core.focused_window_id()
+                    && !self.core.is_paused
+                {
+                    self.forget_way_home(id);
+                }
+                self.run_op(CoreState::minimize_focused_window)
+            }
             Command::Close => self.run_op(CoreState::close_focused_window),
             Command::Manage => self.manage_foreground(),
             Command::Unmanage => self.unmanage_foreground(),
@@ -10870,7 +10915,7 @@ alt + j : focus down
     }
 
     #[test]
-    fn a_lost_screen_is_known_by_its_model_at_a_new_resolution_and_no_other_gets_its_windows() {
+    fn a_lost_screen_is_known_by_its_place_and_elsewhere_by_its_model() {
         let smaller = MonitorInfo {
             size: Rect::new(3840, 0, 4560, 1280),
             work_area: Rect::new(3840, 0, 4560, 1280),
@@ -10891,6 +10936,188 @@ alt + j : focus down
         desk_changes(&mut wm, &platform, &[main_screen(), smaller.clone()]);
         let stacks = stacks_on(&wm, &smaller, 0);
         assert_eq!(stacks, [vec![Hwnd(3), Hwnd(4)], vec![Hwnd(5)]]);
+
+        // Another model that stands exactly where the lost one stood takes its
+        // part. Windows can name one screen differently after it slept.
+        let successor = MonitorInfo {
+            device_description: "Another model".into(),
+            ..portrait_screen()
+        };
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        desk_changes(&mut wm, &platform, &[main_screen(), successor]);
+        assert_desk(&wm);
+    }
+
+    /// Restores window 7, which Windows puts on the main screen.
+    fn restores_7_on(wm: &mut WindowManager, platform: &FakePlatform, main: isize) {
+        alters(platform, 7, |w| {
+            w.minimized = false;
+            w.monitor = Some(MonitorId(main));
+        });
+        sends(wm, WindowEventKind::MinimizeEnd, 7);
+    }
+
+    #[test]
+    fn a_window_sent_elsewhere_and_then_minimized_stays_there() {
+        for by_command in [false, true] {
+            for sent in [false, true] {
+                let (mut wm, platform) = full_desk();
+                desk_changes(&mut wm, &platform, &[main_screen()]);
+                wm.handle_command(Command::FocusWorkspace { index: 1 });
+                if sent {
+                    wm.handle_command(Command::MoveToWorkspace { index: 2 });
+                }
+                if by_command {
+                    wm.handle_command(Command::Minimize);
+                }
+                alters(&platform, 7, |w| w.minimized = true);
+                sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+                assert!(!wm.state().is_managed(WindowId(7)));
+
+                desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+                restores_7_on(&mut wm, &platform, 1);
+                let wanted = if sent { (0, 2) } else { (1, 1) };
+                let at = wm.state().locate_window(WindowId(7));
+                assert_eq!(at, Some(wanted), "by command: {by_command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimized_window_finds_home_when_the_screens_swap_handles() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        alters(&platform, 7, |w| w.minimized = true);
+        sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        let main = MonitorInfo {
+            id: MonitorId(2),
+            ..main_screen()
+        };
+        let portrait = MonitorInfo {
+            id: MonitorId(1),
+            ..portrait_screen()
+        };
+        desk_changes(&mut wm, &platform, &[main, portrait]);
+        restores_7_on(&mut wm, &platform, 2);
+        assert_eq!(wm.state().locate_window(WindowId(7)), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_minimized_window_goes_to_its_own_screen_whichever_returns_first() {
+        let stand_in = MonitorInfo {
+            device_name: r"\\.\DISPLAY9".into(),
+            id: MonitorId(9),
+            size: Rect::new(0, 0, 1024, 768),
+            work_area: Rect::new(0, 0, 1024, 768),
+            ..main_screen()
+        };
+        for first in [main_screen(), portrait_screen()] {
+            let (mut wm, platform) = full_desk();
+            desk_changes(&mut wm, &platform, &[main_screen()]);
+            desk_changes(&mut wm, &platform, std::slice::from_ref(&stand_in));
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            alters(&platform, 7, |w| w.minimized = true);
+            sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+            assert!(!wm.state().is_managed(WindowId(7)));
+            desk_changes(&mut wm, &platform, &[stand_in.clone(), first]);
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            restores_7_on(&mut wm, &platform, 1);
+            assert_eq!(wm.state().locate_window(WindowId(7)), Some((1, 1)));
+        }
+    }
+
+    #[test]
+    fn the_focus_goes_home_with_its_window() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(5));
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert_eq!(wm.state().focused_window_id(), Some(WindowId(5)));
+        assert_eq!(wm.state().focused_indices().unwrap(), (1, 0));
+
+        // From a workspace that was not in view when the screen went.
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert_eq!(wm.state().focused_window_id(), Some(WindowId(7)));
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert_eq!(wm.state().focused_window_id(), Some(WindowId(7)));
+        assert_eq!(wm.state().focused_indices().unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn a_monocle_and_a_maximized_window_come_back_whole() {
+        let (mut wm, platform) = full_desk();
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        wm.handle_command(Command::ToggleMaximize);
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(5));
+        wm.handle_command(Command::ToggleMonocle);
+        wm.handle_command(Command::FocusMonitor { index: 0 });
+
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        assert_eq!(wm.state().all_window_ids().count(), 6);
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert_eq!(wm.state().all_window_ids().count(), 6);
+        let monocle = wm.state().workspace(1, 0).unwrap().monocle_container();
+        let held: Vec<_> = monocle.expect("no monocle").window_ids().collect();
+        assert_eq!(held, [WindowId(5)]);
+
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        wm.handle_command(Command::ToggleMonocle);
+        wm.handle_command(Command::FocusMonitor { index: 0 });
+        assert_desk(&wm);
+    }
+
+    #[test]
+    fn a_screen_that_goes_or_comes_back_during_a_pause_keeps_its_windows() {
+        for back_in_pause in [false, true] {
+            let (mut wm, platform) = full_desk();
+            wm.handle_command(Command::TogglePause);
+            desk_changes(&mut wm, &platform, &[main_screen()]);
+            if !back_in_pause {
+                wm.handle_command(Command::TogglePause);
+            }
+            desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+            if back_in_pause {
+                wm.handle_command(Command::TogglePause);
+            }
+            assert_desk(&wm);
+        }
+    }
+
+    #[test]
+    fn the_screen_gone_longest_is_forgotten_and_its_window_is_not() {
+        let (mut wm, platform) = manager_on(vec![window(1, "Editor")], vec![main_screen()]);
+        let desk = |n: i32| {
+            let size = Rect::new(3840, 0, 4920 + n * 10, 1920);
+            MonitorInfo {
+                device_description: format!("Model {n}"),
+                size,
+                work_area: size,
+                ..portrait_screen()
+            }
+        };
+        let desks = i32::try_from(lost::MAX_LOST).unwrap() + 1;
+        for n in 0..desks {
+            desk_changes(&mut wm, &platform, &[main_screen(), desk(n)]);
+            let info = window_on_portrait(10 + n as isize, "Opened there");
+            platform.windows.lock().unwrap().push(info.clone());
+            wm.manage(&info);
+            desk_changes(&mut wm, &platform, &[main_screen()]);
+        }
+        assert_eq!(wm.lost.len(), lost::MAX_LOST);
+
+        desk_changes(&mut wm, &platform, &[main_screen(), desk(0)]);
+        assert!(stacks_on(&wm, &desk(0), 0).is_empty());
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        desk_changes(&mut wm, &platform, &[main_screen(), desk(desks - 1)]);
+        let last = Hwnd(9 + desks as isize);
+        assert_eq!(stacks_on(&wm, &desk(desks - 1), 0), [vec![last]]);
+        assert_eq!(wm.state().all_window_ids().count(), 1 + desks as usize);
     }
 
     #[test]
@@ -10926,11 +11153,7 @@ alt + j : focus down
         sends(&mut wm, WindowEventKind::MinimizeStart, 7);
         assert!(!wm.state().is_managed(WindowId(7)));
         desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
-        alters(&platform, 7, |w| {
-            w.minimized = false;
-            w.monitor = Some(MonitorId(1));
-        });
-        sends(&mut wm, WindowEventKind::MinimizeEnd, 7);
+        restores_7_on(&mut wm, &platform, 1);
         assert_eq!(wm.state().locate_window(WindowId(7)), Some((1, 1)));
     }
 

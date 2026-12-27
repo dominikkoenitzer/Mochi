@@ -85,9 +85,11 @@ pub fn forget_oldest(lost: &mut Vec<LostScreen>) {
 /// or that was moved in the display settings has a new rectangle and has to be
 /// recognised by something.
 ///
-/// A lost screen is known by its rectangle too, and at another resolution by its
-/// name and model together. The name alone would hand the windows of one desk to
-/// whatever is plugged in at the next.
+/// A lost screen is known by its rectangle too, whatever its model says: it is
+/// the same place on the desk, and Windows can name a screen differently after
+/// it slept. At another resolution its name and model have to agree. The name
+/// alone would hand the windows of one desk to whatever is plugged in at the
+/// next.
 ///
 /// What this cannot tell apart: two panels that swapped *places*. Their
 /// rectangles swap with them, so the workspaces stay with the position rather
