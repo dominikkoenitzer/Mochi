@@ -666,6 +666,12 @@ impl State {
         self.floats_by_hand.get(&id) == Some(&false)
     }
 
+    /// Whether the user floated this window by hand.
+    #[must_use]
+    pub fn is_floated_by_hand(&self, id: WindowId) -> bool {
+        self.floats_by_hand.get(&id) == Some(&true)
+    }
+
     /// Drops what the user chose for a window that is gone: its handle can be
     /// given to another one.
     pub fn forget_choice(&mut self, id: WindowId) {

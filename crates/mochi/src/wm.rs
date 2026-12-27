@@ -3524,6 +3524,10 @@ impl WindowManager {
         let Some(home) = self.homes.remove(&hwnd) else {
             return;
         };
+        // Lent as a tile, so the user has floated it since.
+        if self.core.is_floated_by_hand(window_id(hwnd)) {
+            return;
+        }
         let in_front = self.platform.foreground_window() == Some(hwnd);
         let before = self.focus();
         let place = to.map(|_| &home.place);
@@ -4246,9 +4250,36 @@ impl WindowManager {
             }
             Err(e) => tracing::error!(error = %e, "could not retile"),
         }
+        self.place_the_stranded();
         if kind == MonitorEventKind::DisplayChange {
             self.redraw_once_settled();
         }
+    }
+
+    /// Gives a tile that lies on no screen its place on one a fullscreen window
+    /// holds, and leaves the others there alone. It would stay out of reach until that window is done.
+    fn place_the_stranded(&self) {
+        let screens = self.core.monitors();
+        let mut stranded = Vec::new();
+        for (index, screen) in screens.iter().enumerate() {
+            // Any other screen has just been laid out, or is about to be.
+            if !self.is_frozen(index) {
+                continue;
+            }
+            stranded.extend(
+                self.layout_for(index, screen.focused_workspace_idx())
+                    .into_iter()
+                    .filter(|(hwnd, _)| {
+                        !self.fullscreen.contains_key(hwnd)
+                            && !self.we_hid(*hwnd)
+                            && self.platform.window_info(*hwnd).is_ok_and(|info| {
+                                !info.minimized
+                                    && !screens.iter().any(|m| m.size.intersects(&info.rect))
+                            })
+                    }),
+            );
+        }
+        self.apply_layout(&stranded);
     }
 
     /// Answers which screens a fullscreen window let go of by it.
@@ -16085,7 +16116,10 @@ alt + j : focus down
         );
         wm.on_monitor_event(MonitorEventKind::DisplayChange);
         settle_retiles(&mut wm);
-        assert_eq!(platform.rect_of(Hwnd(2)), None, "placed behind the game");
+        let chat = platform
+            .rect_of(Hwnd(2))
+            .expect("still on the screen that is gone");
+        assert!(main_screen().size.intersects(&chat));
         assert_the_screen_agrees(&wm);
     }
 
@@ -16224,6 +16258,10 @@ alt + j : focus down
                 WindowEventKind::Created
             };
             sends(&mut wm, kind, 2);
+            // The pause goes on for longer than a game takes to start.
+            for at in wm.appeared.values_mut() {
+                *at = at.checked_sub(DISPLAY_SETTLE * 2).unwrap();
+            }
             wm.handle_command(Command::TogglePause);
             assert!(wm.fullscreen.contains_key(&Hwnd(2)));
             give_back_after_fullscreen(&mut wm, &platform, Hwnd(2));
@@ -16299,5 +16337,51 @@ alt + j : focus down
         platform.clear_history();
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert_eq!(platform.rect_of(Hwnd(2)), None);
+    }
+
+    #[test]
+    fn a_tile_on_no_screen_is_placed_behind_the_game_and_the_others_are_not() {
+        let (mut wm, platform) = manager_on(
+            vec![
+                window_on_portrait(1, "Game"),
+                window(2, "Editor"),
+                window_on_portrait(3, "Chat"),
+            ],
+            vec![main_screen(), portrait_screen()],
+        );
+        let gone = portrait_screen().size;
+        change(&platform, 2, |w| w.rect = Rect::new(30, 30, 1900, 2000));
+        change(&platform, 3, |w| w.rect = gone);
+        // The screen of the game goes, and it covers the one that stays.
+        platform.set_monitors(vec![main_screen()]);
+        change(&platform, 1, |w| w.monitor = Some(MonitorId(1)));
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        platform.clear_history();
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        settle_retiles(&mut wm);
+        assert_eq!(wm.fullscreen.get(&Hwnd(1)), Some(&0));
+        let chat = platform.rect_of(Hwnd(3)).expect("out of reach");
+        assert!(main_screen().size.intersects(&chat));
+        assert_eq!(platform.rect_of(Hwnd(1)), None);
+        assert_eq!(platform.rect_of(Hwnd(2)), None);
+    }
+
+    #[test]
+    fn a_tile_floated_by_hand_while_it_is_away_stays_floating() {
+        for presses in [1, 2] {
+            let (mut wm, platform) = two_screens();
+            plays_on_the_other_screen(&mut wm, &platform);
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+            for _ in 0..presses {
+                wm.handle_command(Command::ToggleFloat);
+            }
+            leaves_fullscreen(&platform, Hwnd(1));
+            sends(&mut wm, WindowEventKind::LocationChange, 1);
+            settle_retiles(&mut wm);
+            // Once makes it a tile there, which goes home like any other.
+            assert_eq!(wm.is_floating(WindowId(1)), presses == 2);
+            assert_eq!(screen_of(&wm, 1), Some(if presses == 2 { 1 } else { 0 }));
+            assert!(wm.homes.is_empty());
+        }
     }
 }
