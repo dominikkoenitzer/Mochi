@@ -5336,9 +5336,13 @@ impl WindowManager {
 
     /// `manage`: take the foreground window past every heuristic a manage rule could overrule.
     fn manage_foreground(&mut self) -> Response {
+        // With nothing else to focus, the last window stays noted when it is
+        // minimized. A tile for it would stay empty.
+        let is_up = |hwnd: &Hwnd| !self.platform.is_minimized(*hwnd);
         let Some(hwnd) = self
             .foreground
-            .or_else(|| self.platform.foreground_window())
+            .filter(is_up)
+            .or_else(|| self.platform.foreground_window().filter(is_up))
         else {
             return Response::error("no window is focused");
         };
@@ -17180,5 +17184,14 @@ alt + j : focus down
                 );
             }
         }
+    }
+
+    #[test]
+    fn manage_takes_no_minimized_window() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        wm.handle_command(Command::Minimize);
+        alters(&platform, 1, |w| w.minimized = true);
+        assert!(!wm.handle_command(Command::Manage).0.is_ok());
+        assert!(!wm.core.is_managed(WindowId(1)), "an empty tile is kept");
     }
 }
