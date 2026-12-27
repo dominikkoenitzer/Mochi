@@ -29,6 +29,7 @@
 //! after a hard kill bring it back like any other hidden window. Placing it is
 //! the one position written outside `apply_changes`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -694,6 +695,9 @@ pub struct WindowManager {
     minimize_unseen: HashSet<Hwnd>,
     /// Windows that were told to come back while their program did not answer.
     returning: BTreeSet<Hwnd>,
+    /// Where Mochi sent each window last. A slow program can get there
+    /// after the screen went, when no layout places the window any more.
+    placed: RefCell<HashMap<Hwnd, Rect>>,
     /// A session end was cancelled in a pause: its end puts the scratchpads away.
     scratchpads_owed: bool,
     /// Windows on their way out of a minimize, whoever restored them. Until its
@@ -902,6 +906,7 @@ impl WindowManager {
             minimized: HashSet::new(),
             minimize_unseen: HashSet::new(),
             returning,
+            placed: RefCell::default(),
             scratchpads_owed: false,
             coming_back: HashMap::new(),
             arrived_maximized: HashMap::new(),
@@ -2930,6 +2935,7 @@ impl WindowManager {
                 }
                 self.note_game_in_a_pause(hwnd);
                 self.follow_external_maximize(hwnd);
+                self.fetch_from_nowhere(hwnd);
                 self.follow_floating_move(hwnd);
                 self.notice_refused_tile(hwnd);
             }
@@ -2956,6 +2962,7 @@ impl WindowManager {
                     self.core.forget_choice(window_id(hwnd));
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
+                    self.placed.borrow_mut().remove(&hwnd);
                     self.min_size_checks.remove(&hwnd);
                     self.min_size_changes.remove(&hwnd);
                 }
@@ -2991,6 +2998,8 @@ impl WindowManager {
                         .or_insert_with(std::time::Instant::now);
                 }
                 self.window_appeared(hwnd);
+                // The screens can have changed while it was hidden.
+                self.settle_tile(hwnd);
             }
             WindowEventKind::MinimizeStart => {
                 // Mochi's own minimize comes back as an event, exactly the way
@@ -3204,10 +3213,52 @@ impl WindowManager {
     /// Files every floating window on screen under the screen it is on now:
     /// what the user moved during a pause was not followed.
     fn refile_after_pause(&mut self) {
+        self.fetch_all_from_nowhere();
         for hwnd in self.core.visible_window_ids().into_iter().map(handle) {
             if let Ok(info) = self.platform.window_info(hwnd) {
                 self.refile_floating(&info);
             }
+        }
+    }
+
+    /// Brings a window back that lies on no screen, where Mochi once sent it.
+    /// One anywhere else off screen was put there by its program.
+    fn fetch_from_nowhere(&self, hwnd: Hwnd) {
+        let Some(sent) = self.placed.borrow().get(&hwnd).copied() else {
+            return;
+        };
+        let screens = self.core.monitors();
+        if screens.iter().any(|m| m.size.intersects(&sent)) {
+            return;
+        }
+        // One that was let go of in the meantime belongs to no screen.
+        let at = self.core.locate_window(window_id(hwnd));
+        let Some(area) = at
+            .or_else(|| self.core.focused_indices().ok())
+            .and_then(|(monitor, _)| screens.get(monitor))
+            .map(|m| m.work_area)
+        else {
+            return;
+        };
+        let lies_there = self.platform.window_info(hwnd).is_ok_and(|info| {
+            let frame = info.visible_frame();
+            !info.minimized && (frame.left, frame.top) == (sent.left, sent.top)
+        });
+        if lies_there {
+            tracing::info!(%hwnd, "a window went to a screen that is gone, bringing it back");
+            let width = sent.width().min(area.width());
+            let height = sent.height().min(area.height());
+            let left = area.left + (area.width() - width) / 2;
+            let top = area.top + (area.height() - height) / 2;
+            self.apply_layout(&[(hwnd, Rect::new(left, top, left + width, top + height))]);
+        }
+    }
+
+    fn fetch_all_from_nowhere(&self) {
+        // A line of its own: bringing one back writes to the map.
+        let placed: Vec<Hwnd> = self.placed.borrow().keys().copied().collect();
+        for hwnd in placed {
+            self.fetch_from_nowhere(hwnd);
         }
     }
 
@@ -4347,6 +4398,7 @@ impl WindowManager {
             Err(e) => tracing::error!(error = %e, "could not retile"),
         }
         self.place_the_stranded();
+        self.fetch_all_from_nowhere();
         if kind == MonitorEventKind::DisplayChange {
             self.redraw_once_settled();
         }
@@ -6027,6 +6079,7 @@ impl WindowManager {
     /// to be focused, and there is nothing to watch.
     fn place_scratchpad(&mut self, hwnd: Hwnd, rect: Rect) {
         self.ask([hwnd]);
+        self.placed.borrow_mut().insert(hwnd, rect);
         let placement = crate::platform::WindowPlacement::new(hwnd, rect);
         if let Err(e) = self.platform.set_position(&placement) {
             tracing::debug!(%hwnd, error = %e, "could not place the scratchpad window");
@@ -6381,6 +6434,7 @@ impl WindowManager {
         if self.core.is_paused || placements.is_empty() {
             return;
         }
+        self.placed.borrow_mut().extend(placements.iter().copied());
         self.visuals.apply_layout(placements);
     }
 
@@ -17193,5 +17247,180 @@ alt + j : focus down
         alters(&platform, 1, |w| w.minimized = true);
         assert!(!wm.handle_command(Command::Manage).0.is_ok());
         assert!(!wm.core.is_managed(WindowId(1)), "an empty tile is kept");
+    }
+
+    /// Where the window was sent last.
+    fn sent_to(platform: &FakePlatform, hwnd: isize) -> Rect {
+        let history = platform.history.lock().unwrap();
+        let last = history.iter().rev().find(|(h, _)| *h == Hwnd(hwnd));
+        last.unwrap().1
+    }
+
+    /// A slow program gets to a move: the window lands there and says so.
+    fn lands(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize, at: Rect) {
+        alters(platform, hwnd, |w| {
+            w.rect = at;
+            w.frame = at;
+        });
+        sends(wm, WindowEventKind::LocationChange, hwnd);
+    }
+
+    fn small_screen() -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId(7),
+            size: Rect::new(0, 0, 1080, 1920),
+            work_area: Rect::new(0, 0, 1080, 1920),
+            ..portrait_screen()
+        }
+    }
+
+    #[test]
+    fn a_game_that_carries_out_a_move_after_its_screen_went_is_brought_back() {
+        let (mut wm, platform) = manager_focused_on(vec![window(1, "Editor")], Hwnd(1));
+        // The game fills a new screen that Mochi has not heard of yet.
+        platform.windows.lock().unwrap().push(window(2, "Game"));
+        goes_fullscreen(&platform, Hwnd(2), small_screen().size);
+        sends(&mut wm, WindowEventKind::Shown, 2);
+        let old = sent_to(&platform, 2);
+        platform.set_monitors(vec![small_screen()]);
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+        assert!(!small_screen().size.intersects(&old), "{old:?}");
+
+        lands(&mut wm, &platform, 2, old);
+
+        let now = sent_to(&platform, 2);
+        assert!(small_screen().size.contains_rect(&now), "left at {now:?}");
+    }
+
+    #[test]
+    fn a_floating_window_that_lands_on_no_screen_is_brought_back() {
+        for paused in [false, true] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Editor"), window(2, "Notes")], Hwnd(2));
+            let old = sent_to(&platform, 2);
+            wm.handle_command(Command::ToggleFloat);
+            platform.set_monitors(vec![small_screen()]);
+            if paused {
+                wm.handle_command(Command::TogglePause);
+                wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+                lands(&mut wm, &platform, 2, old);
+                assert_eq!(sent_to(&platform, 2), old, "moved in a pause");
+                wm.handle_command(Command::TogglePause);
+            } else {
+                // It lands before Mochi hears of the screens.
+                lands(&mut wm, &platform, 2, old);
+                wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+            }
+            let now = sent_to(&platform, 2);
+            assert!(
+                small_screen().size.contains_rect(&now),
+                "paused {paused}: left at {now:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_let_go_of_that_lands_on_no_screen_is_brought_back() {
+        for late in [false, true] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Editor"), window(2, "Notes")], Hwnd(2));
+            let old = sent_to(&platform, 2);
+            wm.handle_command(Command::Unmanage);
+            assert!(!wm.core.is_managed(WindowId(2)));
+            platform.set_monitors(vec![small_screen()]);
+            if late {
+                wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+                lands(&mut wm, &platform, 2, old);
+            } else {
+                lands(&mut wm, &platform, 2, old);
+                wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+            }
+            let now = sent_to(&platform, 2);
+            assert!(
+                small_screen().size.contains_rect(&now),
+                "late {late}: left at {now:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scratchpad_that_lands_on_no_screen_is_brought_back() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(1, "Editor", 10),
+            process_window(2, "scratch", 20),
+        ]);
+        toggle(&mut wm);
+        let old = sent_to(&platform, 2);
+        let screen = MonitorInfo {
+            size: Rect::new(0, 0, 640, 480),
+            work_area: Rect::new(0, 0, 640, 480),
+            ..small_screen()
+        };
+        assert!(!screen.size.intersects(&old), "{old:?}");
+        platform.set_monitors(vec![screen.clone()]);
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+
+        lands(&mut wm, &platform, 2, old);
+
+        let now = sent_to(&platform, 2);
+        assert!(screen.size.contains_rect(&now), "left at {now:?}");
+    }
+
+    #[test]
+    fn a_game_that_changed_screens_while_hidden_is_filed_there_once_it_shows() {
+        for back in [WindowEventKind::Uncloaked, WindowEventKind::Shown] {
+            let (mut wm, platform) = manager_on_focused_on(
+                vec![window(1, "Game"), window_on_portrait(2, "Editor")],
+                vec![main_screen(), portrait_screen()],
+                Hwnd(1),
+            );
+            goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+            sends(&mut wm, WindowEventKind::LocationChange, 1);
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            assert!(wm.we_hid(Hwnd(1)));
+            goes_fullscreen(&platform, Hwnd(1), portrait_screen().size);
+            wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+
+            sends(&mut wm, back, 1);
+
+            let at = wm.core.locate_window(WindowId(1)).unwrap().0;
+            assert_eq!(at, 1, "{back:?}: a switch on the other screen hides it");
+            assert!(!wm.is_put_away(Hwnd(1)));
+        }
+    }
+
+    #[test]
+    fn a_tile_behind_a_game_that_lands_on_no_screen_is_brought_back() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Game"), window(2, "Notes")], Hwnd(1));
+        let old = sent_to(&platform, 2);
+        goes_fullscreen(&platform, Hwnd(1), small_screen().size);
+        platform.set_monitors(vec![small_screen()]);
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+        platform.history.lock().unwrap().push((Hwnd(2), old));
+        wm.placed.borrow_mut().insert(Hwnd(2), old);
+
+        lands(&mut wm, &platform, 2, old);
+
+        let now = sent_to(&platform, 2);
+        assert!(small_screen().size.contains_rect(&now), "left at {now:?}");
+    }
+
+    #[test]
+    fn a_window_its_program_keeps_off_screen_stays_there() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Notes")], Hwnd(2));
+        wm.handle_command(Command::ToggleFloat);
+        platform.history.lock().unwrap().clear();
+        lands(
+            &mut wm,
+            &platform,
+            2,
+            Rect::new(-32000, -32000, -31200, -31400),
+        );
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+        let moved = platform.history.lock().unwrap().clone();
+        assert!(moved.iter().all(|(h, _)| *h != Hwnd(2)), "{moved:?}");
     }
 }
