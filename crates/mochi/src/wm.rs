@@ -50,6 +50,7 @@ use crate::config;
 use crate::events::hotkey::{Gate, HotkeyDaemon};
 use crate::events::{Event, EventReceiver, EventSender, MonitorEventKind, Redraw, WindowEventKind};
 use crate::ipc::Subscribers;
+use crate::lost::{self, LostScreen, Onto, Origin};
 use crate::platform::types::FRAME_WINDOW_CLASS;
 use crate::platform::types::Unmanageable;
 use crate::platform::{
@@ -205,39 +206,6 @@ fn hotkey_file_now(current: &std::path::Path, candidates: &[PathBuf]) -> PathBuf
         .find(|candidate| candidate.exists())
         .cloned()
         .unwrap_or_else(|| current.to_path_buf())
-}
-
-/// Which of the monitors we already had is the one this enumeration describes.
-///
-/// The obvious answer, the GDI device name, is the wrong one. `\\.\DISPLAY1` is
-/// whichever screen Windows is currently calling the first, and a DisplayPort
-/// renegotiation reassigns it: the panels come back in the other order, the name
-/// follows the order rather than the hardware, and a workspace carried across by
-/// name lands on the other screen. The `HMONITOR` behind it is no better, since
-/// it is not promised to survive a reconfiguration at all.
-///
-/// Geometry is what survives. Two monitors cannot occupy the same rectangle of
-/// the virtual desktop, so the rectangle identifies a screen exactly, and it is
-/// unchanged by a renegotiation that only renames things. The name and the
-/// handle are still tried afterwards, because a screen whose resolution changed
-/// or that was moved in the display settings has a new rectangle and has to be
-/// recognised by something.
-///
-/// What this cannot tell apart: two panels that swapped *places*. Their
-/// rectangles swap with them, so the workspaces stay with the position rather
-/// than following the hardware. No identifier available here decides that one.
-/// `EnumDisplayDevicesW` gives a model name, not a serial, and on plenty of
-/// machines every panel reports `Generic PnP Monitor`, this user's included.
-fn same_panel(previous: &[Monitor], info: &MonitorInfo) -> Option<usize> {
-    previous
-        .iter()
-        .position(|m| m.size == info.size)
-        .or_else(|| {
-            previous
-                .iter()
-                .position(|m| !m.device.is_empty() && m.device == info.device_name)
-        })
-        .or_else(|| previous.iter().position(|m| m.id == info.id.0))
 }
 
 /// Where a tile that is fullscreen on another screen belongs.
@@ -733,6 +701,12 @@ pub struct WindowManager {
     /// The tiles that are fullscreen on another screen than their own, and
     /// where each goes back to. Kept while such a window is minimized.
     homes: HashMap<Hwnd, Home>,
+    /// The screens that went away, the one gone longest first.
+    lost: Vec<LostScreen>,
+    lost_key: u64,
+    /// Windows that were minimized when their screen came back: the handle of
+    /// that screen, and the workspace each belongs on.
+    homeward: HashMap<Hwnd, (isize, usize)>,
     /// Set while the user moves the focus: a command from a key or from
     /// `mochic`, the mouse with focus follows mouse, or a scratchpad they
     /// started. Mochi's own focus moves wait while a fullscreen window or one
@@ -918,6 +892,9 @@ impl WindowManager {
             floats_for_life: HashSet::new(),
             floats_owed: HashSet::new(),
             homes: HashMap::new(),
+            lost: Vec::new(),
+            lost_key: 0,
+            homeward: HashMap::new(),
             asked_by_user: false,
             adopting: false,
             asked: None,
@@ -1237,6 +1214,9 @@ impl WindowManager {
         // just been switched off underneath it, and the next toggle would read
         // the stale value and write the state it was already in.
         self.visual_config = keeping_visuals(loaded.config.clone(), &self.visual_config);
+        for lost in &mut self.lost {
+            lost.stale = true;
+        }
         self.ask(self.visuals.faded());
         self.visuals.set_settings(&self.visual_config);
         self.session.app_config_path.clone_from(&loaded.app_path);
@@ -1471,6 +1451,7 @@ impl WindowManager {
 
         let slow = self.core.rules.is_slow(&window.info());
         let (monitor, workspace) = self.destination(info, &window);
+        self.homeward.remove(&info.hwnd);
         let before = self.focus();
         match self.core.add_window_to(monitor, workspace, window) {
             Ok(mut changes) => {
@@ -1577,6 +1558,13 @@ impl WindowManager {
     fn destination(&self, info: &WindowInfo, window: &Window) -> (usize, usize) {
         if let Some(routed) = self.routed_by_rule(info, window) {
             return routed;
+        }
+        if let Some(home) = self.homeward.get(&info.hwnd).and_then(|(id, workspace)| {
+            let monitor = self.core.monitor_idx_for_id(*id)?;
+            self.core.workspace(monitor, *workspace).ok()?;
+            Some((monitor, *workspace))
+        }) {
+            return home;
         }
 
         let monitor = info
@@ -2959,6 +2947,7 @@ impl WindowManager {
                     self.appeared.remove(&hwnd);
                     self.floats_for_life.remove(&hwnd);
                     self.floats_owed.remove(&hwnd);
+                    self.homeward.remove(&hwnd);
                     self.core.forget_choice(window_id(hwnd));
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
@@ -4370,8 +4359,7 @@ impl WindowManager {
     /// The monitor ring is rebuilt rather than replaced, so a monitor that is
     /// still there keeps its workspaces, its layouts and its padding. Monitors
     /// that went away hand their windows to the first remaining monitor, on the
-    /// same workspace index; that is best effort and deliberately simple,
-    /// because the alternative is losing track of a window entirely.
+    /// same workspace index, and get them back when they return.
     fn on_monitor_event(&mut self, kind: MonitorEventKind) {
         tracing::info!(event = kind.as_str(), "monitor event");
         let Ok(monitors) = self.platform.monitors() else {
@@ -4430,6 +4418,81 @@ impl WindowManager {
         self.apply_layout(&stranded);
     }
 
+    /// Takes the screens that are back out of the lost ones, each with the
+    /// windows that still are where its loss put them. What the user closed or
+    /// sent elsewhere since stays as it is.
+    fn take_back(
+        &mut self,
+        infos: &[MonitorInfo],
+        origins: &[Origin],
+        ring: &mut [Option<Monitor>],
+    ) -> BTreeMap<usize, LostScreen> {
+        // The one gone longest first: a screen that went later held its windows
+        // as well by then, and they are not its own.
+        let mut back = BTreeMap::new();
+        for at in 0..self.lost.len() {
+            if let Some(new) = origins.iter().position(|o| *o == Origin::Lost(at)) {
+                let onto = lost::whereabouts(&self.lost, self.lost[at].onto);
+                back.insert(at, (onto, infos[new].id.0));
+            }
+        }
+        let mut returned = BTreeMap::new();
+        for at in back.keys().rev() {
+            returned.insert(*at, self.lost.remove(*at));
+        }
+        let handles: HashMap<isize, isize> = returned
+            .iter()
+            .filter_map(|(at, lost)| Some((lost.screen.id, back.get(at)?.1)))
+            .collect();
+        for (id, _) in self.homeward.values_mut() {
+            *id = handles.get(id).copied().unwrap_or(*id);
+        }
+        for (at, (onto, id)) in back {
+            let Some(home) = returned.get_mut(&at) else {
+                continue;
+            };
+            // Another screen can go on being where the windows of this one went.
+            let mut landing = onto
+                .and_then(|idx| ring.get_mut(idx))
+                .and_then(Option::as_mut);
+            let mut count = 0;
+            for (idx, workspace) in home.screen.workspaces_mut().iter_mut().enumerate() {
+                if workspace.is_maximized() {
+                    // Its window took a tile where it went.
+                    workspace.toggle_maximize();
+                }
+                for window in workspace.all_window_ids().collect::<Vec<_>>() {
+                    let there = landing
+                        .as_mut()
+                        .and_then(|screen| screen.workspaces_mut().get_mut(idx))
+                        .and_then(|from| {
+                            let floats = from.floating_windows().iter().any(|w| w.id == window);
+                            from.remove_window(window).map(|now| (now, floats))
+                        });
+                    let Some((now, floats)) = there else {
+                        if self.minimized.contains(&handle(window)) {
+                            self.homeward.entry(handle(window)).or_insert((id, idx));
+                        }
+                        workspace.remove_window(window);
+                        continue;
+                    };
+                    count += 1;
+                    workspace.refresh_window(&now);
+                    // Floated or tiled by hand in the meantime, it stays so.
+                    let floated = workspace.floating_windows().iter().any(|w| w.id == window);
+                    if floats && !floated {
+                        workspace.float_window(window);
+                    } else if floated && !floats {
+                        workspace.remove_window(window);
+                        workspace.add_window(now);
+                    }
+                }
+            }
+            tracing::info!(count, "a screen is back, and its windows with it");
+        }
+        returned
+    }
+
     /// Answers which screens a fullscreen window let go of by it.
     fn rebuild_monitors(&mut self, infos: &[MonitorInfo]) -> Vec<usize> {
         // An empty enumeration is not the same as "there are no monitors": a mode
@@ -4443,44 +4506,47 @@ impl WindowManager {
             return Vec::new();
         }
 
-        // The focused screen's place in `previous`, followed through the carry below.
-        let mut focused_before = self.core.focused_indices().ok().map(|(monitor, _)| monitor);
-        let mut focused_after = None;
+        let origins = lost::match_screens(self.core.monitors().elements(), &self.lost, infos);
+        let focused_before = self.core.focused_indices().ok().map(|(monitor, _)| monitor);
+        let focused_after = origins
+            .iter()
+            .position(|origin| matches!(origin, Origin::Ring(idx) if Some(*idx) == focused_before));
 
         let mut previous = Vec::new();
         while let Some(monitor) = self.core.remove_monitor(0) {
-            previous.push(monitor);
+            previous.push(Some(monitor));
         }
 
         // How many workspaces the screens that are staying have, so a new one
         // is never the odd screen out with a single empty workspace.
         let usual_workspaces = previous
             .iter()
+            .flatten()
             .map(|monitor| monitor.workspaces().len())
             .max()
             .unwrap_or(1)
             .max(1);
 
+        let mut returned = self.take_back(infos, &origins, &mut previous);
+        let brought = !returned.is_empty();
+        let mut keys = HashMap::new();
         let mut fresh = Vec::new();
-        for info in infos {
-            let carried = same_panel(&previous, info);
-            let mut monitor = match carried {
-                Some(idx) => {
-                    match focused_before {
-                        Some(focused) if focused == idx => {
-                            focused_after = Some(self.core.monitors().len());
-                            focused_before = None;
-                        }
-                        Some(focused) if focused > idx => focused_before = Some(focused - 1),
-                        _ => {}
+        for (idx, (info, origin)) in infos.iter().zip(&origins).enumerate() {
+            let known = match origin {
+                Origin::Ring(at) => previous.get_mut(*at).and_then(Option::take),
+                Origin::Lost(at) => returned.remove(at).map(|lost| {
+                    keys.insert(lost.key, idx);
+                    if lost.stale {
+                        fresh.push(idx);
                     }
-                    previous.remove(idx)
-                }
-                None => {
-                    fresh.push(self.core.monitors().len());
-                    Monitor::new(info.id.0, info.size, info.work_area)
-                }
+                    lost.screen
+                }),
+                Origin::New => None,
             };
+            let mut monitor = known.unwrap_or_else(|| {
+                fresh.push(idx);
+                Monitor::new(info.id.0, info.size, info.work_area)
+            });
             apply_monitor_info(&mut monitor, info);
             self.core.add_monitor(monitor);
         }
@@ -4500,7 +4566,8 @@ impl WindowManager {
             }
         }
 
-        // Whatever was left behind on a monitor that is gone.
+        // Whatever was left behind on a monitor that is gone, remembered as it
+        // was and then moved to one that is here.
         //
         // Taken workspace by workspace, not window by window. Flattening the
         // vanished monitor through `all_windows` and re-adding each window
@@ -4510,7 +4577,38 @@ impl WindowManager {
         // whole screen collapsed into one stack. `Workspace::absorb` keeps the
         // containers, the stacks, the floating list and the modes, which is
         // what the model's own reconcile path has always done.
-        let vanished: Vec<Monitor> = previous;
+        let mut gone_keys = HashMap::new();
+        let mut vanished = Vec::new();
+        for (at, monitor) in previous.into_iter().enumerate() {
+            let Some(monitor) = monitor else { continue };
+            self.lost_key += 1;
+            gone_keys.insert(at, self.lost_key);
+            vanished.push(monitor);
+        }
+        for lost in &mut self.lost {
+            lost.onto = match lost.onto {
+                Onto::Ring(at) => origins
+                    .iter()
+                    .position(|origin| *origin == Origin::Ring(at))
+                    .map(Onto::Ring)
+                    .or_else(|| gone_keys.get(&at).map(|key| Onto::Lost(*key)))
+                    .unwrap_or(Onto::Ring(0)),
+                Onto::Lost(key) => keys.get(&key).map_or(lost.onto, |idx| Onto::Ring(*idx)),
+            };
+        }
+        let mut new_keys: Vec<u64> = gone_keys.into_values().collect();
+        new_keys.sort_unstable();
+        for (key, monitor) in new_keys.into_iter().zip(&vanished) {
+            self.lost.push(LostScreen {
+                key,
+                screen: monitor.clone(),
+                onto: Onto::Ring(0),
+                stale: false,
+            });
+        }
+        while self.lost.len() > lost::MAX_LOST {
+            lost::forget_oldest(&mut self.lost);
+        }
         let carried: usize = vanished
             .iter()
             .flat_map(|monitor| monitor.workspaces().iter())
@@ -4542,8 +4640,8 @@ impl WindowManager {
         // follows a display change only ever shows a window, so without this
         // everything that arrived on a workspace nobody is looking at stayed
         // on screen, untiled, over the surviving monitor's layout, while the
-        // model recorded it as hidden.
-        if carried > 0 {
+        // model recorded it as hidden. A screen that came back is the same.
+        if carried > 0 || brought {
             let visible: std::collections::BTreeSet<_> =
                 self.core.visible_window_ids().into_iter().collect();
             let mut settling = Changes::none();

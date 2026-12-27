@@ -34,8 +34,8 @@ has `mochic mcp` open before you start it.
 - Tiles windows in BSP, columns, rows, vertical stack, horizontal stack,
   ultrawide and grid layouts.
 - Moves the focus, moves windows and resizes them by direction.
-- Gives every monitor its own workspaces, and copes with a screen that is
-  unplugged and comes back.
+- Gives every monitor its own workspaces, and puts the windows of a screen that
+  was unplugged or asleep back on it when it returns.
 - Floats, maximizes, minimizes or monocles a window, and stacks several windows
   into one tile you cycle through.
 - Ignores, floats, manages or places windows by rules on their exe, class,
