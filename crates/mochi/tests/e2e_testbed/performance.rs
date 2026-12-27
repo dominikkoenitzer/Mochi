@@ -336,8 +336,9 @@ fn the_daemon_stays_within_its_performance_budget() {
                 Ok(())
             };
             // A first round fills whatever the daemon pools and caches, so the
-            // second one measures what keeps growing.
-            churn(20)?;
+            // second one measures what keeps growing. Five handles come once, up
+            // to a hundred windows in, and none after that for seven hundred more.
+            churn(120)?;
             let before = usage(pid)?;
             let before_borders = border_windows(pid);
             churn(100)?;
