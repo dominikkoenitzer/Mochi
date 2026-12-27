@@ -821,6 +821,17 @@ pub fn load_app_specific_configuration_reporting_unknown_keys(
     // A byte order mark in front, as a Windows editor saves it, is not JSON.
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::json(json, &e))?;
+    // A file of neither shape is wrong as a whole, so its error names where the file starts.
+    let one_shape = value.is_object()
+        || value
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(serde_json::Value::is_object));
+    if !one_shape && let Err(error) = AppSpecificConfiguration::deserialize(&value) {
+        return Err(Error::wrong_document(
+            json,
+            &crate::error::json_words(&error),
+        ));
+    }
     let mut warnings = Vec::new();
     let value = match value {
         serde_json::Value::Object(mut map) => {

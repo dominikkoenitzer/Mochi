@@ -658,17 +658,20 @@ impl Config {
         let shape: serde_json::Value =
             serde_json::from_str(json).map_err(|e| Error::json(json, &e))?;
         if !shape.is_object() {
-            return Err(Error::Json(format!(
-                "a configuration file has to be a JSON object, this one is {}",
-                match shape {
-                    serde_json::Value::Array(_) => "a list",
-                    serde_json::Value::String(_) => "a string",
-                    serde_json::Value::Number(_) => "a number",
-                    serde_json::Value::Bool(_) => "a boolean",
-                    serde_json::Value::Null => "null",
-                    serde_json::Value::Object(_) => unreachable!(),
-                }
-            )));
+            return Err(Error::wrong_document(
+                json,
+                &format!(
+                    "a configuration file has to be a JSON object, this one is {}",
+                    match shape {
+                        serde_json::Value::Array(_) => "a list",
+                        serde_json::Value::String(_) => "a string",
+                        serde_json::Value::Number(_) => "a number",
+                        serde_json::Value::Bool(_) => "a boolean",
+                        serde_json::Value::Null => "null",
+                        serde_json::Value::Object(_) => unreachable!(),
+                    }
+                ),
+            ));
         }
         serde_json::from_str(json).map_err(|e| Error::json(json, &e))
     }

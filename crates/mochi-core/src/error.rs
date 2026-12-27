@@ -100,6 +100,15 @@ impl Error {
             None => words,
         })
     }
+
+    /// A file that is the wrong kind of document as a whole: `words`, placed where the document starts.
+    #[must_use]
+    pub fn wrong_document(text: &str, words: &str) -> Self {
+        let before = &text[..text.len() - text.trim_start().len()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, str::len) + 1;
+        Self::Json(format!("{words} at line {line} column {column}"))
+    }
 }
 
 /// For failures that have no text to point into, such as a value turned into
@@ -164,7 +173,8 @@ pub fn plain_json_error(message: &str) -> String {
             plain.push_str(text);
         }
     }
-    plain
+    // A word echoed from the file may hold a line break: written as the file writes it, the error stays on one line.
+    plain.replace('\n', "\\n").replace('\r', "\\r")
 }
 
 /// The first stretch of `message` that holds text from the file, as a byte
