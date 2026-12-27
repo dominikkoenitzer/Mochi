@@ -3998,7 +3998,7 @@ impl WindowManager {
     /// its message is read. Following it all the same calls its workspace, that
     /// puts the next window away, and two workspaces call each other for ever.
     fn is_old_news(&self, hwnd: Hwnd) -> bool {
-        if !self.is_put_away(hwnd) {
+        if !self.is_put_away(hwnd) || !self.core.is_managed(window_id(hwnd)) {
             return false;
         }
         let Some(front) = self.platform.foreground_window().filter(|f| *f != hwnd) else {
@@ -4012,7 +4012,13 @@ impl WindowManager {
     /// A window took the foreground.
     fn window_focused(&mut self, hwnd: Hwnd) {
         if self.is_old_news(hwnd) {
-            tracing::debug!(%hwnd, "put away again since it had the keyboard");
+            tracing::debug!(%hwnd, "put away, and the keyboard is elsewhere by now");
+            // Whoever brought it back has left it: it stands over the workspace
+            // in view. One still hidden is not touched.
+            // In a pause nothing moves, its end sees to it.
+            if !self.core.is_paused {
+                self.hide_window(hwnd);
+            }
             return;
         }
         let previous = self.foreground.replace(hwnd);
@@ -16914,5 +16920,56 @@ alt + j : focus down
         platform.clear_history();
         takes_the_keyboard(&mut wm, &platform, 2);
         assert_eq!(platform.rect_of(Hwnd(2)), None);
+    }
+
+    #[test]
+    fn a_window_brought_back_and_left_at_once_does_not_stay_over_the_workspace() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Editor"), window(2, "Mail")], Hwnd(1));
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.handle_command(Command::MoveToWorkspace { index: 1 });
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            let away = if wm.we_hid(Hwnd(1)) { 1 } else { 2 };
+            sends(&mut wm, WindowEventKind::MinimizeStart, away);
+            // Clicked in the taskbar, and the other one before Mochi reads it.
+            platform.show(Hwnd(away), ShowState::Restore).unwrap();
+            in_front(&platform, 3 - away);
+            sends(&mut wm, WindowEventKind::MinimizeEnd, away);
+            sends(&mut wm, WindowEventKind::Foreground, away);
+            sends(&mut wm, WindowEventKind::Foreground, 3 - away);
+            assert!(wm.is_put_away(Hwnd(away)));
+            assert!(wm.is_still_hidden(Hwnd(away)), "{behaviour:?}: in view");
+            assert!(!wm.we_hid(Hwnd(3 - away)));
+
+            // In a pause nothing moves, and its end sees to it.
+            wm.handle_command(Command::TogglePause);
+            platform.show(Hwnd(away), ShowState::Restore).unwrap();
+            sends(&mut wm, WindowEventKind::Foreground, away);
+            assert!(!wm.is_still_hidden(Hwnd(away)), "{behaviour:?}: moved");
+            sends(&mut wm, WindowEventKind::Foreground, 3 - away);
+            wm.handle_command(Command::TogglePause);
+            assert!(wm.is_still_hidden(Hwnd(away)), "{behaviour:?}: left");
+        }
+    }
+
+    #[test]
+    fn a_window_taken_out_of_the_layout_is_not_put_away_for_old_news() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Mail")], Hwnd(1));
+        wm.handle_command(Command::Unmanage);
+        let out = if wm.core.is_managed(WindowId(1)) {
+            2
+        } else {
+            1
+        };
+        assert!(!wm.core.is_managed(WindowId(out)));
+        // Still on record, from a return that has not landed.
+        record(&wm.hidden).hide(Hwnd(out as isize), HidingBehaviour::Minimize);
+        in_front(&platform, 3 - out as isize);
+        platform.clear_history();
+        sends(&mut wm, WindowEventKind::Foreground, out as isize);
+        assert!(!platform.is_minimized(Hwnd(out as isize)));
+        assert!(platform.shows.lock().unwrap().is_empty());
     }
 }
