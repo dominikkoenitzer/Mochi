@@ -717,6 +717,8 @@ pub struct WindowManager {
     /// window is destroyed, so a game that is minimized and restored is still
     /// floated when it comes back.
     floats_for_life: HashSet<Hwnd>,
+    /// Those a pause kept from being floated, for its end.
+    floats_owed: HashSet<Hwnd>,
     /// The tiles that are fullscreen on another screen than their own, and
     /// where each goes back to. Kept while such a window is minimized.
     homes: HashMap<Hwnd, Home>,
@@ -901,6 +903,7 @@ impl WindowManager {
             fullscreen: BTreeMap::new(),
             appeared: HashMap::new(),
             floats_for_life: HashSet::new(),
+            floats_owed: HashSet::new(),
             homes: HashMap::new(),
             asked_by_user: false,
             adopting: false,
@@ -2930,6 +2933,7 @@ impl WindowManager {
                     self.minimized.remove(&hwnd);
                     self.appeared.remove(&hwnd);
                     self.floats_for_life.remove(&hwnd);
+                    self.floats_owed.remove(&hwnd);
                     self.core.forget_choice(window_id(hwnd));
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
@@ -2957,6 +2961,16 @@ impl WindowManager {
                 }
             }
             WindowEventKind::Created | WindowEventKind::Shown | WindowEventKind::Uncloaked => {
+                // Only these say that a window is new. One Mochi left alone
+                // before the pause can move or be restored in it as well.
+                if self.core.is_paused
+                    && kind != WindowEventKind::Uncloaked
+                    && !self.core.is_managed(window_id(hwnd))
+                {
+                    self.appeared
+                        .entry(hwnd)
+                        .or_insert_with(std::time::Instant::now);
+                }
                 self.window_appeared(hwnd);
             }
             WindowEventKind::MinimizeStart => {
@@ -3583,7 +3597,7 @@ impl WindowManager {
 
     /// Settles what went fullscreen or left it during a pause.
     fn settle_tiles(&mut self) {
-        for hwnd in self.floats_for_life.clone() {
+        for hwnd in std::mem::take(&mut self.floats_owed) {
             let id = window_id(hwnd);
             if self.core.is_managed(id) && !self.is_floating(id) {
                 self.float_for_life(hwnd);
@@ -3632,8 +3646,8 @@ impl WindowManager {
         self.appeared.remove(&hwnd);
         self.floats_for_life.insert(hwnd);
         if self.core.is_paused {
-            // The model refuses every change while paused, the end of the
-            // pause makes up for it.
+            // The model refuses every change while paused.
+            self.floats_owed.insert(hwnd);
             return;
         }
         match self.core.float_window(window_id(hwnd)) {
@@ -3958,9 +3972,6 @@ impl WindowManager {
         {
             return;
         }
-        self.appeared
-            .entry(hwnd)
-            .or_insert_with(std::time::Instant::now);
         if !self.just_appeared(hwnd) {
             return;
         }
@@ -3983,8 +3994,27 @@ impl WindowManager {
         }
     }
 
+    /// Whether a window Mochi put away has lost the keyboard again by the time
+    /// its message is read. Following it all the same calls its workspace, that
+    /// puts the next window away, and two workspaces call each other for ever.
+    fn is_old_news(&self, hwnd: Hwnd) -> bool {
+        if !self.is_put_away(hwnd) {
+            return false;
+        }
+        let Some(front) = self.platform.foreground_window().filter(|f| *f != hwnd) else {
+            return false;
+        };
+        // A dialog of its own has the keyboard for it.
+        let pid = |hwnd| self.platform.window_info(hwnd).ok().map(|info| info.pid);
+        self.core.is_managed(window_id(front)) || pid(front) != pid(hwnd)
+    }
+
     /// A window took the foreground.
     fn window_focused(&mut self, hwnd: Hwnd) {
+        if self.is_old_news(hwnd) {
+            tracing::debug!(%hwnd, "put away again since it had the keyboard");
+            return;
+        }
         let previous = self.foreground.replace(hwnd);
         self.scratchpad_lost_focus(previous, hwnd);
         if self.scratchpad_holding(hwnd).is_some() {
@@ -16476,7 +16506,7 @@ alt + j : focus down
         );
         wm.handle_command(Command::FocusMonitor { index: 0 });
         wm.handle_command(Command::StackAll);
-        sends(&mut wm, WindowEventKind::Foreground, 1);
+        takes_the_keyboard(&mut wm, &platform, 1);
         let stack = |wm: &WindowManager| {
             let workspace = wm.core.workspace(0, 0).unwrap();
             assert_eq!(workspace.containers().len(), 1);
@@ -16530,7 +16560,7 @@ alt + j : focus down
             let before = row(&wm);
             for hwnd in leave {
                 // Hidden behind its stack it could not go anywhere.
-                sends(&mut wm, WindowEventKind::Foreground, hwnd);
+                takes_the_keyboard(&mut wm, &platform, hwnd);
                 change(&platform, hwnd, |w| w.monitor = Some(MonitorId(2)));
                 goes_fullscreen(&platform, Hwnd(hwnd), portrait_screen().size);
                 sends(&mut wm, WindowEventKind::LocationChange, hwnd);
@@ -16748,5 +16778,111 @@ alt + j : focus down
         assert!(main_screen().size.intersects(&mail));
         assert_eq!(platform.rect_of(Hwnd(1)), None, "the game was moved");
         assert_eq!(platform.rect_of(Hwnd(2)), None);
+    }
+
+    /// Brings a window to the front of the made-up desktop, and says so.
+    fn takes_the_keyboard(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize) {
+        in_front(platform, hwnd);
+        sends(wm, WindowEventKind::Foreground, hwnd);
+    }
+
+    fn in_front(platform: &FakePlatform, hwnd: isize) {
+        let mut windows = platform.windows.lock().unwrap();
+        let at = windows.iter().position(|w| w.hwnd == Hwnd(hwnd)).unwrap();
+        let window = windows.remove(at);
+        windows.insert(0, window);
+    }
+
+    #[test]
+    fn a_game_the_user_maximized_by_command_stays_maximized() {
+        let (mut wm, platform) = manager(vec![window(2, "Editor")]);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .insert(0, window(1, "Game"));
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::Created, 1);
+        assert!(wm.is_floating(WindowId(1)));
+        leaves_fullscreen(&platform, Hwnd(1));
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        settle_retiles(&mut wm);
+        takes_the_keyboard(&mut wm, &platform, 1);
+        wm.handle_command(Command::ToggleMaximize);
+        let maximized = |wm: &WindowManager| {
+            let workspace = wm.core.workspace(0, 0).unwrap();
+            workspace.maximized_window().map(|w| w.id) == Some(WindowId(1))
+        };
+        assert!(maximized(&wm));
+        wm.handle_command(Command::TogglePause);
+        wm.handle_command(Command::TogglePause);
+        assert!(maximized(&wm), "lost to a pause");
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        settle_retiles(&mut wm);
+        assert!(maximized(&wm), "lost to a display change");
+    }
+
+    #[test]
+    fn a_window_older_than_the_pause_is_no_game_for_a_video_in_it() {
+        for minimized in [true, false] {
+            let mut browser = window(1, "Browser");
+            browser.minimized = minimized;
+            // Not taken in before the pause, for one reason or the other.
+            browser.cloaked = !minimized;
+            let (mut wm, platform) = manager(vec![browser, window(2, "Editor")]);
+            assert!(!wm.core.is_managed(WindowId(1)));
+            wm.handle_command(Command::TogglePause);
+            change(&platform, 1, |w| {
+                w.minimized = false;
+                w.cloaked = false;
+            });
+            let kind = if minimized {
+                WindowEventKind::MinimizeEnd
+            } else {
+                WindowEventKind::Uncloaked
+            };
+            sends(&mut wm, kind, 1);
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+            sends(&mut wm, WindowEventKind::LocationChange, 1);
+            goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+            sends(&mut wm, WindowEventKind::LocationChange, 1);
+            leaves_fullscreen(&platform, Hwnd(1));
+            sends(&mut wm, WindowEventKind::LocationChange, 1);
+            wm.handle_command(Command::TogglePause);
+            settle_retiles(&mut wm);
+            assert!(wm.core.is_managed(WindowId(1)));
+            assert!(!wm.is_floating(WindowId(1)), "minimized: {minimized}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_lost_the_keyboard_again_calls_no_workspace_back() {
+        let (mut wm, platform) = manager_focused_on(
+            vec![
+                process_window(1, "Editor", 10),
+                process_window(2, "Mail", 20),
+            ],
+            Hwnd(1),
+        );
+        wm.handle_command(Command::MoveToWorkspace { index: 1 });
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        let elsewhere = if wm.we_hid(Hwnd(1)) { 1 } else { 2 };
+        assert!(wm.is_put_away(Hwnd(elsewhere)));
+        in_front(&platform, 3 - elsewhere);
+        sends(&mut wm, WindowEventKind::Foreground, elsewhere);
+        assert!(wm.is_put_away(Hwnd(elsewhere)), "followed old news");
+        assert_ne!(wm.foreground, Some(Hwnd(elsewhere)));
+        // Two windows of one program are no different.
+        change(&platform, 1, |w| w.pid = 10);
+        change(&platform, 2, |w| w.pid = 10);
+        sends(&mut wm, WindowEventKind::Foreground, elsewhere);
+        assert!(wm.is_put_away(Hwnd(elsewhere)), "followed old news");
+
+        // A dialog of its own took the keyboard from it: that is still the user.
+        let mut dialog = process_window(9, "Open", 10);
+        dialog.style = 0;
+        platform.windows.lock().unwrap().insert(0, dialog);
+        sends(&mut wm, WindowEventKind::Foreground, elsewhere);
+        assert!(!wm.is_put_away(Hwnd(elsewhere)), "left behind its dialog");
     }
 }
