@@ -22,8 +22,9 @@ use crate::rules::RuleDecision;
 pub struct TilePlace {
     workspace: usize,
     container: usize,
-    /// Another window of its stack.
+    /// Another window of its stack, and its own place among them.
     beside: Option<WindowId>,
+    in_stack: usize,
     sizes: Vec<Option<Rect>>,
 }
 
@@ -1646,6 +1647,11 @@ impl State {
                     .containers()
                     .get(container)
                     .and_then(|c| c.window_ids().find(|other| *other != id)),
+                in_stack: source
+                    .containers()
+                    .get(container)
+                    .and_then(|c| c.idx_for(id))
+                    .unwrap_or_default(),
                 sizes: (0..source.containers().len())
                     .map(|idx| source.resize_dimension(idx))
                     .collect(),
@@ -1711,7 +1717,7 @@ impl State {
                     .and_then(|other| destination.container_idx_for_window(other));
                 if let Some(stack) = stack.and_then(|idx| destination.containers_mut().get_mut(idx))
                 {
-                    stack.add_window(window);
+                    stack.insert_window(place.in_stack, window);
                 } else {
                     let at = place.container.min(destination.containers().len());
                     destination.insert_window(at, window);

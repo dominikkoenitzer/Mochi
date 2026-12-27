@@ -16384,4 +16384,31 @@ alt + j : focus down
             assert!(wm.homes.is_empty());
         }
     }
+
+    #[test]
+    fn a_tile_goes_back_to_its_place_in_the_stack() {
+        let (mut wm, platform) = manager_on(
+            vec![
+                window(2, "Editor"),
+                window(1, "Player"),
+                window(4, "Notes"),
+                window_on_portrait(3, "Portrait"),
+            ],
+            vec![main_screen(), portrait_screen()],
+        );
+        wm.handle_command(Command::FocusMonitor { index: 0 });
+        wm.handle_command(Command::StackAll);
+        sends(&mut wm, WindowEventKind::Foreground, 1);
+        let stack = |wm: &WindowManager| {
+            let workspace = wm.core.workspace(0, 0).unwrap();
+            assert_eq!(workspace.containers().len(), 1);
+            workspace.all_window_ids().collect::<Vec<_>>()
+        };
+        let before = stack(&wm);
+        plays_on_the_other_screen(&mut wm, &platform);
+        assert_eq!(stack(&wm).len(), 2);
+        give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
+        settle_retiles(&mut wm);
+        assert_eq!(stack(&wm), before);
+    }
 }
