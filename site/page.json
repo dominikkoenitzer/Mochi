@@ -1,7 +1,6 @@
 {
   "slug": "mochi",
   "name": "Mochi",
-  "url": "https://get-mochi.vercel.app/",
   "description": "Mochi arranges every open window side by side so nothing overlaps, and you move between them from the keyboard.",
   "colours": {
     "light": {

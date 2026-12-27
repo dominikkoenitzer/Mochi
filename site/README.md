@@ -1,6 +1,6 @@
 # Download page
 
-The page behind https://get-mochi.vercel.app: static files, no build step on the server.
+The app's own page: static files, no build step. It is not hosted on its own any more.
 It names no author and does not link to this repository.
 
 - `page.json` holds every word on the page and which screenshots it shows.
@@ -50,5 +50,4 @@ It names no author and does not link to this repository.
   npx playwright test
   ```
 
-Vercel deploys this folder whenever a push to main changes it. `.vercelignore` keeps this README,
-`build.py`, `page.json` and `test/` off the site.
+`llms.txt` and the skill files are read straight from main.
