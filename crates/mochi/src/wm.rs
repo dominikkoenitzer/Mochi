@@ -3968,11 +3968,8 @@ impl WindowManager {
         if !self.core.is_paused
             || !self.core.fullscreen_passthrough
             || self.core.is_managed(window_id(hwnd))
-            || self.routed.contains(&hwnd)
+            || !self.just_appeared(hwnd)
         {
-            return;
-        }
-        if !self.just_appeared(hwnd) {
             return;
         }
         let Some(shape) = self.platform.window_shape(hwnd) else {
@@ -6743,6 +6740,8 @@ mod tests {
         /// How many entries it held at each of those moments.
         record_seen: Mutex<Vec<usize>>,
         under_pointer: Mutex<Option<Hwnd>>,
+        /// Windows names no window in front, as it does in between two.
+        nobody_in_front: std::sync::atomic::AtomicBool,
         button_held: std::sync::atomic::AtomicBool,
         /// Windows that refuse to be hidden.
         unhidable: Mutex<Vec<Hwnd>>,
@@ -6796,6 +6795,7 @@ mod tests {
                 record_watch: Mutex::new(None),
                 record_seen: Mutex::new(Vec::new()),
                 under_pointer: Mutex::new(None),
+                nobody_in_front: false.into(),
                 button_held: false.into(),
                 unhidable: Mutex::new(Vec::new()),
                 stays_hidden: Mutex::new(Vec::new()),
@@ -6969,6 +6969,9 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("no such window"))
         }
         fn foreground_window(&self) -> Option<Hwnd> {
+            if self.nobody_in_front.load(Ordering::SeqCst) {
+                return None;
+            }
             self.windows.lock().unwrap().first().map(|w| w.hwnd)
         }
         fn window_at(&self, _x: i32, _y: i32) -> Option<Hwnd> {
@@ -16890,6 +16893,15 @@ alt + j : focus down
         platform.windows.lock().unwrap().insert(0, dialog);
         sends(&mut wm, WindowEventKind::Foreground, elsewhere);
         assert!(!wm.is_put_away(Hwnd(elsewhere)), "left behind its dialog");
+
+        // Nobody in front is no reason to doubt the message.
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        let elsewhere = if wm.we_hid(Hwnd(1)) { 1 } else { 2 };
+        assert!(wm.is_put_away(Hwnd(elsewhere)));
+        platform.nobody_in_front.store(true, Ordering::SeqCst);
+        sends(&mut wm, WindowEventKind::Foreground, elsewhere);
+        assert!(!wm.is_put_away(Hwnd(elsewhere)), "a click was lost");
     }
 
     #[test]
@@ -16957,6 +16969,7 @@ alt + j : focus down
     fn a_window_taken_out_of_the_layout_is_not_put_away_for_old_news() {
         let (mut wm, platform) =
             manager_focused_on(vec![window(1, "Editor"), window(2, "Mail")], Hwnd(1));
+        wm.core.window_hiding_behaviour = HidingBehaviour::Minimize;
         wm.handle_command(Command::Unmanage);
         let out = if wm.core.is_managed(WindowId(1)) {
             2
@@ -16965,11 +16978,11 @@ alt + j : focus down
         };
         assert!(!wm.core.is_managed(WindowId(out)));
         // Still on record, from a return that has not landed.
-        record(&wm.hidden).hide(Hwnd(out as isize), HidingBehaviour::Minimize);
-        in_front(&platform, 3 - out as isize);
+        record(&wm.hidden).hide(Hwnd(out), HidingBehaviour::Minimize);
+        in_front(&platform, 3 - out);
         platform.clear_history();
-        sends(&mut wm, WindowEventKind::Foreground, out as isize);
-        assert!(!platform.is_minimized(Hwnd(out as isize)));
+        sends(&mut wm, WindowEventKind::Foreground, out);
+        assert!(!platform.is_minimized(Hwnd(out)));
         assert!(platform.shows.lock().unwrap().is_empty());
     }
 }
