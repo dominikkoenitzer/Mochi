@@ -45,6 +45,8 @@ Every release also carries `Mochi-x86_64-pc-windows-msvc.zip` with `mochi.exe`,
 anywhere, run `mochic quickstart` to write the default `mochi.json` and hotkey
 file, and then run `mochic start`, which starts the `mochi.exe` next to it.
 Nothing is registered: no PATH entry, no login start, no Start menu entry.
+When there is no `mochi.json` and no hotkey file yet, the first start writes the
+default hotkey file to `%USERPROFILE%\.config\mochi\hotkeys` and prints where.
 
 ## Watchdog
 
