@@ -254,15 +254,9 @@ impl Visuals {
                 .copied()
                 .partition(|&(target, _)| self.platform.is_silent(target));
             if !silent.is_empty() {
-                let mut moving = self
-                    .moving
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (target, _) in &silent {
-                    moving.remove(target);
-                    let _ = animator.cancel(handle(*target));
+                    self.stop_moving(*target);
                 }
-                drop(moving);
                 self.apply_direct(&silent);
             }
             if placements.is_empty() {
@@ -559,6 +553,17 @@ impl Visuals {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&target)
             .is_some_and(|move_| move_.until > std::time::Instant::now())
+    }
+
+    /// Leaves a window where it is now, its move unfinished.
+    pub fn stop_moving(&self, target: Hwnd) {
+        self.moving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&target);
+        if let Some(animator) = &self.animator {
+            let _ = animator.cancel(handle(target));
+        }
     }
 
     /// Whether moves are animated right now.
