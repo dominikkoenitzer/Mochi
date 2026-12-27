@@ -204,7 +204,7 @@ impl IdWithIdentifier {
                     pattern: self.id.clone(),
                     message: regex::Regex::new(&pattern)
                         .err()
-                        .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
+                        .map_or_else(|| "unknown".to_string(), |e| complaint(&e.to_string())),
                 });
             }
         }
@@ -300,6 +300,12 @@ impl MatchingRule {
             .iter()
             .try_for_each(IdWithIdentifier::validate)
     }
+}
+
+/// The last line of the regex library's error, which is the complaint: the lines above it draw the pattern again.
+fn complaint(text: &str) -> String {
+    let last = text.trim_end().rsplit('\n').next().unwrap_or(text);
+    last.strip_prefix("error: ").unwrap_or(last).to_string()
 }
 
 /// The metadata of one window, borrowed for the length of a rule check.

@@ -1745,7 +1745,7 @@ fn parse_failure(label: &str, text: &str, flattened: &str) -> String {
             Err(e) => e,
             Ok(_) => return format!("{label}: {flattened}"),
         },
-        // Any other shape is refused in words of its own, which carry no place.
+        // Any other shape is refused in words of its own, printed as they came.
         Ok(_) => return format!("{label}: {flattened}"),
     };
     position_block(label, text, &e)
