@@ -83,9 +83,13 @@ impl Drop for MouseTracker {
     }
 }
 
-/// The window under the pointer the last time that counted.
+/// The window under the pointer the last time that counted, and where the
+/// pointer was.
 #[derive(Debug, Default)]
-struct Hover(Option<Hwnd>);
+struct Hover {
+    window: Option<Hwnd>,
+    at: Option<(i32, i32)>,
+}
 
 impl Hover {
     /// The window to report, if the pointer came over another one.
@@ -93,11 +97,18 @@ impl Hover {
     /// Nothing counts while a button is held: a drag or a selection passes over
     /// windows the user does not mean. Once it is let go, only a window other
     /// than the one before the press is new.
-    fn over(&mut self, under: Hwnd, button_held: bool) -> Option<Hwnd> {
-        if button_held || self.0 == Some(under) {
+    ///
+    /// Nor does a window that changes under a pointer at rest: a notification
+    /// that comes and goes there is no wish of the user's.
+    fn over(&mut self, under: Hwnd, at: (i32, i32), button_held: bool) -> Option<Hwnd> {
+        if button_held || self.at == Some(at) {
             return None;
         }
-        self.0 = Some(under);
+        self.at = Some(at);
+        if self.window == Some(under) {
+            return None;
+        }
+        self.window = Some(under);
         Some(under)
     }
 }
@@ -112,7 +123,7 @@ fn poll_loop(tx: &EventSender, platform: &dyn Platform, enabled: &AtomicBool, st
         }
         if let Ok((x, y)) = platform.cursor_position()
             && let Some(under) = platform.window_at(x, y)
-            && let Some(hwnd) = hover.over(under, platform.is_button_held())
+            && let Some(hwnd) = hover.over(under, (x, y), platform.is_button_held())
             && tx.send(Event::MouseFocus { hwnd }).is_err()
         {
             return;
@@ -147,7 +158,7 @@ pub mod hook {
 
     thread_local! {
         static SENDER: RefCell<Option<EventSender>> = const { RefCell::new(None) };
-        static HOVER: RefCell<Hover> = const { RefCell::new(Hover(None)) };
+        static HOVER: RefCell<Hover> = const { RefCell::new(Hover { window: None, at: None }) };
     }
 
     unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -158,7 +169,10 @@ pub mod hook {
             if !window.0.is_null() {
                 let root = unsafe { GetAncestor(window, GA_ROOT) };
                 let hwnd = Hwnd(if root.0.is_null() { window.0 } else { root.0 } as isize);
-                let new = HOVER.with(|cell| cell.borrow_mut().over(hwnd, is_button_held()));
+                let new = HOVER.with(|cell| {
+                    cell.borrow_mut()
+                        .over(hwnd, (point.x, point.y), is_button_held())
+                });
                 if let Some(hwnd) = new {
                     SENDER.with(|cell| {
                         if let Some(tx) = cell.borrow().as_ref() {
@@ -258,20 +272,35 @@ mod tests {
     #[test]
     fn a_window_counts_once_when_the_pointer_comes_over_it() {
         let mut hover = Hover::default();
-        assert_eq!(hover.over(EDITOR, false), Some(EDITOR));
-        assert_eq!(hover.over(EDITOR, false), None);
-        assert_eq!(hover.over(BROWSER, false), Some(BROWSER));
+        assert_eq!(hover.over(EDITOR, (1, 0), false), Some(EDITOR));
+        assert_eq!(hover.over(EDITOR, (2, 0), false), None);
+        assert_eq!(hover.over(BROWSER, (3, 0), false), Some(BROWSER));
+    }
+
+    #[test]
+    fn a_window_that_changes_under_a_resting_pointer_does_not_count() {
+        let mut hover = Hover::default();
+        hover.over(EDITOR, (1, 0), false);
+        assert_eq!(hover.over(BROWSER, (1, 0), false), None);
+        assert_eq!(
+            hover.over(EDITOR, (2, 0), false),
+            None,
+            "it was there before"
+        );
+        assert_eq!(hover.over(BROWSER, (2, 0), false), None);
+        assert_eq!(hover.over(BROWSER, (3, 0), false), Some(BROWSER));
     }
 
     #[test]
     fn nothing_counts_while_a_button_is_held() {
         let mut hover = Hover::default();
-        hover.over(EDITOR, false);
-        assert_eq!(hover.over(BROWSER, true), None, "in the middle of a drag");
-        assert_eq!(hover.over(EDITOR, true), None);
-        assert_eq!(hover.over(EDITOR, false), None, "back where it began");
+        hover.over(EDITOR, (1, 0), false);
+        assert_eq!(hover.over(BROWSER, (5, 0), true), None, "during a drag");
+        assert_eq!(hover.over(EDITOR, (2, 0), true), None);
+        assert_eq!(hover.over(EDITOR, (2, 0), false), None, "back again");
 
-        assert_eq!(hover.over(BROWSER, true), None);
-        assert_eq!(hover.over(BROWSER, false), Some(BROWSER), "let go there");
+        assert_eq!(hover.over(BROWSER, (5, 0), true), None);
+        let let_go = hover.over(BROWSER, (5, 0), false);
+        assert_eq!(let_go, Some(BROWSER), "let go there");
     }
 }
