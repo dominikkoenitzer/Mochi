@@ -4001,7 +4001,15 @@ impl WindowManager {
         let Some(front) = self.platform.foreground_window().filter(|f| *f != hwnd) else {
             return false;
         };
-        // A dialog of its own has the keyboard for it.
+        // A dialog of its own has the keyboard for it. Some are drawn by a
+        // process of their own, such as the file picker, and only name their owner.
+        let owner = |hwnd: &Hwnd| self.platform.window_info(*hwnd).ok()?.owner;
+        if std::iter::successors(Some(front), owner)
+            .take(8)
+            .any(|w| w == hwnd)
+        {
+            return false;
+        }
         let pid = |hwnd| self.platform.window_info(hwnd).ok().map(|info| info.pid);
         self.core.is_managed(window_id(front)) || pid(front) != pid(hwnd)
     }
@@ -16984,5 +16992,28 @@ alt + j : focus down
         sends(&mut wm, WindowEventKind::Foreground, out);
         assert!(!platform.is_minimized(Hwnd(out)));
         assert!(platform.shows.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_window_whose_dialog_is_drawn_by_another_process_is_followed() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Minimize,
+            HidingBehaviour::Hide,
+        ] {
+            let (mut wm, platform) =
+                manager_focused_on(vec![window(1, "Editor"), window(2, "Mail")], Hwnd(1));
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.handle_command(Command::MoveToWorkspace { index: 1 });
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            let away = if wm.is_put_away(Hwnd(1)) { 1 } else { 2 };
+            // As the file picker of some apps: only its owner says whose it is.
+            let mut picker = window(9, "Open");
+            picker.owner = Some(Hwnd(away));
+            picker.pid = 4242;
+            platform.windows.lock().unwrap().insert(0, picker);
+            sends(&mut wm, WindowEventKind::Foreground, away);
+            assert!(!wm.is_put_away(Hwnd(away)), "{behaviour:?}: stayed away");
+        }
     }
 }
