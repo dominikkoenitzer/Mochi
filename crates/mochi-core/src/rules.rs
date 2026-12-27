@@ -116,7 +116,7 @@ impl IdWithIdentifier {
     /// `StartsWith`, `EndsWith`, `Contains` and `Regex`, so a single empty
     /// entry in `ignore_rules` would switch the whole window manager off.
     ///
-    /// `Exe` and `Path` are compared without regard to ASCII case, the way
+    /// `Exe` and `Path` are compared without regard to Unicode case, the way
     /// Windows compares file names, so `chat.exe` in a hand written rule
     /// finds the real `Chat.exe`. `Class` and `Title` stay byte exact.
     #[must_use]
@@ -939,7 +939,15 @@ const fn folds_case(kind: ApplicationIdentifier) -> bool {
 /// Lower cases `value` when the comparison folds case, and borrows it otherwise.
 fn fold_case(value: &str, fold: bool) -> Cow<'_, str> {
     if fold {
-        Cow::Owned(value.to_lowercase())
+        // Per character, so a sigma lowers the same at the end of a word as inside it,
+        // and a final sigma as σ, as the case-insensitive regex treats it.
+        Cow::Owned(
+            value
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(|c| if c == 'ς' { 'σ' } else { c })
+                .collect(),
+        )
     } else {
         Cow::Borrowed(value)
     }
@@ -1015,6 +1023,12 @@ mod tests {
             MatchingStrategy::Legacy,
         );
         assert!(re.matches(&w));
+        let dots = IdWithIdentifier::new(
+            ApplicationIdentifier::Title,
+            "Picture.in.Picture",
+            MatchingStrategy::Legacy,
+        );
+        assert!(dots.matches(&w));
     }
 
     #[test]

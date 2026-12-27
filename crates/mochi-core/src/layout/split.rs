@@ -838,4 +838,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn floors_that_fill_the_range_exactly_are_kept_as_they_are() {
+        let share = i64::from(share_floor(100, 2));
+        let mut out = [0_i64; 2];
+        kept_floors(100, share, &[95, 5], &[95, 5], &mut out);
+        assert_eq!(out, [95, 5]);
+        // A window asks for more, and the configured floors alone fill the range.
+        kept_floors(100, share, &[50, 50], &[70, 50], &mut out);
+        assert_eq!(out, [50, 50]);
+    }
 }

@@ -2574,4 +2574,108 @@ mod tests {
         .unwrap();
         assert!(empty_id.scratchpads.unwrap()[0].validate().is_err());
     }
+
+    #[test]
+    fn a_display_preference_can_name_the_gdi_device() {
+        let config = Config::from_json(
+            r#"{
+                "display_index_preferences": { "0": "\\\\.\\DISPLAY2" },
+                "monitors": [
+                    { "workspaces": [{ "name": "main" }] },
+                    { "workspaces": [{ "name": "side" }] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY1"));
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY2"));
+
+        assert_eq!(config.monitor_assignments(&state), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_monitor_no_entry_configures_is_reported_to_the_caller() {
+        let config =
+            Config::from_json(r#"{ "monitors": [{ "workspaces": [{ "name": "main" }] }] }"#)
+                .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY2"));
+
+        assert!(config.apply_to_monitor(&mut state, 0));
+        assert!(!config.apply_to_monitor(&mut state, 1));
+    }
+
+    #[test]
+    fn the_float_override_and_the_per_monitor_keys_reach_the_state() {
+        let config = Config::from_json(
+            r#"{
+                "float_override": true,
+                "monitors": [{
+                    "window_based_work_area_offset_limit": 7,
+                    "work_area_offset": { "left": 0, "top": 30, "right": 0, "bottom": 0 },
+                    "workspaces": [{ "container_padding": 13, "float_override": true }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        config.apply_to(&mut state);
+        assert!(state.float_override);
+        let monitor = state.monitors().get(0).unwrap();
+        assert_eq!(monitor.window_based_work_area_offset_limit, 7);
+        let workspace = monitor.workspaces().get(0).unwrap();
+        assert_eq!(workspace.container_padding, Some(13));
+        assert!(workspace.float_override);
+
+        let mut plugged_in = State::new();
+        plugged_in.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        assert!(config.apply_to_monitor(&mut plugged_in, 0));
+        let monitor = plugged_in.monitors().get(0).unwrap();
+        assert_eq!(monitor.window_based_work_area_offset_limit, 7);
+        assert_eq!(monitor.work_area_offset.map(|offset| offset.top), Some(30));
+    }
+
+    #[test]
+    fn an_entry_without_workspaces_leaves_the_fallback_to_the_caller() {
+        let config = Config::from_json(r#"{ "monitors": [{}] }"#).unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        assert!(!config.apply_to_monitor(&mut state, 0));
+    }
+
+    #[test]
+    fn an_unpinned_entry_keeps_its_own_position_past_a_held_entry() {
+        let config = Config::from_json(
+            r#"{
+                "display_index_preferences": { "1": "Not Attached" },
+                "monitors": [{}, {}, {}]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_monitor(wide_4k(1, r"\\.\DISPLAY1"));
+        state.add_monitor(pt2400hz_portrait(2, r"\\.\DISPLAY2"));
+        state.add_monitor(wide_4k(3, r"\\.\DISPLAY3"));
+        assert_eq!(
+            config.monitor_assignments(&state),
+            vec![Some(0), None, Some(2)]
+        );
+    }
+
+    #[test]
+    fn an_empty_display_preference_names_no_display() {
+        let config =
+            Config::from_json(r#"{ "display_index_preferences": { "0": "" }, "monitors": [{}] }"#)
+                .unwrap();
+        let mut state = State::new();
+        state.add_monitor(Monitor::new(
+            1,
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1040),
+        ));
+        assert_eq!(config.monitor_assignments(&state), vec![None]);
+    }
 }
