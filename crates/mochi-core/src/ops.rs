@@ -21,11 +21,84 @@ use crate::rules::RuleDecision;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TilePlace {
     workspace: usize,
-    container: usize,
-    /// Another window of its stack, and its own place among them.
-    beside: Option<WindowId>,
-    in_stack: usize,
+    /// The windows of every container then, its own among them.
+    row: Vec<Vec<WindowId>>,
     sizes: Vec<Option<Rect>>,
+}
+
+impl TilePlace {
+    fn on(source: &Workspace, workspace: usize) -> Self {
+        Self {
+            workspace,
+            row: rows_of(source),
+            sizes: (0..source.containers().len())
+                .map(|idx| source.resize_dimension(idx))
+                .collect(),
+        }
+    }
+
+    /// Whether the workspace still is as it was, but for the tiles that left.
+    fn still_fits(&self, source: &Workspace) -> bool {
+        let left: Vec<Vec<WindowId>> = self
+            .row
+            .iter()
+            .map(|stack| {
+                let here = |id: &WindowId| source.container_idx_for_window(*id).is_some();
+                stack.iter().copied().filter(here).collect::<Vec<_>>()
+            })
+            .filter(|stack| !stack.is_empty())
+            .collect();
+        left == rows_of(source)
+    }
+
+    /// Puts the window back between the neighbours it had. Numbers would not
+    /// do: another tile may have left or come since.
+    fn put_back(&self, destination: &mut Workspace, window: Window) {
+        let id = window.id;
+        let own = self.row.iter().position(|stack| stack.contains(&id));
+        let own = own.unwrap_or(self.row.len());
+        let find = |stack: &Vec<WindowId>, destination: &Workspace| {
+            stack
+                .iter()
+                .find_map(|other| destination.container_idx_for_window(*other))
+        };
+        let (before, rest) = self.row.split_at(own);
+        let stack = rest
+            .first()
+            .and_then(|own| Some((own, find(own, destination)?)));
+        if let Some((own, idx)) = stack
+            && let Some(container) = destination.containers_mut().get_mut(idx)
+        {
+            let in_front = own.iter().take_while(|other| **other != id);
+            let at = in_front
+                .filter_map(|other| container.idx_for(*other))
+                .max()
+                .map_or(0, |last| last + 1);
+            container.insert_window(at, window);
+        } else {
+            let at = before
+                .iter()
+                .rev()
+                .find_map(|stack| find(stack, destination))
+                .map(|idx| idx + 1)
+                .or_else(|| rest.iter().find_map(|stack| find(stack, destination)))
+                .unwrap_or_default();
+            destination.insert_window(at, window);
+        }
+        if rows_of(destination) == self.row {
+            for (idx, size) in self.sizes.iter().enumerate() {
+                destination.set_resize_dimension(idx, *size);
+            }
+        }
+    }
+}
+
+fn rows_of(workspace: &Workspace) -> Vec<Vec<WindowId>> {
+    workspace
+        .containers()
+        .iter()
+        .map(|container| container.window_ids().collect())
+        .collect()
 }
 
 impl State {
@@ -1607,17 +1680,19 @@ impl State {
     /// there. It floats, so the tiles there keep their places.
     ///
     /// Returns where it stood, for [`State::return_tile`], or `None` when it
-    /// had no tile.
+    /// had no tile. `away` are the places of tiles lent before: while nothing
+    /// else changed they know the row, and its sizes, from before any left.
     ///
     /// # Errors
     ///
     /// Returns an error when the window is not managed or the monitor does not
     /// exist.
-    pub fn lend_tile(
+    pub fn lend_tile<'a>(
         &mut self,
         id: WindowId,
         to: usize,
         focus: bool,
+        away: impl Iterator<Item = &'a TilePlace>,
     ) -> Result<(Changes, Option<TilePlace>)> {
         let (from, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
         let target = self
@@ -1638,24 +1713,17 @@ impl State {
         } else if source.monocle_container().is_some_and(|c| c.contains(id)) {
             source.toggle_monocle();
         }
-        let place = source
-            .container_idx_for_window(id)
-            .map(|container| TilePlace {
-                workspace,
-                container,
-                beside: source
-                    .containers()
-                    .get(container)
-                    .and_then(|c| c.window_ids().find(|other| *other != id)),
-                in_stack: source
-                    .containers()
-                    .get(container)
-                    .and_then(|c| c.idx_for(id))
-                    .unwrap_or_default(),
-                sizes: (0..source.containers().len())
-                    .map(|idx| source.resize_dimension(idx))
-                    .collect(),
-            });
+        let place = source.container_idx_for_window(id).map(|_| {
+            let known = |place: &&TilePlace| {
+                place.workspace == workspace
+                    && place.row.iter().flatten().any(|other| *other == id)
+                    && place.still_fits(source)
+            };
+            away.filter(known)
+                .max_by_key(|place| place.row.iter().flatten().count())
+                .cloned()
+                .unwrap_or_else(|| TilePlace::on(source, workspace))
+        });
         let Some(window) = source.remove_window(id) else {
             return Ok((Changes::none(), None));
         };
@@ -1711,23 +1779,7 @@ impl State {
         }
         let focused = destination.focused_window_id();
         match place.filter(|place| place.workspace == target) {
-            Some(place) => {
-                let stack = place
-                    .beside
-                    .and_then(|other| destination.container_idx_for_window(other));
-                if let Some(stack) = stack.and_then(|idx| destination.containers_mut().get_mut(idx))
-                {
-                    stack.insert_window(place.in_stack, window);
-                } else {
-                    let at = place.container.min(destination.containers().len());
-                    destination.insert_window(at, window);
-                }
-                if destination.containers().len() == place.sizes.len() {
-                    for (idx, size) in place.sizes.iter().enumerate() {
-                        destination.set_resize_dimension(idx, *size);
-                    }
-                }
-            }
+            Some(place) => place.put_back(destination, window),
             None => {
                 destination.add_window(window);
             }
@@ -4001,5 +4053,63 @@ mod tests {
         state.is_paused = true;
         assert!(!state.refile_floating(WindowId(1), 1, true).unwrap());
         assert_eq!(state.locate_window(WindowId(1)), Some((0, 0)));
+    }
+
+    /// Lends a window to the other screen, does `meanwhile`, takes it back.
+    fn row_after(state: &mut State, id: isize, meanwhile: impl FnOnce(&mut State)) -> Vec<isize> {
+        let none = std::iter::empty();
+        let (_, place) = state.lend_tile(WindowId(id), 1, false, none).unwrap();
+        meanwhile(state);
+        state
+            .return_tile(WindowId(id), 0, place.as_ref(), false)
+            .unwrap();
+        let row = rows_of(state.workspace(0, 0).unwrap());
+        row.into_iter().flatten().map(|id| id.0).collect()
+    }
+
+    #[test]
+    fn a_tile_goes_back_beside_the_neighbours_it_had() {
+        let mut state = with_windows(3);
+        assert_eq!(row_after(&mut state, 3, |_| ()), [1, 2, 3]);
+        // A tile that came to the front of the row does not come between.
+        let front = |state: &mut State| {
+            let workspace = state.workspace_mut(0, 0).unwrap();
+            workspace.insert_window(0, Window::new(9));
+        };
+        assert_eq!(row_after(&mut state, 1, front), [9, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_size_from_before_is_not_put_on_another_row() {
+        let mut state = with_windows(3);
+        let sized = Some(Rect::new(0, 0, 100, 0));
+        let workspace = state.workspace_mut(0, 0).unwrap();
+        workspace.set_resize_dimension(1, sized);
+        row_after(&mut state, 1, |state| {
+            state.remove_window(WindowId(3)).unwrap();
+            let workspace = state.workspace_mut(0, 0).unwrap();
+            workspace.clear_resize_dimensions();
+        });
+        let workspace = state.workspace(0, 0).unwrap();
+        assert_eq!(workspace.resize_dimension(1), None);
+    }
+
+    #[test]
+    fn a_row_that_changed_since_another_tile_left_is_read_anew() {
+        let mut state = with_windows(3);
+        let none = std::iter::empty();
+        let (_, first) = state.lend_tile(WindowId(1), 1, false, none).unwrap();
+        // The two that stayed change places: 3, 2.
+        let workspace = state.workspace_mut(0, 0).unwrap();
+        let moved = workspace.remove_window(WindowId(3)).unwrap();
+        workspace.insert_window(0, moved);
+        let (_, second) = state
+            .lend_tile(WindowId(2), 1, false, first.iter())
+            .unwrap();
+        state
+            .return_tile(WindowId(2), 0, second.as_ref(), false)
+            .unwrap();
+        let row = rows_of(state.workspace(0, 0).unwrap());
+        assert_eq!(row, [[WindowId(3)], [WindowId(2)]]);
     }
 }

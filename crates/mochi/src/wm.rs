@@ -3482,7 +3482,12 @@ impl WindowManager {
                 .map(|m| (m.id, m.device.clone()));
             let in_front = self.platform.foreground_window() == Some(hwnd);
             self.core
-                .lend_tile(id, screen, in_front)
+                .lend_tile(
+                    id,
+                    screen,
+                    in_front,
+                    self.homes.values().map(|home| &home.place),
+                )
                 .map(|(changes, place)| {
                     if !away && let (Some((monitor, device)), Some(place)) = (home, place) {
                         self.homes.insert(
@@ -16410,5 +16415,61 @@ alt + j : focus down
         give_back_after_fullscreen(&mut wm, &platform, Hwnd(1));
         settle_retiles(&mut wm);
         assert_eq!(stack(&wm), before);
+    }
+
+    #[test]
+    fn two_tiles_away_at_once_come_back_in_their_order_and_size() {
+        for (stacked, leave, back) in [
+            (false, [1, 2], [1, 2]),
+            (false, [1, 2], [2, 1]),
+            (false, [2, 1], [1, 2]),
+            (false, [2, 1], [2, 1]),
+            (true, [1, 2], [1, 2]),
+            (true, [2, 1], [1, 2]),
+        ] {
+            let (mut wm, platform) = manager_on(
+                vec![
+                    window(1, "Player"),
+                    window(2, "Editor"),
+                    window(4, "Notes"),
+                    window_on_portrait(3, "Portrait"),
+                ],
+                vec![main_screen(), portrait_screen()],
+            );
+            wm.handle_command(Command::FocusMonitor { index: 0 });
+            if stacked {
+                wm.handle_command(Command::StackAll);
+            } else {
+                let sized = Some(Rect::new(0, 0, 100, 0));
+                let workspace = wm.core.workspace_mut(0, 0).unwrap();
+                workspace.set_resize_dimension(0, sized);
+            }
+            let row = |wm: &WindowManager| {
+                let workspace = wm.core.workspace(0, 0).unwrap();
+                let stacks = workspace.containers().iter().enumerate();
+                stacks
+                    .map(|(idx, stack)| {
+                        let ids = stack.window_ids().collect::<Vec<_>>();
+                        (ids, workspace.resize_dimension(idx))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = row(&wm);
+            for hwnd in leave {
+                // Hidden behind its stack it could not go anywhere.
+                sends(&mut wm, WindowEventKind::Foreground, hwnd);
+                change(&platform, hwnd, |w| w.monitor = Some(MonitorId(2)));
+                goes_fullscreen(&platform, Hwnd(hwnd), portrait_screen().size);
+                sends(&mut wm, WindowEventKind::LocationChange, hwnd);
+                assert_eq!(screen_of(&wm, hwnd), Some(1), "{stacked} {leave:?} {hwnd}");
+            }
+            for hwnd in back {
+                leaves_fullscreen(&platform, Hwnd(hwnd));
+                sends(&mut wm, WindowEventKind::LocationChange, hwnd);
+            }
+            settle_retiles(&mut wm);
+            assert_eq!(row(&wm), before, "{stacked} {leave:?} {back:?}");
+            assert!(wm.homes.is_empty());
+        }
     }
 }
