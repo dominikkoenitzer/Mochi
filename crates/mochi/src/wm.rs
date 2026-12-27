@@ -6001,6 +6001,9 @@ impl WindowManager {
         if self.platform.outranks_us(hwnd) {
             return Response::error(SCRATCHPAD_ELEVATED);
         }
+        if self.was_hidden_by_its_program(hwnd) {
+            return self.reopen_scratchpad(index, hwnd);
+        }
         if self.we_hid(hwnd) || !self.platform.is_on_screen(hwnd) {
             return self.summon_scratchpad(index);
         }
@@ -6018,6 +6021,36 @@ impl WindowManager {
         } else {
             self.dismiss_scratchpad(index, true)
         }
+    }
+
+    /// Whether the program took its window off screen, as one does that closes
+    /// to the tray. Hidden by Mochi in the same way, the two look alike.
+    fn was_hidden_by_its_program(&self, hwnd: Hwnd) -> bool {
+        record(&self.hidden).behaviour_of(hwnd) != Some(HidingBehaviour::Hide)
+            && self
+                .platform
+                .window_info(hwnd)
+                .is_ok_and(|info| !info.visible)
+    }
+
+    /// A toggle for a scratchpad whose program hid the window. Started again it
+    /// shows the window itself, or opens another. Without a command, Mochi
+    /// shows it.
+    fn reopen_scratchpad(&mut self, index: usize, hwnd: Hwnd) -> Response {
+        // What Mochi did to it as well has to go first.
+        if self.we_hid(hwnd) {
+            self.show_window(hwnd);
+        }
+        if self.scratchpads[index].config.command.is_some() {
+            tracing::info!(%hwnd, name = %self.scratchpads[index].config.name, "the program hid the scratchpad window");
+            self.scratchpads[index].hwnd = None;
+            return self.find_or_start_scratchpad(index);
+        }
+        self.ask([hwnd]);
+        if let Err(e) = self.platform.show(hwnd, ShowState::ShowNoActivate) {
+            return Response::error(e);
+        }
+        self.summon_scratchpad(index)
     }
 
     /// A toggle for a scratchpad that holds no window: take one that already
@@ -16470,6 +16503,74 @@ alt + j : focus down
             settle_retiles(&mut wm);
             assert_eq!(row(&wm), before, "{stacked} {leave:?} {back:?}");
             assert!(wm.homes.is_empty());
+        }
+    }
+
+    fn hides_itself(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize) {
+        change(platform, hwnd, |w| w.visible = false);
+        sends(wm, WindowEventKind::Hidden, hwnd);
+    }
+
+    #[test]
+    fn a_scratchpad_whose_program_hid_its_window_is_started_again() {
+        // Closed to the tray in view, and after its key had put it away.
+        for away in [false, true] {
+            let (mut wm, platform) = scratch_manager(vec![
+                process_window(1, "Editor", 10),
+                process_window(2, "scratch", 20),
+            ]);
+            toggle(&mut wm);
+            if away {
+                toggle(&mut wm);
+                assert!(wm.we_hid(Hwnd(2)));
+            }
+            hides_itself(&mut wm, &platform, 2);
+
+            assert_eq!(toggle(&mut wm), Response::Ok);
+            assert_eq!(*wm.launched.lock().unwrap(), [SCRATCH_COMMAND]);
+            assert_eq!(toggle(&mut wm), Response::Ok);
+            assert_eq!(wm.launched.lock().unwrap().len(), 1, "started twice");
+
+            // The program that still runs shows the window it had.
+            change(&platform, 2, |w| w.visible = true);
+            sends(&mut wm, WindowEventKind::Shown, 2);
+            assert_eq!(wm.scratchpad_holding(Hwnd(2)), Some(0));
+            assert!(platform.is_on_screen(Hwnd(2)), "away: {away}");
+            assert_eq!(platform.focused.lock().unwrap().last(), Some(&Hwnd(2)));
+        }
+    }
+
+    #[test]
+    fn a_scratchpad_without_a_command_shows_the_window_its_program_hid() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(1, "Editor", 10),
+            process_window(2, "scratch", 20),
+        ]);
+        wm.scratchpads[0].config.command = None;
+        toggle(&mut wm);
+        hides_itself(&mut wm, &platform, 2);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert!(platform.is_on_screen(Hwnd(2)));
+        assert_eq!(platform.focused.lock().unwrap().last(), Some(&Hwnd(2)));
+    }
+
+    #[test]
+    fn a_scratchpad_mochi_hid_is_never_started_again() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Hide,
+            HidingBehaviour::Minimize,
+        ] {
+            let (mut wm, platform) = scratch_manager(vec![
+                process_window(1, "Editor", 10),
+                process_window(2, "scratch", 20),
+            ]);
+            wm.core.window_hiding_behaviour = behaviour;
+            for _ in 0..3 {
+                assert_eq!(toggle(&mut wm), Response::Ok);
+            }
+            assert!(wm.launched.lock().unwrap().is_empty(), "{behaviour:?}");
+            assert!(platform.is_on_screen(Hwnd(2)), "{behaviour:?}");
         }
     }
 }
