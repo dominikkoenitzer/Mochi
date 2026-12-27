@@ -15,7 +15,7 @@ Mochi takes the first of these that applies:
 3. `%USERPROFILE%\.config\mochi\hotkeys`
 4. `%USERPROFILE%\.config\mochi\whkdrc`, the name a standalone hotkey daemon used
 
-`mochic quickstart` (and the installer) writes the default file when there is none, and never overwrites one. `mochi --no-hotkeys` or `mochic start --no-hotkeys` starts the daemon with no keys bound.
+`mochic quickstart` (and the installer) writes the default file when there is none, and never overwrites one. `mochi --no-hotkeys` or `mochic start --no-hotkeys` starts the daemon with no keys bound, and so does an empty hotkey file. The first `mochic start` of an unpacked copy with neither `mochi.json` nor a hotkey file writes the default one, and writes it again after it was deleted as long as there is no `mochi.json`.
 
 Saving the file reloads it at once. `mochic reload-configuration` (`alt + shift + r`) re-reads it on demand. Every reload returns to the default mode.
 
