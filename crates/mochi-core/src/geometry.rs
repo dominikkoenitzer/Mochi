@@ -134,6 +134,7 @@ impl std::str::FromStr for Direction {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
+#[serde(remote = "Self")]
 pub struct Offset {
     /// Pixels taken off the left edge.
     #[serde(default)]
@@ -148,6 +149,8 @@ pub struct Offset {
     #[serde(default)]
     pub bottom: i32,
 }
+
+object_only!(Offset, Rect);
 
 impl Offset {
     /// A new offset.
@@ -219,6 +222,7 @@ const fn within_edge_limit(edge: i32) -> i32 {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
+#[serde(remote = "Self")]
 pub struct Rect {
     /// The inclusive left edge.
     pub left: i32,

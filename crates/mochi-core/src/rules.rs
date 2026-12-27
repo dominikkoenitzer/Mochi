@@ -79,6 +79,7 @@ pub enum MatchingStrategy {
 
 /// One condition: look at `kind`, compare it with `id` using `matching_strategy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct IdWithIdentifier {
     /// Which piece of metadata to look at.
     pub kind: ApplicationIdentifier,
@@ -88,6 +89,8 @@ pub struct IdWithIdentifier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching_strategy: Option<MatchingStrategy>,
 }
+
+object_only!(IdWithIdentifier, ApplicationRules, LegacyApplicationEntry);
 
 impl IdWithIdentifier {
     /// A new condition.
@@ -623,6 +626,7 @@ impl RuleSets {
 /// `applications.json` shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct ApplicationRules {
     /// Goes into [`RuleSets::ignore_rules`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -655,6 +659,7 @@ pub struct ApplicationRules {
 
 /// One entry of the older `applications.json`, which was an array.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct LegacyApplicationEntry {
     /// The application's display name. Not used for matching.
     #[serde(default)]

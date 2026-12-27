@@ -208,6 +208,7 @@ pub enum BorderStyle {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct BorderColours {
     /// A focused window that is alone in its container.
     pub single: Option<Colour>,
@@ -226,6 +227,7 @@ pub struct BorderColours {
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct AnimationConfig {
     /// Turns animation on.
     pub enabled: Option<bool>,
@@ -293,6 +295,7 @@ pub enum StackbarLabel {
 /// The look of one stackbar tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct StackbarTabs {
     /// Tab width in pixels.
     pub width: Option<i32>,
@@ -313,6 +316,7 @@ pub struct StackbarTabs {
 /// Types only for now; nothing in this crate draws anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct StackbarConfig {
     /// Bar height in pixels.
     pub height: Option<i32>,
@@ -327,6 +331,7 @@ pub struct StackbarConfig {
 /// One workspace, as configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct WorkspaceConfig {
     /// The workspace name, as reported by `mochic state`.
     pub name: Option<String>,
@@ -380,6 +385,7 @@ impl WorkspaceConfig {
 /// One monitor, as configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+#[serde(remote = "Self")]
 pub struct MonitorConfig {
     /// The workspaces on this monitor, in order.
     pub workspaces: Vec<WorkspaceConfig>,
@@ -408,6 +414,7 @@ pub const MIN_SCRATCHPAD_FRACTION: f64 = 0.1;
 /// matches, and from then on it is shown centred on the focused monitor and
 /// taken off screen again by the same command. It never takes a tile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(remote = "Self")]
 pub struct ScratchpadConfig {
     /// The name `toggle-scratchpad`, `scratchpad-claim` and
     /// `scratchpad-release` are given. Case does not matter.
@@ -633,6 +640,16 @@ pub struct Config {
     /// explains why a model name cannot tell two identical panels apart.
     pub display_index_preferences: Option<BTreeMap<usize, String>>,
 }
+
+object_only!(
+    BorderColours,
+    AnimationConfig,
+    StackbarTabs,
+    StackbarConfig,
+    WorkspaceConfig,
+    MonitorConfig,
+    ScratchpadConfig,
+);
 
 impl Config {
     /// Parses a configuration file.
