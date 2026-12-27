@@ -1018,13 +1018,6 @@ fn regex_matches(pattern: &str, value: &str) -> bool {
     compile(pattern).is_some_and(|re| re.is_match(value))
 }
 
-/// `true` for the identifiers Windows itself compares case insensitively.
-///
-/// File names and paths are case insensitive on Windows, so a rule that writes
-/// `chat.exe` has to find `Chat.exe`. A window class and a window title
-/// are content rather than file names: a class is reported verbatim by the
-/// platform layer and community rule files spell it exactly, and a title is
-/// text the user matches deliberately, so both stay byte exact.
 /// True for the identifiers whose empty value means "could not be read".
 ///
 /// See [`crate::rules::MatchingRule::matches`]: the daemon fills these from the
@@ -1037,6 +1030,13 @@ const fn unknowable_when_empty(kind: ApplicationIdentifier) -> bool {
     )
 }
 
+/// `true` for the identifiers Windows itself compares case insensitively.
+///
+/// File names and paths are case insensitive on Windows, so a rule that writes
+/// `chat.exe` has to find `Chat.exe`. A window class and a window title
+/// are content rather than file names: a class is reported verbatim by the
+/// platform layer and community rule files spell it exactly, and a title is
+/// text the user matches deliberately, so both stay byte exact.
 const fn folds_case(kind: ApplicationIdentifier) -> bool {
     matches!(
         kind,
