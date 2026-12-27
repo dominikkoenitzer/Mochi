@@ -233,15 +233,9 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
     // The lock keeps the watchdog from bringing Mochi back while it stops. The
     // login start and the watchdog go after that, so that an uninstall that
     // gives up leaves both.
-    let busy = || {
-        fail(
-            options,
-            "A Mochi install is running",
-            "Let it finish, then uninstall Mochi again.",
-        )
-    };
+    const LET_IT_FINISH: &str = "Let it finish, then uninstall Mochi again.";
     let Ok(mut lock) = hold_install_lock(&installed(layout).bin) else {
-        return busy();
+        return fail(options, "A Mochi install is running", LET_IT_FINISH);
     };
     let ran = win::mochi_running();
     let mut stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");
@@ -257,7 +251,8 @@ fn uninstall(options: Options, layout: &Layout) -> i32 {
             }
         };
         let Ok(again) = hold_install_lock(&installed(layout).bin) else {
-            return busy();
+            let message = start_again(ran, layout, LET_IT_FINISH.into());
+            return fail(options, "A Mochi install is running", &message);
         };
         lock = again;
         stopped = stop_mochi(layout, payload().as_ref(), "uninstall Mochi again");

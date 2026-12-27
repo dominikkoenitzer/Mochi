@@ -449,11 +449,19 @@ impl State {
         let (monitor, workspace) = self.locate_window(id).ok_or(Error::WindowNotFound(id))?;
         let before = self.visible_window_ids();
         self.monitors_mut().focus(monitor);
+        let mut called_back = false;
         if let Some(target) = self.monitors_mut().get_mut(monitor) {
+            called_back = target.focused_workspace_idx() != workspace;
             target.focus_workspace(workspace);
         }
         self.workspace_mut(monitor, workspace)?.focus_window(id);
-        let mut changes = Changes::none().focus(id);
+        // Its tiles are from when it was last in view, maybe on another screen.
+        let mut changes = if called_back {
+            self.retiled(monitor, workspace)
+        } else {
+            Changes::none()
+        };
+        changes.merge(Changes::none().focus(id));
         self.visibility_delta(&before, &mut changes);
         Ok(changes)
     }

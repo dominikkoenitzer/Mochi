@@ -16885,4 +16885,34 @@ alt + j : focus down
         sends(&mut wm, WindowEventKind::Foreground, elsewhere);
         assert!(!wm.is_put_away(Hwnd(elsewhere)), "left behind its dialog");
     }
+
+    #[test]
+    fn a_workspace_called_back_by_a_click_is_laid_out_for_the_screen_as_it_is() {
+        let (mut wm, platform) = manager_on(vec![], vec![main_screen()]);
+        wm.handle_command(Command::FocusWorkspace { index: 2 });
+        for hwnd in [1, 2] {
+            platform.windows.lock().unwrap().push(window(hwnd, "App"));
+            sends(&mut wm, WindowEventKind::Created, hwnd);
+        }
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        let mut small = main_screen();
+        small.size = Rect::new(0, 0, 1080, 1920);
+        small.work_area = small.size;
+        platform.set_monitors(vec![small.clone()]);
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        settle_retiles(&mut wm);
+        platform.clear_history();
+
+        takes_the_keyboard(&mut wm, &platform, 1);
+        assert_eq!(wm.layout_for(0, 2).len(), 2);
+        for (hwnd, tile) in wm.layout_for(0, 2) {
+            assert!(small.size.intersects(&tile), "{tile:?}");
+            assert_eq!(platform.rect_of(hwnd), Some(tile), "left where it was");
+        }
+
+        // One already in view is not laid out again for every click.
+        platform.clear_history();
+        takes_the_keyboard(&mut wm, &platform, 2);
+        assert_eq!(platform.rect_of(Hwnd(2)), None);
+    }
 }
