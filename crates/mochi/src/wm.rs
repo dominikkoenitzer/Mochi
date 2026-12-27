@@ -271,6 +271,8 @@ pub struct Hidden {
     /// needed to tell a reused handle from the window that was hidden.
     record: Option<PathBuf>,
     identity: BTreeMap<Hwnd, (u32, String)>,
+    /// What the last restore told to come back without seeing it back.
+    owed: BTreeSet<Hwnd>,
 }
 
 impl Hidden {
@@ -309,6 +311,7 @@ impl Hidden {
 
     /// Records that a window was taken off screen with `behaviour`.
     pub fn hide(&mut self, hwnd: Hwnd, behaviour: HidingBehaviour) {
+        self.owed.remove(&hwnd);
         self.windows.insert(hwnd, behaviour);
         self.write();
     }
@@ -348,6 +351,7 @@ impl Hidden {
 
     /// Forgets a window and reports how it had been hidden.
     pub fn show(&mut self, hwnd: Hwnd) -> Option<HidingBehaviour> {
+        self.owed.remove(&hwnd);
         let previous = self.windows.remove(&hwnd);
         if previous.is_some() {
             // Nothing is holding this handle any more, so the note on how to
@@ -450,6 +454,7 @@ impl Hidden {
     /// Takes back whatever the restore could not deal with and rewrites the
     /// mirror, which empties it when there is nothing left.
     fn settle(&mut self, windows: Vec<(Hwnd, HidingBehaviour)>, faded: Vec<Hwnd>) {
+        self.owed = windows.iter().map(|&(hwnd, _)| hwnd).collect();
         self.windows.extend(windows);
         self.faded.extend(faded);
         let live: Vec<Hwnd> = self
@@ -689,6 +694,8 @@ pub struct WindowManager {
     minimize_unseen: HashSet<Hwnd>,
     /// Windows that were told to come back while their program did not answer.
     returning: BTreeSet<Hwnd>,
+    /// A session end was cancelled in a pause: its end puts the scratchpads away.
+    scratchpads_owed: bool,
     /// Windows on their way out of a minimize, whoever restored them. Until its
     /// thread has worked, such a window still reads minimized.
     coming_back: HashMap<Hwnd, Return>,
@@ -895,6 +902,7 @@ impl WindowManager {
             minimized: HashSet::new(),
             minimize_unseen: HashSet::new(),
             returning,
+            scratchpads_owed: false,
             coming_back: HashMap::new(),
             arrived_maximized: HashMap::new(),
             asked_again: None,
@@ -2327,7 +2335,7 @@ impl WindowManager {
     }
 
     /// Takes off screen every managed window the model does not show and the
-    /// hidden record does not already hold.
+    /// hidden record does not already hold, or holds only until it is back.
     fn hide_what_the_model_hides(&mut self) {
         let visible: BTreeSet<WindowId> = self.core.visible_window_ids().into_iter().collect();
         let held: BTreeSet<Hwnd> = record(&self.hidden).handles().into_iter().collect();
@@ -2335,7 +2343,11 @@ impl WindowManager {
         owed.hide = self
             .core
             .all_window_ids()
-            .filter(|id| !visible.contains(id) && !held.contains(&handle(*id)))
+            .filter(|id| !visible.contains(id))
+            .filter(|id| {
+                let hwnd = handle(*id);
+                !held.contains(&hwnd) || self.returning.contains(&hwnd)
+            })
             .collect();
         // Through apply_changes, so a window that held the keyboard hands it on.
         self.apply_changes(owed);
@@ -2364,8 +2376,11 @@ impl WindowManager {
             .scratchpads
             .iter()
             .filter_map(|pad| pad.hwnd)
-            .filter(|&hwnd| self.foreground != Some(hwnd) && !self.we_hid(hwnd))
-            .filter(|&hwnd| self.platform.is_on_screen(hwnd))
+            .filter(|&hwnd| self.foreground != Some(hwnd))
+            .filter(|&hwnd| {
+                self.returning.contains(&hwnd)
+                    || (!self.we_hid(hwnd) && self.platform.is_on_screen(hwnd))
+            })
             .collect();
         for hwnd in idle {
             self.hide_window(hwnd);
@@ -2850,6 +2865,10 @@ impl WindowManager {
             }
             Event::SessionEndCancelled => {
                 // The restore for the session end emptied the record; paused, the resume does this.
+                // It kept the programs that did not answer: their show is still on its way.
+                let owed = std::mem::take(&mut record(&self.hidden).owed);
+                self.returning.extend(owed);
+                self.scratchpads_owed = self.core.is_paused;
                 if !self.core.is_paused {
                     // It cleared every fade behind the visuals' back; the retile sets them again.
                     self.clear_visuals();
@@ -4659,6 +4678,9 @@ impl WindowManager {
                     // A display change during the pause rehomes windows onto
                     // workspaces nobody is looking at, and the hide it sends
                     // is dropped while paused. The retile only ever shows.
+                    if std::mem::take(&mut self.scratchpads_owed) {
+                        self.hide_idle_scratchpads();
+                    }
                     self.hide_what_the_model_hides();
                     self.refile_after_pause();
                     self.follow_front();
@@ -17015,5 +17037,125 @@ alt + j : focus down
             sends(&mut wm, WindowEventKind::Foreground, away);
             assert!(!wm.is_put_away(Hwnd(away)), "{behaviour:?}: stayed away");
         }
+    }
+
+    #[test]
+    fn a_cancelled_session_end_tells_a_frozen_program_to_hide_again() {
+        for (behaviour, away) in [
+            (HidingBehaviour::Hide, ShowState::Hide),
+            (HidingBehaviour::Minimize, ShowState::Minimize),
+        ] {
+            for paused in [false, true] {
+                let (mut wm, platform) = one_of_three_freezes();
+                wm.core.window_hiding_behaviour = behaviour;
+                wm.handle_command(Command::FocusWorkspace { index: 1 });
+                if paused {
+                    wm.handle_command(Command::TogglePause);
+                }
+                restore(platform.as_ref(), &wm.hidden());
+                // Its hide has run, the show of the session end still waits.
+                alters(&platform, 3, |w| match behaviour {
+                    HidingBehaviour::Minimize => w.minimized = true,
+                    _ => w.visible = false,
+                });
+                wm.on_event(Event::SessionEndCancelled);
+                if paused {
+                    wm.handle_command(Command::TogglePause);
+                }
+                let last = platform
+                    .shows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|(hwnd, _)| *hwnd == Hwnd(3))
+                    .map(|(_, state)| *state);
+                assert_eq!(last, Some(away), "{behaviour:?}, paused: {paused}");
+                assert!(wm.we_hid(Hwnd(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_scratchpad_goes_away_again_after_a_session_end_in_a_pause() {
+        for (frozen, paused) in [(true, false), (false, true), (true, true)] {
+            let (mut wm, platform) = scratch_manager(vec![
+                process_window(1, "Editor", 10),
+                process_window(2, "scratch", 20),
+            ]);
+            wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+            toggle(&mut wm);
+            toggle(&mut wm);
+            assert!(wm.we_hid(Hwnd(2)));
+            if frozen {
+                platform.freeze(Hwnd(2));
+            }
+            if paused {
+                wm.handle_command(Command::TogglePause);
+            }
+            restore(platform.as_ref(), &wm.hidden());
+            if frozen {
+                alters(&platform, 2, |w| w.visible = false);
+            }
+            wm.on_event(Event::SessionEndCancelled);
+            if paused {
+                wm.handle_command(Command::TogglePause);
+            }
+            let last = platform
+                .shows
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(hwnd, _)| *hwnd == Hwnd(2))
+                .map(|(_, state)| *state);
+            assert_eq!(
+                last,
+                Some(ShowState::Hide),
+                "frozen: {frozen}, paused: {paused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scratchpad_in_view_stays_there_over_a_pause() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(1, "Editor", 10),
+            process_window(2, "scratch", 20),
+        ]);
+        wm.set_scratchpads(vec![mochi_core::config::ScratchpadConfig {
+            hide_on_focus_loss: Some(false),
+            ..scratch_pad()
+        }]);
+        toggle(&mut wm);
+        takes_the_keyboard(&mut wm, &platform, 1);
+        assert!(!wm.we_hid(Hwnd(2)));
+        wm.handle_command(Command::TogglePause);
+        wm.handle_command(Command::TogglePause);
+        assert!(!wm.we_hid(Hwnd(2)), "put away for nothing");
+    }
+
+    #[test]
+    fn a_window_hidden_after_the_session_end_asked_stays_on_the_record() {
+        let (mut wm, platform) = scratch_manager(vec![
+            process_window(1, "Editor", 10),
+            process_window(2, "scratch", 20),
+        ]);
+        wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+        toggle(&mut wm);
+        toggle(&mut wm);
+        platform.freeze(Hwnd(2));
+        restore(platform.as_ref(), &wm.hidden());
+        // Put away once more before the cancel is read, by a call that waits.
+        wm.hide_window(Hwnd(2));
+        alters(&platform, 2, |w| w.visible = true);
+        wm.foreground = Some(Hwnd(2));
+        wm.on_event(Event::SessionEndCancelled);
+        platform.thaw();
+        for _ in 0..3 {
+            wm.asked_again = None;
+            sends(&mut wm, WindowEventKind::Foreground, 1);
+        }
+        assert!(wm.we_hid(Hwnd(2)), "nobody knows of it any more");
     }
 }
