@@ -2338,6 +2338,23 @@ impl WindowManager {
         self.apply_changes(owed);
     }
 
+    /// Takes off screen again what somebody else brought back, on a workspace
+    /// not in view. The record still holds it, so nothing else would. A cloak
+    /// is not looked at: the taskbar and the programs cannot lift it.
+    fn put_away_again(&mut self) {
+        // A line of its own: the filters lock the record as well.
+        let held = record(&self.hidden).handles();
+        let mut owed = Changes::none();
+        owed.hide = held
+            .into_iter()
+            .filter(|hwnd| self.core.is_managed(window_id(*hwnd)))
+            .filter(|hwnd| self.is_put_away(*hwnd) && !self.is_still_hidden(*hwnd))
+            .filter(|hwnd| record(&self.hidden).behaviour_of(*hwnd) != Some(HidingBehaviour::Cloak))
+            .map(window_id)
+            .collect();
+        self.apply_changes(owed);
+    }
+
     /// Takes off screen every scratchpad that does not hold the keyboard.
     fn hide_idle_scratchpads(&mut self) {
         let idle: Vec<Hwnd> = self
@@ -2403,7 +2420,12 @@ impl WindowManager {
                 tracing::error!(%hwnd, error = %e, "could not show a window");
             }
         }
-        if previous == Some(HidingBehaviour::Minimize) || self.coming_back.contains_key(&hwnd) {
+        // Hidden in the middle of a redraw, it comes back from a minimize too.
+        let from_a_minimize = matches!(
+            previous,
+            Some(HidingBehaviour::Minimize | HidingBehaviour::Hide)
+        );
+        if from_a_minimize || self.coming_back.contains_key(&hwnd) {
             self.note_return(hwnd, false);
         }
     }
@@ -3780,6 +3802,14 @@ impl WindowManager {
             return;
         };
         for &hwnd in &redraw.windows {
+            // Put away since. Only under a cloak can it be restored unseen;
+            // the other two ways restore it when it is shown again.
+            if self.is_put_away(hwnd)
+                && record(&self.hidden).behaviour_of(hwnd) != Some(HidingBehaviour::Cloak)
+            {
+                self.minimized.remove(&hwnd);
+                continue;
+            }
             self.ask([hwnd]);
             match self.platform.show(hwnd, ShowState::RestoreNoActivate) {
                 Ok(()) => self.note_return(hwnd, false),
@@ -4590,6 +4620,7 @@ impl WindowManager {
                     self.hide_what_the_model_hides();
                     self.refile_after_pause();
                     self.follow_front();
+                    self.put_away_again();
                     self.retile();
                 }
                 self.notify(NotificationEvent::Pause {
@@ -7043,8 +7074,11 @@ mod tests {
                     match state {
                         ShowState::Hide => w.visible = false,
                         ShowState::Minimize | ShowState::MinimizeNoActivate => w.minimized = true,
-                        ShowState::ShowNoActivate => w.visible = true,
-                        ShowState::Restore | ShowState::RestoreNoActivate | ShowState::Maximize => {
+                        // The second is the same call as the third.
+                        ShowState::Restore
+                        | ShowState::RestoreNoActivate
+                        | ShowState::ShowNoActivate
+                        | ShowState::Maximize => {
                             w.visible = true;
                             w.minimized = false;
                         }
@@ -14615,7 +14649,11 @@ alt + j : focus down
     fn a_drag_over_other_windows_moves_no_focus() {
         let platform = Arc::new(FakePlatform::new(vec![window(1, "A"), window(2, "B")]));
         let (tx, rx) = std::sync::mpsc::channel();
-        let over = |hwnd| *platform.under_pointer.lock().unwrap() = Some(Hwnd(hwnd));
+        // Every window at a place of its own, so the pointer moves to it.
+        let over = |hwnd| {
+            *platform.cursor.lock().unwrap() = (hwnd as i32, 0);
+            *platform.under_pointer.lock().unwrap() = Some(Hwnd(hwnd));
+        };
         let held = |on| platform.button_held.store(on, Ordering::SeqCst);
         let reported = || {
             // Several looks at the pointer, so silence means something.
@@ -15168,7 +15206,8 @@ alt + j : focus down
             platform.stays_hidden.lock().unwrap().push(Hwnd(2));
             wm.finish_redraw(wm.next_redraw);
             wm.handle_command(Command::FocusWorkspace { index: 1 });
-            if behaviour != HidingBehaviour::Minimize {
+            // Both restores are only posted to a program this slow.
+            if behaviour == HidingBehaviour::Cloak {
                 platform.stays_hidden.lock().unwrap().clear();
             }
             // A long stay on the other workspace is no refusal to come back.
@@ -16528,6 +16567,7 @@ alt + j : focus down
 
             assert_eq!(toggle(&mut wm), Response::Ok);
             assert_eq!(*wm.launched.lock().unwrap(), [SCRATCH_COMMAND]);
+            assert!(!wm.we_hid(Hwnd(2)), "nothing would lift it again");
             assert_eq!(toggle(&mut wm), Response::Ok);
             assert_eq!(wm.launched.lock().unwrap().len(), 1, "started twice");
 
@@ -16568,9 +16608,119 @@ alt + j : focus down
             wm.core.window_hiding_behaviour = behaviour;
             for _ in 0..3 {
                 assert_eq!(toggle(&mut wm), Response::Ok);
+                // A shell changes its title, and the rule fits no more.
+                change(&platform, 2, |w| w.title = "vim".into());
             }
             assert!(wm.launched.lock().unwrap().is_empty(), "{behaviour:?}");
             assert!(platform.is_on_screen(Hwnd(2)), "{behaviour:?}");
         }
+    }
+
+    #[test]
+    fn a_toast_that_comes_and_goes_under_the_pointer_moves_no_focus() {
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "A"), window(2, "B")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let under = |hwnd| *platform.under_pointer.lock().unwrap() = Some(Hwnd(hwnd));
+        let reported = || {
+            std::thread::sleep(crate::events::mouse::POLL_INTERVAL * 4);
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    Event::MouseFocus { hwnd } => Some(hwnd.0),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        under(1);
+        let seen: Arc<dyn Platform> = Arc::clone(&platform) as _;
+        let mut tracker = crate::events::mouse::MouseTracker::start(tx, seen, true).unwrap();
+        assert_eq!(reported(), [1]);
+        under(9);
+        assert_eq!(reported(), [0isize; 0], "the toast");
+        under(1);
+        assert_eq!(reported(), [0isize; 0], "the window below it");
+        under(2);
+        assert_eq!(reported(), [0isize; 0], "another workspace");
+        *platform.cursor.lock().unwrap() = (1, 0);
+        assert_eq!(reported(), [2], "the first move there");
+        tracker.stop();
+    }
+
+    #[test]
+    fn a_redraw_does_not_bring_back_a_window_put_away_since() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Hide,
+            HidingBehaviour::Minimize,
+        ] {
+            let (mut wm, platform) = manager(vec![window(1, "Browser")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            change(&platform, 1, |w| w.class = "Chrome_WidgetWin_1".into());
+            let seen = |platform: &FakePlatform| {
+                platform.is_on_screen(Hwnd(1)) && !platform.is_minimized(Hwnd(1))
+            };
+            wm.redraw_after_display_change();
+            assert!(!seen(&platform), "{behaviour:?}: nothing was redrawn");
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            let batch = wm.next_redraw;
+            wm.on_redraw(Redraw::Restore(batch));
+            if behaviour == HidingBehaviour::Cloak {
+                // No uncloak restores it later.
+                assert!(!platform.is_minimized(Hwnd(1)));
+            } else {
+                assert!(!seen(&platform), "{behaviour:?}: over the other workspace");
+            }
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            assert!(seen(&platform), "{behaviour:?}: did not come back");
+            assert!(!wm.minimized.contains(&Hwnd(1)));
+        }
+    }
+
+    #[test]
+    fn a_window_brought_back_in_a_pause_is_put_away_after_it_or_followed() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            for in_front in [false, true] {
+                let (mut wm, platform) =
+                    manager_focused_on(vec![window(1, "One"), window(2, "Two")], Hwnd(1));
+                wm.core.window_hiding_behaviour = behaviour;
+                wm.handle_command(Command::FocusWorkspace { index: 1 });
+                if behaviour == HidingBehaviour::Minimize {
+                    sends(&mut wm, WindowEventKind::MinimizeStart, 1);
+                    sends(&mut wm, WindowEventKind::MinimizeStart, 2);
+                }
+                wm.handle_command(Command::TogglePause);
+                platform.show(Hwnd(1), ShowState::Restore).unwrap();
+                sends(&mut wm, WindowEventKind::MinimizeEnd, 1);
+                if in_front {
+                    sends(&mut wm, WindowEventKind::Foreground, 1);
+                }
+                wm.handle_command(Command::TogglePause);
+                let shows = platform.is_on_screen(Hwnd(1)) && !platform.is_minimized(Hwnd(1));
+                let visible = wm.core.visible_window_ids().contains(&WindowId(1));
+                assert_eq!(shows, visible, "{behaviour:?}, in front: {in_front}");
+                assert_eq!(visible, in_front, "{behaviour:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_hidden_in_a_redraw_and_slow_to_come_back_keeps_its_place() {
+        let (mut wm, platform) = three_with_the_last_in_front();
+        let before = tile_order(&wm);
+        wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+        wm.start_redraw(vec![Hwnd(2)]);
+        report(&mut wm, WindowEventKind::MinimizeStart, 2);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        wm.finish_redraw(wm.next_redraw);
+        assert!(!platform.is_on_screen(Hwnd(2)));
+        // Shown again, and minimized until its program gets to the restore.
+        platform.stays_hidden.lock().unwrap().push(Hwnd(2));
+        set(&platform, 2, |w| w.visible = true);
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        report(&mut wm, WindowEventKind::Foreground, 3);
+        assert_eq!(tile_order(&wm), before, "taken for the user's minimize");
+        set(&platform, 2, |w| w.minimized = false);
+        report(&mut wm, WindowEventKind::MinimizeEnd, 2);
+        assert_eq!(tile_order(&wm), before);
+        assert!(!wm.we_hid(Hwnd(2)));
     }
 }
