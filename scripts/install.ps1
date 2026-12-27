@@ -641,7 +641,7 @@ function Start-Mochi {
         Write-Detail 'this shell runs as administrator, so Mochi is started through Explorer without it'
         Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$shortcut`""
         for ($i = 0; $i -lt 50; $i++) {
-            if (Get-Process -Name mochi -ErrorAction SilentlyContinue) {
+            if (Get-OwnProcess -Name mochi) {
                 Write-Detail 'Mochi is running'
                 return
             }
@@ -873,7 +873,7 @@ function Install-Mochi {
     # the *normal* upgrade path, and the error it produced said nothing about
     # what to do. Refuse early and say it, rather than throwing halfway through
     # and leaving one new binary beside one old one.
-    $running = @(Get-Process -Name mochi, mochic -ErrorAction SilentlyContinue)
+    $running = @(Get-OwnProcess -Name mochi, mochic)
     if ($running.Count -gt 0) {
         $names = ($running | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) -join ', '
         throw "Mochi is running: $names. Stop it first with 'mochic stop', then run this again. Its files cannot be replaced while it is using them."
@@ -1121,7 +1121,7 @@ function Restore-HiddenWindows {
     $hidden = @(Get-StillHidden -Entries $living)
     $mochic = Join-Path $BinDir 'mochic.exe'
     $installed = (Test-Path -LiteralPath $mochic) -and (Test-Path -LiteralPath (Join-Path $BinDir 'mochi.exe'))
-    $running = @(Get-Process -Name mochi -ErrorAction SilentlyContinue).Count -gt 0
+    $running = @(Get-OwnProcess -Name mochi).Count -gt 0
     $step = Get-GiveBackStep -Running $running -Installed $installed -State $record.State -Living $living.Count -Hidden $hidden.Count
     if ($step -eq 'nothing') { return }
     if ($step -eq 'refuse') { throw $stillHidden }
@@ -1169,7 +1169,10 @@ function Uninstall-Mochi {
     # First, while mochic is still there to ask, and before the files go: a
     # running mochi.exe cannot be deleted.
     Write-Step 'stopping Mochi'
+    $ran = @(Get-OwnProcess -Name mochi).Count -gt 0
     Stop-Mochi
+    # One that hung and was ended by hand gave no window back.
+    if ($ran) { Restore-HiddenWindows }
 
     Write-Step 'start at login'
     Unregister-Autostart

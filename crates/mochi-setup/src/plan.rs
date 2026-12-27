@@ -403,6 +403,17 @@ pub fn autostart_command(mochic: &Path) -> String {
     )
 }
 
+/// Points the watchdog at this mochic, the way scripts\autostart.ps1 registers
+/// it, and leaves the rest of the task as it is.
+pub fn repoint_watchdog(mochic: &Path) -> String {
+    let command = autostart_command(mochic);
+    let (program, arguments) = command.split_once(' ').unwrap_or((&command, ""));
+    format!(
+        "Set-ScheduledTask -TaskName '{WATCHDOG_TASK}' -Action (New-ScheduledTaskAction -Execute '{program}' -Argument '{}') -ErrorAction Stop | Out-Null",
+        arguments.replace('\'', "''")
+    )
+}
+
 /// Whether a Run value starts mochic, which is what makes it ours: the word
 /// mochic on its own, with or without .exe.
 pub fn runs_mochic(value: &str) -> bool {
@@ -921,6 +932,31 @@ mod tests {
         assert_eq!(path_without(r"C:\Tools;D:\x", BIN, &local), None);
         assert_eq!(path_without("", BIN, &local), None);
         assert_eq!(path_without(BIN, BIN, &local).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_watchdog_is_pointed_at_this_install_as_the_script_registers_it() {
+        let mochic = Path::new(r"C:\Users\o'neil\bin\mochic.exe");
+        assert_eq!(
+            repoint_watchdog(mochic),
+            r#"Set-ScheduledTask -TaskName 'MochiWatchdog' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath ''C:\Users\o''''neil\bin\mochic.exe'' -ArgumentList ''start'' -WindowStyle Hidden"') -ErrorAction Stop | Out-Null"#
+        );
+        let script = include_str!("../../../scripts/autostart.ps1");
+        for part in [
+            "$script:WatchdogTask = 'MochiWatchdog'",
+            "New-ScheduledTaskAction -Execute 'powershell.exe'",
+            r#"-Argument "-NoProfile -WindowStyle Hidden -Command `"$inner`"""#,
+            r#"$inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden""#,
+        ] {
+            assert!(script.contains(part), "autostart.ps1 lacks {part}");
+        }
+    }
+
+    #[test]
+    fn the_script_never_takes_the_mochi_of_somebody_else_for_its_own() {
+        let script = include_str!("../../../scripts/install.ps1");
+        assert!(script.contains("Get-OwnProcess -Name mochi"));
+        assert!(!script.contains("Get-Process -Name mochi"));
     }
 
     #[test]
