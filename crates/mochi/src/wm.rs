@@ -3910,6 +3910,7 @@ impl WindowManager {
         if self.core.is_managed(id) {
             self.note_return(hwnd, !was_managed);
             self.lay_out_arrivals();
+            self.place_the_stranded();
         }
     }
 
@@ -16722,5 +16723,30 @@ alt + j : focus down
         report(&mut wm, WindowEventKind::MinimizeEnd, 2);
         assert_eq!(tile_order(&wm), before);
         assert!(!wm.we_hid(Hwnd(2)));
+    }
+
+    #[test]
+    fn a_window_restored_behind_a_game_is_not_left_on_a_screen_that_went() {
+        let mut mail = window_on_portrait(3, "Mail");
+        mail.minimized = true;
+        let (mut wm, platform) = manager_on(
+            vec![window(1, "Game"), window(2, "Editor"), mail],
+            vec![main_screen(), portrait_screen()],
+        );
+        goes_fullscreen(&platform, Hwnd(1), main_screen().size);
+        sends(&mut wm, WindowEventKind::LocationChange, 1);
+        platform.set_monitors(vec![main_screen()]);
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        settle_retiles(&mut wm);
+        platform.clear_history();
+
+        change(&platform, 3, |w| w.minimized = false);
+        sends(&mut wm, WindowEventKind::MinimizeEnd, 3);
+        settle_retiles(&mut wm);
+        assert!(wm.is_frozen(0));
+        let mail = platform.rect_of(Hwnd(3)).expect("out of reach");
+        assert!(main_screen().size.intersects(&mail));
+        assert_eq!(platform.rect_of(Hwnd(1)), None, "the game was moved");
+        assert_eq!(platform.rect_of(Hwnd(2)), None);
     }
 }
