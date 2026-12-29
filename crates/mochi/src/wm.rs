@@ -508,9 +508,20 @@ fn is_shell(info: &WindowInfo) -> bool {
 /// shutdown path and the tests all run exactly the same code. It empties the
 /// record as it goes, so calling it twice is harmless.
 pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
-    let (windows, faded) = match hidden.lock() {
-        Ok(mut list) => list.drain(),
-        Err(poisoned) => poisoned.into_inner().drain(),
+    let (windows, faded, identity) = {
+        let mut list = record(hidden);
+        let identity = list.identity.clone();
+        let (windows, faded) = list.drain();
+        (windows, faded, identity)
+    };
+    // A window never changes its class, so another class means Windows gave the handle to someone else.
+    let someone_else = |hwnd: Hwnd| {
+        identity.get(&hwnd).is_some_and(|(_, class)| {
+            !class.is_empty()
+                && platform
+                    .window_info(hwnd)
+                    .is_ok_and(|info| info.class != *class)
+        })
     };
     if windows.is_empty() && faded.is_empty() {
         tracing::info!("restore: mochi is not hiding a window");
@@ -525,6 +536,10 @@ pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
     platform.ask(&touched.into_iter().collect::<Vec<_>>());
     let mut owed = Vec::new();
     for (hwnd, behaviour) in windows {
+        if someone_else(hwnd) {
+            tracing::warn!(%hwnd, "restore: the handle belongs to another window now, leaving it alone");
+            continue;
+        }
         if let Err(e) = crate::recover::undo_hiding(platform, hwnd, behaviour) {
             // A window that now outranks Mochi will refuse this call today and
             // every time after, so writing it down again only guarantees the
@@ -550,7 +565,7 @@ pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
         }
     }
     let mut still_faded = Vec::new();
-    for hwnd in faded {
+    for hwnd in faded.into_iter().filter(|hwnd| !someone_else(*hwnd)) {
         if let Err(e) = platform.set_transparency(hwnd, None) {
             tracing::error!(%hwnd, error = %e, "restore: could not clear the alpha");
             still_faded.push(hwnd);
@@ -8055,6 +8070,33 @@ mod tests {
             !shows.iter().any(|(hwnd, _)| *hwnd == Hwnd(50)),
             "stop showed a window Mochi never hid: {shows:?}"
         );
+    }
+
+    #[test]
+    fn stop_leaves_alone_a_handle_that_belongs_to_another_window_now() {
+        let (wm, platform) = manager(vec![window(1, "One")]);
+        let mut stranger = window(50, "Stranger");
+        stranger.pid = 99;
+        stranger.class = "Other".into();
+        stranger.visible = false;
+        stranger.style = style::WS_CAPTION;
+        platform.windows.lock().unwrap().push(stranger);
+        {
+            let hidden = wm.hidden();
+            let mut list = hidden.lock().unwrap();
+            list.identify(Hwnd(50), 7, "Old");
+            list.hide(Hwnd(50), HidingBehaviour::Hide);
+            list.fade(Hwnd(50));
+        }
+
+        restore(&*platform, &wm.hidden());
+
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(
+            !shows.iter().any(|(hwnd, _)| *hwnd == Hwnd(50)),
+            "stop showed a window Mochi never hid: {shows:?}"
+        );
+        assert!(wm.hidden().lock().unwrap().is_empty());
     }
 
     #[test]
