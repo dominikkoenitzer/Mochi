@@ -512,6 +512,27 @@ fn set_paused(daemon: &dyn Daemon, paused: bool) -> Outcome {
 }
 
 fn check_config(checker: &Checker, p: CheckParams) -> Outcome {
+    // Two leading slashes, or `\??\`, name a server or a device, and opening one connects to it.
+    let path = p.path.as_deref().unwrap_or_default();
+    let drive = [r"\\?\", "//?/"]
+        .iter()
+        .find_map(|long| path.strip_prefix(long))
+        .unwrap_or_default();
+    let local =
+        drive.get(1..2) == Some(":") && drive.starts_with(|c: char| c.is_ascii_alphabetic());
+    let mut lead = path.chars();
+    if !local
+        && (path.starts_with(r"\??\")
+            || matches!(
+                (lead.next(), lead.next()),
+                (Some('\\' | '/'), Some('\\' | '/'))
+            ))
+    {
+        return Err(
+            "check_config reads only a file on this computer, not a network or device path"
+                .to_owned(),
+        );
+    }
     checker(p.path.map(PathBuf::from))
 }
 
@@ -1036,6 +1057,41 @@ mod tests {
                 },
             ],
         })
+    }
+
+    #[test]
+    fn check_config_opens_no_network_or_device_path() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let checker: Arc<Checker> = Arc::new(move |path: Option<PathBuf>| {
+            seen.lock().unwrap().push(path);
+            Ok(json!({}))
+        });
+        for path in [
+            r"\\server\share\mochi.json",
+            "//server/share/mochi.json",
+            r"\\?\UNC\server\share\mochi.json",
+            r"\??\UNC\server\share\mochi.json",
+            r"\\.\pipe\mochi",
+        ] {
+            let params = CheckParams {
+                path: Some(path.to_owned()),
+            };
+            assert!(check_config(&*checker, params).is_err(), "{path}");
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        let local = CheckParams {
+            path: Some("D:\\mochi.json".to_owned()),
+        };
+        assert!(check_config(&*checker, local).is_ok());
+        let long = CheckParams {
+            path: Some(r"\\?\D:\mochi.json".to_owned()),
+        };
+        assert!(check_config(&*checker, long).is_ok());
     }
 
     fn checker() -> Arc<Checker> {
