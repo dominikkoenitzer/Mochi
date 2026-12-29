@@ -87,7 +87,14 @@ pub(crate) fn calculate(
         }
 
         let axis = cut_axis(first, idx);
-        let delta = boundary_delta(resize, idx, idx + 1, axis);
+        // The container two further on sits on this cut too, with the near edge nothing else reads.
+        let delta = boundary_delta(resize, idx, idx + 1, axis).saturating_add(
+            resize
+                .get(idx + 2)
+                .copied()
+                .flatten()
+                .map_or(0, |r| r.start(axis)),
+        );
         let start = remaining.start(axis);
         let end = remaining.end(axis);
         let at = split_two(
