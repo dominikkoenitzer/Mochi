@@ -249,6 +249,15 @@ impl Bindings {
             has_modes: lines().any(|(_, content)| mode_header(content).is_some()),
             ..Reader::default()
         };
+        // A colon-less `{` that is not a header, whose next block line is a `}`, was meant to open a block.
+        let block_lines: Vec<(usize, &str)> = lines()
+            .filter(|(_, content)| *content == "}" || is_opener(content))
+            .collect();
+        reader.misread_openers = block_lines
+            .windows(2)
+            .filter(|pair| pair[1].1 == "}" && mode_header(pair[0].1).is_none() && pair[0].1 != "}")
+            .map(|pair| pair[0].0)
+            .collect();
 
         for (line, content) in lines() {
             reader.read(line, content);
@@ -343,6 +352,8 @@ struct Reader {
     open: Vec<Block>,
     /// Whether the file has a `mode <name> {` line anywhere.
     has_modes: bool,
+    /// Lines that open a block whose header was misread, see [`Bindings::parse_lossy`].
+    misread_openers: Vec<usize>,
 }
 
 impl Reader {
@@ -362,6 +373,15 @@ impl Reader {
                 }
             };
             self.open.push(block);
+            return;
+        }
+
+        // A `{` that opens no recognised block still opens one, whose lines bind nothing.
+        if self.open.is_empty() && self.misread_openers.contains(&line) {
+            if let Err(errors) = self.read_line(&mut Table::default(), line, content) {
+                self.errors.extend(errors);
+            }
+            self.open.push(Block::Discard { line });
             return;
         }
 
@@ -585,6 +605,11 @@ impl Reader {
             mode.table.remove_where(toggles);
         }
     }
+}
+
+/// Whether a line ends in `{` with no `:`, as a block header does.
+fn is_opener(content: &str) -> bool {
+    content.ends_with('{') && !content.contains(':')
 }
 
 /// The name in a `mode <name> {` line, or `None` when the line is no such
@@ -1830,6 +1855,37 @@ mode resize {
         assert!(bindings.get("h".parse().unwrap()).is_none());
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings.modes().count(), 0);
+    }
+
+    #[test]
+    fn the_lines_of_a_block_with_a_misread_header_bind_nothing_anywhere() {
+        for header in ["mode resize\n{", "mod resize {", "modes resize {"] {
+            let text = format!(
+                "alt + shift + s : mode resize\n{header}\n  h : focus left\n  esc : mode default\n}}\nalt + h : focus left\n"
+            );
+            let (bindings, found) = Bindings::parse_lossy(&text);
+            assert!(!found.is_empty(), "{header}");
+            for key in ["h", "esc"] {
+                assert!(
+                    bindings.get(key.parse().unwrap()).is_none(),
+                    "{header}: {key} was bound everywhere"
+                );
+            }
+            assert!(
+                bindings.get("alt + h".parse().unwrap()).is_some(),
+                "{header}"
+            );
+        }
+        // A stray `{` with no block after it, or inside a block, costs only its own line.
+        let (bindings, found) = Bindings::parse_lossy(
+            "alt + h : focus left\n{\nalt + l : focus right\nalt + j : focus down\n",
+        );
+        assert_eq!((bindings.len(), found.len()), (3, 1), "{found:?}");
+        let (bindings, found) = Bindings::parse_lossy(
+            "alt + shift + s : mode resize\nmode resize {\n  {\n  h : focus left\n  esc : mode default\n}\nalt + h : focus left\n",
+        );
+        assert_eq!((bindings.len(), found.len()), (2, 1), "{found:?}");
+        assert_eq!(bindings.modes().count(), 1);
     }
 
     #[test]
