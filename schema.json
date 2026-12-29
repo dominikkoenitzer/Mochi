@@ -1396,7 +1396,7 @@
           "default": null
         },
         "window_container_behaviour": {
-          "description": "Whether a new window stacks onto the focused container here.",
+          "description": "Accepted and then dropped: the top level key decides for every workspace.",
           "anyOf": [
             {
               "$ref": "#/$defs/WindowContainerBehaviour"
