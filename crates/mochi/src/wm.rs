@@ -2960,6 +2960,11 @@ impl WindowManager {
                     if self.platform.window_info(hwnd).is_err() {
                         record(&self.hidden).show(hwnd);
                         self.returning.remove(&hwnd);
+                        for lost in &mut self.lost {
+                            for workspace in lost.screen.workspaces_mut().iter_mut() {
+                                workspace.remove_window(window_id(hwnd));
+                            }
+                        }
                     }
                     // The handle is free now and Windows will hand it to another
                     // window, which has to be routed by the initial rules on its
@@ -11226,6 +11231,32 @@ alt + j : focus down
         floats.sort_unstable();
         assert_eq!(floats, [Hwnd(3), Hwnd(6)]);
         assert!(!wm.state().is_managed(WindowId(4)));
+    }
+
+    #[test]
+    fn a_returning_screen_leaves_a_new_window_that_got_a_closed_one_s_handle() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(4));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(4));
+        // Windows hands the handle to a new window, which opens on the main screen.
+        let stranger = window(4, "Stranger");
+        platform.windows.lock().unwrap().push(stranger.clone());
+        wm.manage(&stranger);
+        let on = |wm: &WindowManager, screen: &MonitorInfo| {
+            stacks_on(wm, screen, 0).concat().contains(&Hwnd(4))
+        };
+        assert!(on(&wm, &main_screen()));
+
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert!(
+            on(&wm, &main_screen()) && !on(&wm, &portrait_screen()),
+            "a stranger was taken to the returning screen in a closed window's place"
+        );
     }
 
     #[test]
