@@ -1633,8 +1633,14 @@ impl State {
             .workspace(monitor, workspace)?
             .maximized_window()
             .is_some_and(|window| window.id == id);
-        if !self.workspace_mut(monitor, workspace)?.float_window(id) {
+        let target = self.workspace_mut(monitor, workspace)?;
+        let had_focus = target.focused_window_id();
+        if !target.float_window(id) {
             return Ok(Changes::none());
+        }
+        // A rule floats windows in the background too, and the keys stay with the one in use.
+        if let Some(other) = had_focus.filter(|other| *other != id) {
+            target.focus_window(other);
         }
         let mut changes = self.retiled(monitor, workspace);
         if was_maximized {
@@ -2721,6 +2727,21 @@ mod tests {
         assert_eq!(state.workspace(0, 0).unwrap().floating_windows().len(), 1);
         assert!(state.float_window(WindowId(1)).unwrap().is_empty());
         assert!(state.float_window(WindowId(99)).is_err());
+    }
+
+    #[test]
+    fn floating_a_window_by_rule_leaves_the_focus_where_it_was() {
+        let mut state = with_windows(2);
+        assert_eq!(focused(&state), Some(WindowId(2)));
+
+        state.float_window(WindowId(1)).unwrap();
+
+        assert_eq!(focused(&state), Some(WindowId(2)));
+        assert_eq!(
+            state.close_focused_window().unwrap().close,
+            Some(WindowId(2)),
+            "close would go to the window a rule floated in the background"
+        );
     }
 
     #[test]
