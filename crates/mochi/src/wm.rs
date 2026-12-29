@@ -2938,6 +2938,11 @@ impl WindowManager {
                     self.unmanage(hwnd, "a tray application put its window away");
                 } else {
                     self.unmanage(hwnd, "destroyed");
+                    // A window that is really gone leaves every record, also those `unmanage` keeps or misses.
+                    if self.platform.window_info(hwnd).is_err() {
+                        record(&self.hidden).show(hwnd);
+                        self.returning.remove(&hwnd);
+                    }
                     // The handle is free now and Windows will hand it to another
                     // window, which has to be routed by the initial rules on its
                     // own account.
@@ -8016,6 +8021,40 @@ mod tests {
             "a dead window was chased with an uncloak"
         );
         assert!(!wm.hidden().lock().unwrap().contains(Hwnd(1)));
+    }
+
+    #[test]
+    fn a_destroyed_window_leaves_the_record_when_it_was_not_managed() {
+        // Carried over from an earlier session: hidden by Mochi, not in the model.
+        let (mut wm, platform) = manager(vec![window(1, "One")]);
+        wm.hidden()
+            .lock()
+            .unwrap()
+            .adopt(vec![crate::recover::Entry {
+                hwnd: 50,
+                pid: 7,
+                class: "Old".into(),
+                behaviour: Some(HidingBehaviour::Hide),
+                faded: false,
+            }]);
+
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(50));
+        assert!(
+            !wm.hidden().lock().unwrap().contains(Hwnd(50)),
+            "a closed window stayed in the record"
+        );
+
+        // Windows hands the handle to a hidden window of another program.
+        let mut stranger = window(50, "Stranger");
+        stranger.visible = false;
+        stranger.style = style::WS_CAPTION;
+        platform.windows.lock().unwrap().push(stranger);
+        restore(&*platform, &wm.hidden());
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(
+            !shows.iter().any(|(hwnd, _)| *hwnd == Hwnd(50)),
+            "stop showed a window Mochi never hid: {shows:?}"
+        );
     }
 
     #[test]
