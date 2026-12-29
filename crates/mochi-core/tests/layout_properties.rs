@@ -424,6 +424,7 @@ fn every_window_on_a_shared_boundary_can_move_it() {
     const NUDGE: i32 = 200;
 
     for layout in [
+        Layout::Bsp,
         Layout::Grid,
         Layout::VerticalStack,
         Layout::HorizontalStack,

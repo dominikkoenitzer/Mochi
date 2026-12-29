@@ -272,6 +272,7 @@ Mochi is not running. Start it from the Start menu, or run `mochic start` in a t
 | `focus_window` is given a floating window that does not have the focus. | Its workspace is shown, then an error says that Mochi has no command that focuses one floating window. |
 | A monocle, a maximized window or a floating window keeps the focus from reaching the window. | An error that says so and points to `get_state`. |
 | `check_config` finds no configuration path at all. | An error, where `mochic check --json` prints one with the code `config`. |
+| `check_config` is given a network or device path, such as `\\server\share\mochi.json`. | An error: it reads only a file on this computer. |
 
 A tool that fails after it has sent commands ends its message with
 `(already sent: ...)` and their names, so the client knows what has changed.

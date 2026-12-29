@@ -455,6 +455,12 @@ impl Visuals {
     fn sync_fade_record(&mut self, now: BTreeSet<Hwnd>) {
         if let Ok(mut hidden) = self.hidden.lock() {
             for &target in &now {
+                // So a crash record does not touch whatever window gets this handle next.
+                if !self.faded.contains(&target)
+                    && let Ok(info) = self.platform.window_info(target)
+                {
+                    hidden.identify(target, info.pid, &info.class);
+                }
                 hidden.fade(target);
             }
             for &target in self.faded.difference(&now) {
@@ -621,6 +627,30 @@ mod tests {
             tiled,
             unfocused,
         }
+    }
+
+    #[test]
+    fn a_faded_window_is_recorded_with_who_it_is() {
+        let target = Hwnd(0x4321);
+        let mut info = WindowInfo::placeholder(target);
+        info.pid = 4242;
+        info.class = "Overlay".into();
+        let platform = Arc::new(RecordingPlatform::new(info));
+        let dir = std::env::temp_dir().join(format!("mochi-fade-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hidden.json");
+        let hidden = Arc::new(Mutex::new(Hidden::with_record(path.clone())));
+        let mut visuals = Visuals::new(platform as Arc<dyn Platform>, hidden);
+
+        visuals.sync_fade_record(BTreeSet::from([target]));
+
+        let entries = crate::recover::load(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            (entries[0].pid, entries[0].class.as_str()),
+            (4242, "Overlay")
+        );
     }
 
     #[test]

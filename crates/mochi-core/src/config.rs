@@ -351,7 +351,7 @@ pub struct WorkspaceConfig {
     pub apply_window_based_work_area_offset: Option<bool>,
     /// Make every window opened here float.
     pub float_override: Option<bool>,
-    /// Whether a new window stacks onto the focused container here.
+    /// Accepted and then dropped: the top level key decides for every workspace.
     pub window_container_behaviour: Option<WindowContainerBehaviour>,
 }
 
@@ -2422,6 +2422,17 @@ mod tests {
         ] {
             assert!(properties.contains_key(key), "the schema is missing {key}");
         }
+    }
+
+    #[test]
+    fn the_schema_does_not_promise_a_per_workspace_container_behaviour() {
+        let schema: serde_json::Value = serde_json::from_str(&json_schema()).unwrap();
+        let said = schema["$defs"]["WorkspaceConfig"]["properties"]["window_container_behaviour"]
+            ["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(said.contains("dropped"), "{said}");
     }
 
     #[test]

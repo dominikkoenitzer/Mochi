@@ -390,6 +390,9 @@ impl Hidden {
     /// back to opaque. Does not touch the window itself.
     pub fn unfade(&mut self, hwnd: Hwnd) {
         if self.faded.remove(&hwnd) {
+            if !self.windows.contains_key(&hwnd) {
+                self.identity.remove(&hwnd);
+            }
             self.write();
         }
     }
@@ -508,9 +511,20 @@ fn is_shell(info: &WindowInfo) -> bool {
 /// shutdown path and the tests all run exactly the same code. It empties the
 /// record as it goes, so calling it twice is harmless.
 pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
-    let (windows, faded) = match hidden.lock() {
-        Ok(mut list) => list.drain(),
-        Err(poisoned) => poisoned.into_inner().drain(),
+    let (windows, faded, identity) = {
+        let mut list = record(hidden);
+        let identity = list.identity.clone();
+        let (windows, faded) = list.drain();
+        (windows, faded, identity)
+    };
+    // A window never changes its class, so another class means Windows gave the handle to someone else.
+    let someone_else = |hwnd: Hwnd| {
+        identity.get(&hwnd).is_some_and(|(_, class)| {
+            !class.is_empty()
+                && platform
+                    .window_info(hwnd)
+                    .is_ok_and(|info| info.class != *class)
+        })
     };
     if windows.is_empty() && faded.is_empty() {
         tracing::info!("restore: mochi is not hiding a window");
@@ -525,6 +539,10 @@ pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
     platform.ask(&touched.into_iter().collect::<Vec<_>>());
     let mut owed = Vec::new();
     for (hwnd, behaviour) in windows {
+        if someone_else(hwnd) {
+            tracing::warn!(%hwnd, "restore: the handle belongs to another window now, leaving it alone");
+            continue;
+        }
         if let Err(e) = crate::recover::undo_hiding(platform, hwnd, behaviour) {
             // A window that now outranks Mochi will refuse this call today and
             // every time after, so writing it down again only guarantees the
@@ -550,7 +568,7 @@ pub fn restore(platform: &dyn Platform, hidden: &Mutex<Hidden>) {
         }
     }
     let mut still_faded = Vec::new();
-    for hwnd in faded {
+    for hwnd in faded.into_iter().filter(|hwnd| !someone_else(*hwnd)) {
         if let Err(e) = platform.set_transparency(hwnd, None) {
             tracing::error!(%hwnd, error = %e, "restore: could not clear the alpha");
             still_faded.push(hwnd);
@@ -2938,6 +2956,16 @@ impl WindowManager {
                     self.unmanage(hwnd, "a tray application put its window away");
                 } else {
                     self.unmanage(hwnd, "destroyed");
+                    // A window that is really gone leaves every record, also those `unmanage` keeps or misses.
+                    if self.platform.window_info(hwnd).is_err() {
+                        record(&self.hidden).show(hwnd);
+                        self.returning.remove(&hwnd);
+                        for lost in &mut self.lost {
+                            for workspace in lost.screen.workspaces_mut().iter_mut() {
+                                workspace.remove_window(window_id(hwnd));
+                            }
+                        }
+                    }
                     // The handle is free now and Windows will hand it to another
                     // window, which has to be routed by the initial rules on its
                     // own account.
@@ -8019,6 +8047,67 @@ mod tests {
     }
 
     #[test]
+    fn a_destroyed_window_leaves_the_record_when_it_was_not_managed() {
+        // Carried over from an earlier session: hidden by Mochi, not in the model.
+        let (mut wm, platform) = manager(vec![window(1, "One")]);
+        wm.hidden()
+            .lock()
+            .unwrap()
+            .adopt(vec![crate::recover::Entry {
+                hwnd: 50,
+                pid: 7,
+                class: "Old".into(),
+                behaviour: Some(HidingBehaviour::Hide),
+                faded: false,
+            }]);
+
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(50));
+        assert!(
+            !wm.hidden().lock().unwrap().contains(Hwnd(50)),
+            "a closed window stayed in the record"
+        );
+
+        // Windows hands the handle to a hidden window of another program.
+        let mut stranger = window(50, "Stranger");
+        stranger.visible = false;
+        stranger.style = style::WS_CAPTION;
+        platform.windows.lock().unwrap().push(stranger);
+        restore(&*platform, &wm.hidden());
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(
+            !shows.iter().any(|(hwnd, _)| *hwnd == Hwnd(50)),
+            "stop showed a window Mochi never hid: {shows:?}"
+        );
+    }
+
+    #[test]
+    fn stop_leaves_alone_a_handle_that_belongs_to_another_window_now() {
+        let (wm, platform) = manager(vec![window(1, "One")]);
+        let mut stranger = window(50, "Stranger");
+        stranger.pid = 99;
+        stranger.class = "Other".into();
+        stranger.visible = false;
+        stranger.style = style::WS_CAPTION;
+        platform.windows.lock().unwrap().push(stranger);
+        {
+            let hidden = wm.hidden();
+            let mut list = hidden.lock().unwrap();
+            list.identify(Hwnd(50), 7, "Old");
+            list.hide(Hwnd(50), HidingBehaviour::Hide);
+            list.fade(Hwnd(50));
+        }
+
+        restore(&*platform, &wm.hidden());
+
+        let shows = platform.shows.lock().unwrap().clone();
+        assert!(
+            !shows.iter().any(|(hwnd, _)| *hwnd == Hwnd(50)),
+            "stop showed a window Mochi never hid: {shows:?}"
+        );
+        assert!(wm.hidden().lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_dry_run_never_touches_the_real_off_screen_record() {
         // There is one record per user and the running daemon owns it. A dry
         // run cloaks nothing, so it has nothing to put there, and every test in
@@ -11142,6 +11231,32 @@ alt + j : focus down
         floats.sort_unstable();
         assert_eq!(floats, [Hwnd(3), Hwnd(6)]);
         assert!(!wm.state().is_managed(WindowId(4)));
+    }
+
+    #[test]
+    fn a_returning_screen_leaves_a_new_window_that_got_a_closed_one_s_handle() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(4));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(4));
+        // Windows hands the handle to a new window, which opens on the main screen.
+        let stranger = window(4, "Stranger");
+        platform.windows.lock().unwrap().push(stranger.clone());
+        wm.manage(&stranger);
+        let on = |wm: &WindowManager, screen: &MonitorInfo| {
+            stacks_on(wm, screen, 0).concat().contains(&Hwnd(4))
+        };
+        assert!(on(&wm, &main_screen()));
+
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        assert!(
+            on(&wm, &main_screen()) && !on(&wm, &portrait_screen()),
+            "a stranger was taken to the returning screen in a closed window's place"
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub enum OperationBehaviour {
 /// Which implementation of focus follows mouse is in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum FocusFollowsMouseImplementation {
-    /// The Windows accessibility setting.
+    /// Mochi's own mouse tracking, the same as `Mochi`.
     Windows,
     /// Mochi's own mouse tracking.
     Mochi,

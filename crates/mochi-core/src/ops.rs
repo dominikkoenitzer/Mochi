@@ -741,6 +741,14 @@ impl State {
         // path is the one a key is bound to and did not.
         let maximized = target.maximized_window().map(|window| window.id);
         let toggled = target.focused_window_id();
+        // A tile put under a maximize would go off screen, so the maximize goes first.
+        if target.focus_is_floating()
+            && target.is_maximized()
+            && let Some(toggled) = toggled
+        {
+            target.toggle_maximize();
+            target.focus_window(toggled);
+        }
         let floats = target.toggle_float();
         let id = target.focused_window_id();
         if let Some(toggled) = toggled {
@@ -1633,8 +1641,14 @@ impl State {
             .workspace(monitor, workspace)?
             .maximized_window()
             .is_some_and(|window| window.id == id);
-        if !self.workspace_mut(monitor, workspace)?.float_window(id) {
+        let target = self.workspace_mut(monitor, workspace)?;
+        let had_focus = target.focused_window_id();
+        if !target.float_window(id) {
             return Ok(Changes::none());
+        }
+        // A rule floats windows in the background too, and the keys stay with the one in use.
+        if let Some(other) = had_focus.filter(|other| *other != id) {
+            target.focus_window(other);
         }
         let mut changes = self.retiled(monitor, workspace);
         if was_maximized {
@@ -2721,6 +2735,21 @@ mod tests {
         assert_eq!(state.workspace(0, 0).unwrap().floating_windows().len(), 1);
         assert!(state.float_window(WindowId(1)).unwrap().is_empty());
         assert!(state.float_window(WindowId(99)).is_err());
+    }
+
+    #[test]
+    fn floating_a_window_by_rule_leaves_the_focus_where_it_was() {
+        let mut state = with_windows(2);
+        assert_eq!(focused(&state), Some(WindowId(2)));
+
+        state.float_window(WindowId(1)).unwrap();
+
+        assert_eq!(focused(&state), Some(WindowId(2)));
+        assert_eq!(
+            state.close_focused_window().unwrap().close,
+            Some(WindowId(2)),
+            "close would go to the window a rule floated in the background"
+        );
     }
 
     #[test]
@@ -3961,6 +3990,25 @@ mod tests {
             "the real window is still SW_SHOWMAXIMIZED: {changes:?}"
         );
         assert!(!state.workspace(0, 0).unwrap().is_maximized());
+    }
+
+    #[test]
+    fn tiling_a_floating_window_over_a_maximize_keeps_it_on_screen() {
+        let mut state = with_windows(2);
+        state.toggle_float().unwrap();
+        state.focus_window(WindowId(1)).unwrap();
+        state.toggle_maximize().unwrap();
+        state.focus_window(WindowId(2)).unwrap();
+
+        let changes = state.toggle_float().unwrap();
+
+        assert!(
+            !changes.hide.contains(&WindowId(2)),
+            "the window the key was pressed on went off screen: {changes:?}"
+        );
+        assert_eq!(focused(&state), Some(WindowId(2)));
+        assert!(!state.workspace(0, 0).unwrap().is_maximized());
+        assert_eq!(changes.restore, vec![WindowId(1)]);
     }
 
     #[test]
