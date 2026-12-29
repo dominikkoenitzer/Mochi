@@ -425,9 +425,12 @@ fn start(
     if !dry_run
         && !no_hotkeys
         && hotkeys.is_none()
-        && let Err(e) = first_start_hotkeys(config, process::install_recorded(), &|name| {
-            std::env::var_os(name)
-        })
+        && let Err(e) = first_start_hotkeys(
+            config,
+            process::install_recorded(),
+            mochi_client::is_running(),
+            &|name| std::env::var_os(name),
+        )
     {
         eprintln!("{e:#}");
     }
@@ -548,13 +551,14 @@ fn quickstart_with(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<(
 /// Writes the default hotkey file when there is neither a configuration nor a hotkey file yet.
 ///
 /// Only for a copy no installer set up: an installer writes both files unless told not to,
-/// so there a missing file is what the user asked for.
+/// so there a missing file is what the user asked for. A Mochi that is already running is no first start.
 fn first_start_hotkeys(
     config: Option<&Path>,
     installed: bool,
+    running: bool,
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<()> {
-    if installed || var("MOCHI_HOTKEYS").is_some_and(|v| !v.is_empty()) {
+    if installed || running || var("MOCHI_HOTKEYS").is_some_and(|v| !v.is_empty()) {
         return Ok(());
     }
     let (config, _) = config_path_from(config, var("MOCHI_CONFIG"), var("USERPROFILE"))?;
@@ -2778,7 +2782,7 @@ mod tests {
 
     /// Runs the first start step against a profile folder and no variables.
     fn first_start_in(profile: &Path) -> Result<()> {
-        first_start_hotkeys(None, false, &|name| match name {
+        first_start_hotkeys(None, false, false, &|name| match name {
             "USERPROFILE" => Some(profile.as_os_str().to_owned()),
             _ => None,
         })
@@ -2831,7 +2835,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let named = dir.join("keys");
-        let ran = first_start_hotkeys(None, false, &|name| match name {
+        let ran = first_start_hotkeys(None, false, false, &|name| match name {
             "USERPROFILE" => Some(dir.as_os_str().to_owned()),
             "MOCHI_HOTKEYS" => Some(named.as_os_str().to_owned()),
             _ => None,
@@ -2848,7 +2852,7 @@ mod tests {
             std::env::temp_dir().join(format!("mochic-installedstart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ran = first_start_hotkeys(None, true, &|name| match name {
+        let ran = first_start_hotkeys(None, true, false, &|name| match name {
             "USERPROFILE" => Some(dir.as_os_str().to_owned()),
             _ => None,
         });
@@ -2856,6 +2860,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         ran.unwrap();
         assert!(!written, "an installer left the hotkey file out on purpose");
+    }
+
+    #[test]
+    fn a_start_while_mochi_runs_writes_no_hotkeys() {
+        let dir = std::env::temp_dir().join(format!("mochic-runningstart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = first_start_hotkeys(None, false, true, &|name| match name {
+            "USERPROFILE" => Some(dir.as_os_str().to_owned()),
+            _ => None,
+        });
+        let written = dir.join(".config").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        ran.unwrap();
+        assert!(!written, "a running Mochi would bind the file at once");
     }
 
     // --- check ----------------------------------------------------------
