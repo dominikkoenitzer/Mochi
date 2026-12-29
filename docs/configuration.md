@@ -132,7 +132,7 @@ This is not a boolean. It is optional and names an implementation:
 | Value | Meaning |
 |---|---|
 | omitted | Off. This is the default. |
-| `"Windows"` | The Windows accessibility setting does the focusing. |
+| `"Windows"` | Mochi tracks the cursor itself, the same as `"Mochi"`. |
 | `"Mochi"` | Mochi tracks the cursor itself. |
 
 `"focus_follows_mouse": true` is a type error, and a type error anywhere in

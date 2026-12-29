@@ -49,7 +49,7 @@ A key the file names replaces a value set with a `mochic` command since the last
 | `window_container_behaviour` | `Create`, `Append` | `Create` | A new window gets its own container, or stacks onto the focused one. |
 | `unmanaged_window_operation_behaviour` | `Op`, `NoOp` | `Op` | Whether commands act on an unmanaged focused window. |
 | `mouse_follows_focus` | boolean | `true` | Move the cursor into a window when it takes focus. |
-| `focus_follows_mouse` | `Windows`, `Mochi` | unset (off) | Focus the window under the cursor, by the Windows setting or by Mochi itself. Not a boolean. |
+| `focus_follows_mouse` | `Windows`, `Mochi` | unset (off) | Focus the window under the cursor; Mochi tracks it itself with either value. Not a boolean. |
 | `float_override` | boolean | `false` | Every new window floats. |
 | `fullscreen_passthrough` | boolean | `true` | Leave a borderless fullscreen window alone; its monitor is not retiled until it leaves fullscreen. |
 | `resize_delta` | integer | `50` | Pixels one `resize-axis` step moves. |

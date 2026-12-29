@@ -788,7 +788,7 @@
       "description": "Which implementation of focus follows mouse is in use.",
       "oneOf": [
         {
-          "description": "The Windows accessibility setting.",
+          "description": "Mochi's own mouse tracking, the same as `Mochi`.",
           "type": "string",
           "const": "Windows"
         },
