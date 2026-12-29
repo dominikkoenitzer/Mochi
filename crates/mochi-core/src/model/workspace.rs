@@ -690,6 +690,7 @@ impl Workspace {
     pub fn remove_window(&mut self, id: WindowId) -> Option<Window> {
         if self.maximized_window.as_ref().is_some_and(|w| w.id == id) {
             self.maximized_restore = None;
+            self.forget_resize_of_a_lone_container();
             return self.maximized_window.take();
         }
 
@@ -1668,6 +1669,19 @@ mod tests {
 
         ws.remove_window(WindowId(2));
         assert_eq!(ws.resize_dimension(0), None, "a lone tile has no boundary");
+        ws.add_window(Window::new(2));
+        ws.update_layout(WORK_AREA, 0, 0);
+        assert_eq!(ws.latest_layout()[0].width(), 960);
+        assert_eq!(ws.latest_layout()[1].width(), 960);
+    }
+
+    #[test]
+    fn a_window_that_comes_back_after_a_maximized_one_closed_gets_its_equal_share() {
+        let mut ws = workspace_with(2);
+        ws.set_resize_dimension(0, Some(Rect::new(0, 0, 300, 0)));
+        ws.toggle_maximize();
+
+        ws.remove_window(WindowId(2));
         ws.add_window(Window::new(2));
         ws.update_layout(WORK_AREA, 0, 0);
         assert_eq!(ws.latest_layout()[0].width(), 960);
