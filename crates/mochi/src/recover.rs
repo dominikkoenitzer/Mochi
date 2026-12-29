@@ -203,9 +203,14 @@ fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
 /// window could be identified, and comparing it can only ever fail, so matching
 /// it strictly would strand precisely the window the record exists for. A
 /// window that is off screen with no name attached is put back.
+///
+/// A window that was only faded is known by its class. The process of a store
+/// app's frame reads as the app or as its host, depending on when it is asked,
+/// and a window skipped for that would stay translucent.
 fn still_the_same_window(entry: &Entry, info: &crate::platform::WindowInfo) -> bool {
     let anonymous = entry.pid == 0 && entry.class.is_empty();
-    anonymous || (info.pid == entry.pid && info.class == entry.class)
+    let same_process = info.pid == entry.pid || entry.behaviour.is_none();
+    anonymous || (same_process && info.class == entry.class)
 }
 
 /// What a recovery pass managed, and what it did not.
@@ -672,6 +677,35 @@ mod tests {
             !still_the_same_window(&stranger, &live),
             "the handle was reused by another window and Mochi touched it anyway"
         );
+    }
+
+    #[test]
+    fn a_faded_window_is_known_by_its_class_when_its_process_reads_differently() {
+        let live = crate::platform::WindowInfo {
+            pid: 4242,
+            class: "ApplicationFrameWindow".to_owned(),
+            ..crate::platform::WindowInfo::placeholder(Hwnd(1))
+        };
+        let faded = Entry {
+            hwnd: 1,
+            pid: 99,
+            class: "ApplicationFrameWindow".to_owned(),
+            behaviour: None,
+            faded: true,
+        };
+        assert!(still_the_same_window(&faded, &live));
+
+        let stranger = Entry {
+            class: "Other".to_owned(),
+            ..faded.clone()
+        };
+        assert!(!still_the_same_window(&stranger, &live));
+
+        let hidden = Entry {
+            behaviour: Some(HidingBehaviour::Hide),
+            ..faded
+        };
+        assert!(!still_the_same_window(&hidden, &live));
     }
 
     #[test]

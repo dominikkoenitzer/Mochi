@@ -390,6 +390,9 @@ impl Hidden {
     /// back to opaque. Does not touch the window itself.
     pub fn unfade(&mut self, hwnd: Hwnd) {
         if self.faded.remove(&hwnd) {
+            if !self.windows.contains_key(&hwnd) {
+                self.identity.remove(&hwnd);
+            }
             self.write();
         }
     }
