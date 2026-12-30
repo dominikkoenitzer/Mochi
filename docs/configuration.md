@@ -475,8 +475,8 @@ strategies has to be written here.
 
 A UWP window is hosted by `ApplicationFrameHost.exe`, which would make every
 UWP app the same program. Mochi reports the process the application itself runs
-in instead, so `Calculator` matches `CalculatorApp.exe` and a rule for one UWP
-app leaves the others alone.
+in instead, so an `Exe` rule names Calculator as `CalculatorApp.exe` and a rule
+for one UWP app leaves the others alone.
 
 An element of a rule array may also be an array of rule objects. Then every
 object in it has to match, which is how `applications.json` expresses
