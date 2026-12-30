@@ -101,7 +101,7 @@ $ConfigPath = Join-Path $env:USERPROFILE 'mochi.json'
 $HotkeyDir = Join-Path $env:USERPROFILE '.config\mochi'
 $HotkeyPath = Join-Path $HotkeyDir 'hotkeys'
 $LegacyHotkeyPath = Join-Path $HotkeyDir 'whkdrc'
-$LogPath = Join-Path $env:LOCALAPPDATA 'mochi\mochi.log'
+$LogPath = Join-Path $env:LOCALAPPDATA 'mochi'
 $EnvKey = 'HKCU:\Environment'
 $EnvValueName = 'Path'
 # What the acquisition step fetched, filled in by the functions below. A
@@ -650,7 +650,7 @@ function Start-Mochi {
             Start-Sleep -Milliseconds 200
         }
         Write-Detail 'Mochi did not come up within 10 seconds, start it from the Start menu'
-        Write-Detail "if it still does not start, run mochic check and read $LogPath"
+        Write-Detail "if it still does not start, run mochic check and read the newest log in $LogPath"
         return
     }
     $previous = $ErrorActionPreference
@@ -664,7 +664,7 @@ function Start-Mochi {
         if ("$line".Trim()) { Write-Detail "$line" }
     }
     if ($LASTEXITCODE -ne 0) {
-        Write-Detail "Mochi did not start, run mochic check and read $LogPath"
+        Write-Detail "Mochi did not start, run mochic check and read the newest log in $LogPath"
     }
 }
 
@@ -987,7 +987,7 @@ function Install-Mochi {
     } else {
         Write-Detail "hotkeys    not written, see docs/hotkeys.md for $HotkeyPath"
     }
-    Write-Detail "log        $LogPath"
+    Write-Detail "logs       $LogPath"
     Write-Detail "uninstall  & ([scriptblock]::Create((irm $BaseUrl/install.ps1))) -Uninstall"
 
     Write-Step 'the way out, before Mochi rearranges your windows'
@@ -1229,7 +1229,7 @@ function Uninstall-Mochi {
     Write-Step 'left in place on purpose'
     Write-Detail "config     $ConfigPath"
     Write-Detail "hotkeys    $(Get-HotkeyPath)"
-    Write-Detail "log        $LogPath"
+    Write-Detail "logs       $LogPath"
     if ($leftHidden.Titles.Count -gt 0) {
         Write-Step "still hidden, bring it back from the taskbar: $($leftHidden.Titles -join ', ')"
     }
