@@ -1015,10 +1015,10 @@ impl WindowManager {
     }
 
     /// Re-reads the hotkey file and hands the bindings to the hook thread.
-    pub fn reload_hotkeys(&mut self) {
-        let Some(mut path) = self.hotkey_path.clone() else {
-            return;
-        };
+    ///
+    /// Gives back the reason when the file is there and no key could be read from it.
+    pub fn reload_hotkeys(&mut self) -> Option<String> {
+        let mut path = self.hotkey_path.clone()?;
         let found = hotkey_file_now(&path, &self.hotkey_candidates);
         if found != path {
             tracing::info!(
@@ -1029,7 +1029,10 @@ impl WindowManager {
             path = found;
             self.hotkey_path = Some(path.clone());
         }
-        let (bindings, errors) = config::load_hotkeys(&path);
+        let (bindings, errors, unreadable) = match config::try_load_hotkeys(&path) {
+            Ok((bindings, errors)) => (bindings, errors, None),
+            Err(message) => (config::way_out(), vec![message.clone()], Some(message)),
+        };
         self.hotkey_rows = rows_of(&bindings);
         self.hotkey_errors = errors;
 
@@ -1064,6 +1067,7 @@ impl WindowManager {
                 hotkeys.set_gate(Gate::All);
             }
         }
+        unreadable
     }
 
     /// Whether the window the user is actually looking at is one Mochi owns.
@@ -6676,11 +6680,13 @@ impl WindowManager {
     /// When the configuration file did not parse. Nothing was read from it, so
     /// no `reload` is announced either: a subscriber that redraws on one would
     /// be redrawing for settings that never changed.
+    ///
+    /// When no key could be read from the hotkey file, once the configuration is applied.
     pub fn reload_config(&mut self) -> Result<()> {
         let path = self.session.config_path().to_path_buf();
         let before = self.focus();
         let loaded = self.load_config();
-        self.reload_hotkeys();
+        let unreadable = self.reload_hotkeys();
         loaded?;
         self.notify(NotificationEvent::Reload {
             path: path.display().to_string(),
@@ -6691,7 +6697,10 @@ impl WindowManager {
         // ignore rule for the window, hands its monitor back in the same pass.
         self.recheck_fullscreen("the configuration changed");
         self.retile();
-        Ok(())
+        match unreadable {
+            Some(reason) => Err(anyhow::anyhow!(reason)),
+            None => Ok(()),
+        }
     }
 
     /// Uncloaks and restores everything Mochi took off screen.
@@ -12575,6 +12584,37 @@ alt + j : focus down
              could be read from"
         );
         let _ = std::fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn a_reload_of_a_hotkey_file_mochi_cannot_read_is_not_an_ok() {
+        let (mut wm, _) = manager(vec![window(1, "One")]);
+        let keys = std::env::temp_dir().join("mochi-wm-utf16-hotkeys");
+        // What Notepad saves as "Unicode": UTF-16 LE with a byte order mark.
+        let text = "alt + h : focus left\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(&keys, utf16).unwrap();
+        wm.hotkey_path = Some(keys.clone());
+
+        for _ in 0..2 {
+            let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+            let message = response.error_message().unwrap_or_default().to_owned();
+            assert!(
+                message.ends_with("binds no keys from it: save it as UTF-8."),
+                "mochic reload-configuration reported success for a hotkey file no key \
+                 could be read from: {message:?}"
+            );
+            assert_eq!(wm.hotkey_document()["errors"][0], message.as_str());
+        }
+
+        // A file with one bad line is still used, so the reload stays an Ok.
+        std::fs::write(&keys, "alt + h : focus left\nalt + nosuchkey : retile\n").unwrap();
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.is_ok(), "{:?}", response.error_message());
+        let _ = std::fs::remove_file(&keys);
     }
 
     #[test]

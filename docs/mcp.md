@@ -247,7 +247,9 @@ management was not paused.
 No arguments. Mochi re-reads its configuration file and its hotkey file.
 Answers with `ok` and `sent`, which is `["reload-configuration"]`. When Mochi
 refuses, for example because the file is broken, the tool answers with an
-error that carries Mochi's message. `check_config` shows what is wrong.
+error that carries Mochi's message. A hotkey file Mochi cannot read is
+answered with an error too, after the configuration is applied.
+`check_config` shows what is wrong.
 
 ## Errors
 

@@ -120,12 +120,20 @@ pub fn resolve_hotkeys_path(explicit: Option<&Path>) -> Result<PathBuf> {
 /// bindings. The errors come back so the daemon can log them and `mochic
 /// hotkeys` can show them.
 pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
+    match try_load_hotkeys(path) {
+        Ok(loaded) => loaded,
+        Err(message) => (way_out(), vec![message]),
+    }
+}
+
+/// [`load_hotkeys`], failing with the reason when the file is there and could not be read.
+pub fn try_load_hotkeys(path: &Path) -> Result<(mochi_hotkey::Bindings, Vec<String>), String> {
     if !path.exists() {
         tracing::info!(
             path = %path.display(),
             "no hotkey file, Mochi binds only the keys that turn tiling off and stop it"
         );
-        return (way_out(), Vec::new());
+        return Ok((way_out(), Vec::new()));
     }
 
     let text = match std::fs::read_to_string(path) {
@@ -140,7 +148,7 @@ pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
                 format!("could not read {}: {e}", path.display())
             };
             tracing::error!(message);
-            return (way_out(), vec![message]);
+            return Err(message);
         }
     };
 
@@ -154,17 +162,17 @@ pub fn load_hotkeys(path: &Path) -> (mochi_hotkey::Bindings, Vec<String>) {
         broken = errors.len(),
         "loaded the hotkeys"
     );
-    (
+    Ok((
         bindings,
         errors
             .iter()
             .map(std::string::ToString::to_string)
             .collect(),
-    )
+    ))
 }
 
 /// The bindings of [`mochi_hotkey::WAY_OUT`], which the tests hold to the grammar.
-fn way_out() -> mochi_hotkey::Bindings {
+pub fn way_out() -> mochi_hotkey::Bindings {
     mochi_hotkey::Bindings::parse(mochi_hotkey::WAY_OUT).unwrap_or_default()
 }
 
