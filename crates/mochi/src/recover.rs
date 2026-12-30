@@ -15,6 +15,7 @@ use anyhow::Result;
 use mochi_core::model::HidingBehaviour;
 use serde::{Deserialize, Serialize};
 
+use crate::platform::types::FRAME_WINDOW_CLASS;
 use crate::platform::{CloakUnsupported, Hwnd, Platform, ShowState};
 
 /// One window that was off screen when the file was written.
@@ -204,12 +205,13 @@ fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
 /// it strictly would strand precisely the window the record exists for. A
 /// window that is off screen with no name attached is put back.
 ///
-/// A window that was only faded is known by its class. The process of a store
-/// app's frame reads as the app or as its host, depending on when it is asked,
-/// and a window skipped for that would stay translucent.
+/// A store app's frame that was only faded is known by its class. Its process
+/// reads as the app or as its host, depending on when it is asked, and a
+/// window skipped for that would stay translucent.
 fn still_the_same_window(entry: &Entry, info: &crate::platform::WindowInfo) -> bool {
     let anonymous = entry.pid == 0 && entry.class.is_empty();
-    let same_process = info.pid == entry.pid || entry.behaviour.is_none();
+    let same_process =
+        info.pid == entry.pid || (entry.behaviour.is_none() && entry.class == FRAME_WINDOW_CLASS);
     anonymous || (same_process && info.class == entry.class)
 }
 
@@ -706,6 +708,29 @@ mod tests {
             ..faded
         };
         assert!(!still_the_same_window(&hidden, &live));
+    }
+
+    #[test]
+    fn a_faded_window_of_another_class_is_known_by_its_process_too() {
+        let live = crate::platform::WindowInfo {
+            pid: 4242,
+            class: "Chrome_WidgetWin_1".to_owned(),
+            ..crate::platform::WindowInfo::placeholder(Hwnd(1))
+        };
+        let faded = Entry {
+            hwnd: 1,
+            pid: 4242,
+            class: "Chrome_WidgetWin_1".to_owned(),
+            behaviour: None,
+            faded: true,
+        };
+        assert!(still_the_same_window(&faded, &live));
+
+        let reused = Entry { pid: 99, ..faded };
+        assert!(
+            !still_the_same_window(&reused, &live),
+            "a handle reused by another program's window of a common class had its alpha cleared"
+        );
     }
 
     #[test]
