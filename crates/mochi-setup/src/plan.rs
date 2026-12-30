@@ -990,6 +990,14 @@ mod tests {
     }
 
     #[test]
+    fn the_script_names_the_folder_of_the_logs_not_a_file_that_never_exists() {
+        let script = include_str!("../../../scripts/install.ps1");
+        assert!(script.contains("$LogPath = Join-Path $env:LOCALAPPDATA 'mochi'"));
+        assert!(!script.contains(r"mochi\mochi.log"));
+        assert!(!script.contains("and read $LogPath"));
+    }
+
+    #[test]
     fn autostart_command_is_the_one_the_scripts_write() {
         let command = autostart_command(Path::new(r"C:\Users\o'neil\bin\mochic.exe"));
         assert_eq!(

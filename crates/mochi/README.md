@@ -6,7 +6,7 @@ The daemon. One thread owns all state; everything else is a producer on a single
 ```
 main.rs          argument parsing, startup order, shutdown order, Ctrl-C
 cli.rs           --dry-run, --config, --hotkeys, --no-hotkeys, --manage-class, --simulate-monitors
-logging.rs       stderr (RUST_LOG, default info) + %LOCALAPPDATA%\mochi\mochi.log, daily rotation
+logging.rs       stderr (RUST_LOG, default info) + %LOCALAPPDATA%\mochi\mochi.log.<date>, daily rotation
 single_instance.rs   named mutex Local\mochi-single-instance
 safety.rs        panic hook, RestoreGuard, the restore hook the daemon installs
 config.rs        path resolution for mochi.json and the hotkey file, reading them plus applications.json, quickstart stub, file watcher
