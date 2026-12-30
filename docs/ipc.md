@@ -91,7 +91,9 @@ A notification carries a flattened event:
 {"event":"stop"}
 ```
 
-`{"event":"stop"}` is always the last line on a pipe.
+When the daemon stops, `{"event":"stop"}` is the last line on the pipe. After
+`unsubscribe-pipe`, or when the daemon drops a subscriber that reads too slowly,
+the pipe closes without it.
 
 A `layout` in a notification, and in the `state` document, is the file's
 PascalCase spelling: `BSP`, `VerticalStack`, `UltrawideVerticalStack`. Only the
