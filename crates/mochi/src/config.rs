@@ -214,9 +214,43 @@ fn write_if_absent_as_is(path: &Path, contents: &str) -> Result<bool> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    std::fs::write(path, contents)
-        .with_context(|| format!("could not write {}", path.display()))?;
-    Ok(true)
+    write_whole(path, |file| {
+        use std::io::Write as _;
+        file.write_all(contents.as_bytes())
+    })
+    .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Writes `path` through a temporary file next to it, so it is there whole or not at all.
+///
+/// Returns false when a file appeared at `path` meanwhile; that file is left alone.
+fn write_whole(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    // A link to a file not made yet is written through, as a plain write did.
+    let resolved = std::fs::read_link(path).map(|to| path.parent().unwrap_or(path).join(to));
+    let path = resolved.as_deref().unwrap_or(path);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.new", std::process::id()));
+    let temporary = PathBuf::from(name);
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        write(&mut file)?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
+    }
+    // A hard link fails on a file that is there, where a rename would replace it.
+    let placed = match std::fs::hard_link(&temporary, path) {
+        Ok(()) => Ok(true),
+        Err(_) if path.symlink_metadata().is_ok() => Ok(false),
+        // A volume without hard links gets a rename, once no file is there.
+        Err(_) => std::fs::rename(&temporary, path).map(|()| true),
+    };
+    let _ = std::fs::remove_file(&temporary);
+    placed
 }
 
 /// Everything one configuration load produced.
@@ -625,6 +659,41 @@ mod tests {
             "second write must be skipped"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"mine\":true}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_starting_file_cut_short_leaves_no_file_behind() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mochi-cfg-cut-{}", std::process::id()));
+        let path = dir.join("mochi.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The disk fills up half way through the write.
+        let cut = write_whole(&path, |file| {
+            file.write_all(&DEFAULT_CONFIG.as_bytes()[..10])?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "the disk is full",
+            ))
+        });
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(cut.is_err());
+        assert!(
+            left.is_empty(),
+            "a cut short file stays, and every later start leaves it alone: {left:?}"
+        );
+
+        // So the next start writes the whole file, and never over one that is there.
+        assert!(write_default(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+        std::fs::write(&path, "{\"mine\":true}").unwrap();
+        let again = write_whole(&path, |file| file.write_all(b"{}"));
+        assert!(!again.unwrap(), "a file that is there was replaced");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"mine\":true}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -584,10 +584,49 @@ fn write_unless_present(path: &std::path::Path, contents: &str) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    std::fs::write(path, contents)
-        .with_context(|| format!("could not write {}", path.display()))?;
-    println!("wrote {}", path.display());
+    let wrote = write_whole(path, |file| {
+        use std::io::Write as _;
+        file.write_all(contents.as_bytes())
+    })
+    .with_context(|| format!("could not write {}", path.display()))?;
+    if wrote {
+        println!("wrote {}", path.display());
+    } else {
+        println!("{} already exists, leaving it alone", path.display());
+    }
     Ok(())
+}
+
+/// Writes `path` through a temporary file next to it, so it is there whole or not at all.
+///
+/// Returns false when a file appeared at `path` meanwhile; that file is left alone.
+fn write_whole(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    // A link to a file not made yet is written through, as a plain write did.
+    let resolved = std::fs::read_link(path).map(|to| path.parent().unwrap_or(path).join(to));
+    let path = resolved.as_deref().unwrap_or(path);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.new", std::process::id()));
+    let temporary = PathBuf::from(name);
+    let written = std::fs::File::create(&temporary).and_then(|mut file| {
+        write(&mut file)?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
+    }
+    // A hard link fails on a file that is there, where a rename would replace it.
+    let placed = match std::fs::hard_link(&temporary, path) {
+        Ok(()) => Ok(true),
+        Err(_) if path.symlink_metadata().is_ok() => Ok(false),
+        // A volume without hard links gets a rename, once no file is there.
+        Err(_) => std::fs::rename(&temporary, path).map(|()| true),
+    };
+    let _ = std::fs::remove_file(&temporary);
+    placed
 }
 
 /// The stub configuration `quickstart` writes.
@@ -2773,6 +2812,43 @@ mod tests {
             "MOCHI_HOTKEYS" => hotkeys.map(|p| p.as_os_str().to_owned()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_starting_file_cut_short_leaves_no_file_behind() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mochic-cut-{}", std::process::id()));
+        let path = dir.join("hotkeys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Power goes half way through the write; a partial file binds fewer keys.
+        let cut = write_whole(&path, |file| {
+            file.write_all(&mochi_hotkey::DEFAULT.as_bytes()[..10])?;
+            Err(std::io::Error::other("the write stopped half way"))
+        });
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(cut.is_err());
+        assert!(
+            left.is_empty(),
+            "a cut short file stays, and every later quickstart leaves it alone: {left:?}"
+        );
+
+        write_unless_present(&path, mochi_hotkey::DEFAULT).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            mochi_hotkey::DEFAULT
+        );
+        std::fs::write(&path, "alt + h : mochic focus left\n").unwrap();
+        let again = write_whole(&path, |file| file.write_all(b"alt + q : mochic close\n"));
+        assert!(!again.unwrap(), "a file that is there was replaced");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alt + h : mochic focus left\n"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
