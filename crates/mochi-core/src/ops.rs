@@ -1440,7 +1440,6 @@ impl State {
         let Some(container) = source.remove_focused_container() else {
             return Ok(Changes::none());
         };
-        let moved = container.focused_window_id();
 
         // The slot the container is going into has to be read before the
         // container that may be swapped out of it is removed, or the moved
@@ -1480,7 +1479,8 @@ impl State {
             if let Some(target) = self.monitors_mut().get_mut(to_monitor) {
                 target.focus_workspace(to_workspace);
             }
-            changes.merge(self.focus_changes(moved));
+            // A maximize or monocle there hides the moved window, and the keys go to the one in front.
+            changes.merge(self.focus_changes(self.focused_window_after()));
             changes.focused_monitor_changed = from_monitor != to_monitor;
         } else {
             changes.merge(self.focus_changes(self.focused_window_after()));
@@ -2126,6 +2126,31 @@ mod tests {
         assert_eq!(changes.focus, Some(WindowId(2)));
         assert!(changes.focused_monitor_changed);
         assert_eq!(focused(&state), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn a_window_followed_under_a_maximize_or_monocle_hands_the_keys_to_the_one_in_front() {
+        for monocle in [false, true] {
+            let mut state = with_windows(1);
+            if monocle {
+                state.toggle_monocle().unwrap();
+            } else {
+                state.toggle_maximize().unwrap();
+            }
+            state.focus_workspace(1).unwrap();
+            state.add_window(Window::new(2)).unwrap();
+            let changes = state.move_to_workspace(0, true).unwrap();
+            assert!(changes.hide.contains(&WindowId(2)), "{changes:?}");
+            assert_eq!(focused(&state), Some(WindowId(1)));
+            assert_eq!(changes.focus, Some(WindowId(1)), "monocle {monocle}");
+
+            state.cross_monitor_move_behaviour = MoveBehaviour::Insert;
+            state.focus_monitor(1).unwrap();
+            state.add_window(Window::new(3)).unwrap();
+            let changes = state.move_to_monitor(0, true).unwrap();
+            assert_eq!(focused(&state), Some(WindowId(1)));
+            assert_eq!(changes.focus, Some(WindowId(1)), "monocle {monocle}");
+        }
     }
 
     #[test]
