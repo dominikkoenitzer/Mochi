@@ -36,7 +36,7 @@ Every key is optional and has a default. The file must be a JSON object.
 4. Save. Mochi watches the file and applies the change at once. `mochic reload-configuration` forces a re-read of this file and the hotkey file.
 5. A file that does not parse is not applied. Mochi keeps the previous configuration and writes the error to the log in `%LOCALAPPDATA%\mochi`.
 
-A key the file names replaces a value set with a `mochic` command since the last load; a key the file leaves out keeps the command's value. Rules added with `mochic ignore-rule`, `float-rule`, `manage-rule` or `workspace-rule` survive a reload but are never written to the file and end when Mochi stops.
+A key the file names replaces a value set with a `mochic` command since the last load; a key the file leaves out keeps the command's value. A key taken out of the file keeps the value in force, even one the file set, until the value is written out or Mochi restarts. Every rule list, the `app_specific_configuration_path` file and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad taken out does go away. Rules added with `mochic ignore-rule`, `float-rule`, `manage-rule` or `workspace-rule` survive a reload but are never written to the file and end when Mochi stops.
 
 ## Top level keys
 

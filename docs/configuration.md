@@ -525,7 +525,11 @@ The file also takes `EaseInQuart`, `EaseOutQuart`, `EaseInOutQuart`,
 The file is watched, so saving it applies at once. `mochic
 reload-configuration` re-reads it on demand, and the hotkey file with it.
 A key the file names replaces whatever a `mochic` command set in the meantime;
-a key it leaves out keeps the command's value. Rules added with `float-rule`,
+a key it leaves out keeps the command's value. A key taken out of the file
+keeps the value in force, even one the file set, until the value is written out
+or Mochi restarts. Every rule array, the `app_specific_configuration_path` file
+and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad
+taken out does go away. Rules added with `float-rule`,
 `ignore-rule`, `manage-rule` and `workspace-rule` survive the reload and stay
 until the daemon stops.
 
