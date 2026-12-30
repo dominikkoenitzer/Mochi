@@ -96,9 +96,9 @@ Nothing leaves the computer: the server makes no network connection and needs
 no account. No tool can stop Mochi, close a window or write
 a file. Every tool and what it answers is in [docs/mcp.md](docs/mcp.md).
 
-Without MCP, call `mochic` itself: every command that reports something takes
-`--json` and prints one JSON document, on success and on failure, as
-[docs/json-output.md](docs/json-output.md) describes.
+Without MCP, call `mochic` itself: `state`, `query`, `check`, `schema`,
+`doctor`, `why` and `hotkeys` take `--json` and print one JSON document, on
+success and on failure, as [docs/json-output.md](docs/json-output.md) describes.
 
 ## Running it from a terminal
 

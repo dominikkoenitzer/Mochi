@@ -1294,4 +1294,61 @@ mod tests {
                 .contains("needs a command")
         );
     }
+
+    /// Every subcommand with a `--json` switch, by name.
+    fn takes_json() -> Vec<String> {
+        Cli::command()
+            .get_subcommands()
+            .filter(|sub| {
+                sub.get_arguments()
+                    .any(|arg| arg.get_long() == Some("json"))
+            })
+            .map(|sub| sub.get_name().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn start_and_subscribe_take_no_json_switch() {
+        let names = takes_json();
+        for name in ["start", "quickstart", "subscribe", "stop"] {
+            assert!(!names.iter().any(|n| n == name), "{name}");
+        }
+        assert!(Cli::try_parse_from(["mochic", "start", "--json"]).is_err());
+    }
+
+    #[test]
+    fn every_scripting_text_names_the_commands_that_take_json() {
+        // `start` and `subscribe` refuse `--json`, so a text that offers it for every command sends a script into a usage error.
+        let readme = include_str!("../../../README.md")
+            .split_once("Without MCP, call `mochic` itself")
+            .expect("README.md has the paragraph on calling mochic without MCP")
+            .1
+            .split_once("\n\n")
+            .unwrap()
+            .0
+            .replace('\n', " ");
+        let page = include_str!("../../../site/page.json")
+            .split_once("drives Mochi from a terminal or a script")
+            .expect("site/page.json has the Scripting text")
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_owned();
+        for (name, text, mark) in [
+            ("README.md", readme, "`"),
+            ("site/page.json", page, "<code>"),
+        ] {
+            assert!(
+                !text.contains("every command that reports something"),
+                "{name}: {text}"
+            );
+            for command in takes_json() {
+                assert!(
+                    text.contains(&format!("{mark}{command}")),
+                    "{name} does not name `{command}`: {text}"
+                );
+            }
+        }
+    }
 }
