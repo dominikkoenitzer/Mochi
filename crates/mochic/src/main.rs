@@ -597,8 +597,8 @@ fn default_config() -> &'static str {
 
 /// How often a subscription checks that the daemon is still there.
 ///
-/// The read blocks inside the client crate, so a daemon that has stopped cannot
-/// be noticed from the reading side; the command pipe is polled instead.
+/// The read waits inside the client crate for the daemon to connect, so one
+/// that stopped before it did is noticed by polling the command pipe instead.
 const SUBSCRIBE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn subscribe(name: &str) -> Result<()> {
@@ -629,10 +629,7 @@ fn subscribe(name: &str) -> Result<()> {
         mochi_client::PIPE_PREFIX
     );
 
-    // `next_notification` has no path that ends the iterator: when the daemon
-    // goes away it recycles the pipe and blocks again, waiting for a daemon
-    // that may never come back. Reading on its own thread leaves this one free
-    // to notice that the daemon has gone and say so.
+    // Read on its own thread, so this one can poll for a daemon that never connected.
     let (lines, notifications) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for notification in subscription {

@@ -49,6 +49,23 @@ pub fn read_message<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> std::io:
     }
 }
 
+/// Reads the next notification off a subscriber pipe, skipping a bad line.
+///
+/// Returns `Ok(None)` once the daemon has let go of the pipe, or it broke.
+pub fn read_notification<R: BufRead>(
+    reader: &mut R,
+) -> std::io::Result<Option<crate::Notification>> {
+    loop {
+        match read_message(reader) {
+            Ok(found) => return Ok(found),
+            // One bad line should not kill a bar. Skip it.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Reads one non-empty line, trimming the trailing `\n` and any stray `\r`.
 ///
 /// Returns `Ok(None)` at end of stream.
@@ -146,6 +163,64 @@ fn discard_to_newline<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::{Command, Direction, Response};
+
+    /// Hands out its bytes once, then fails the way a pipe whose writer went does.
+    struct HungUp(Option<&'static [u8]>);
+
+    impl std::io::Read for HungUp {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                None => Err(std::io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_subscriber_pipe_that_ends_ends_the_subscription() {
+        use crate::{Notification, NotificationEvent};
+
+        fn next<R: BufRead>(pipe: &mut R) -> Option<Notification> {
+            read_notification(pipe).expect("a closed pipe is not an error")
+        }
+
+        // Two notifications with a bad line between them, then the daemon
+        // let go of the pipe in the middle of a third.
+        let raw = concat!(
+            "{\"event\":\"monitors-changed\",\"count\":1}\n",
+            "not json\n",
+            "{\"event\":\"pause\",\"paused\":false}\n",
+            "{\"event\":\"focus-ch",
+        );
+        let mut pipe = std::io::BufReader::new(raw.as_bytes());
+        assert_eq!(
+            next(&mut pipe),
+            Some(Notification::new(NotificationEvent::MonitorsChanged {
+                count: 1
+            }))
+        );
+        assert_eq!(
+            next(&mut pipe),
+            Some(Notification::new(NotificationEvent::Pause {
+                paused: false
+            })),
+            "a bad line is skipped"
+        );
+        assert_eq!(next(&mut pipe), None, "the end of the pipe ends it");
+        assert_eq!(next(&mut pipe), None);
+
+        let mut pipe =
+            std::io::BufReader::new(HungUp(Some(b"{\"event\":\"pause\",\"paused\":true}\n")));
+        assert_eq!(
+            next(&mut pipe),
+            Some(Notification::new(NotificationEvent::Pause { paused: true }))
+        );
+        assert_eq!(next(&mut pipe), None, "a broken pipe ends it too");
+    }
 
     #[test]
     fn a_message_is_one_json_line() {

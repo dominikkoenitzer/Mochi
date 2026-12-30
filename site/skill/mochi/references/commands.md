@@ -141,7 +141,7 @@ Top-level keys of `state`: `version`, `dry_run`, `paused`, `config_path`, `app_c
 
 | Syntax | What it does |
 |---|---|
-| `mochic subscribe <name>` | Creates the pipe `\\.\pipe\<name>`, registers it and prints every event as one JSON line until Ctrl-C or until the daemon stops. |
+| `mochic subscribe <name>` | Creates the pipe `\\.\pipe\<name>`, registers it and prints every event as one JSON line until Ctrl-C or until the daemon stops or lets go of the pipe. |
 | `mochic subscribe-pipe <name>` | Registers an existing pipe `\\.\pipe\<name>` for events. |
 | `mochic unsubscribe-pipe <name>` | Stops sending events to that pipe. |
 

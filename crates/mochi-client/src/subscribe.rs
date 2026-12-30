@@ -73,30 +73,18 @@ impl Subscription {
 
     /// Reads the next notification, blocking until one arrives.
     ///
-    /// Returns `Ok(None)` only on an unrecoverable pipe error. A daemon restart
-    /// is handled transparently: the pipe is recycled and we wait again.
+    /// Returns `Ok(None)` once the daemon has let go of the pipe: it stopped,
+    /// dropped this subscriber, or was told `unsubscribe-pipe`. A new daemon
+    /// does not know the pipe; send `subscribe-pipe` again before reading on.
     pub fn next_notification(&mut self) -> std::io::Result<Option<Notification>> {
-        loop {
-            self.ensure_connected()?;
-            match protocol::read_message::<_, Notification>(&mut self.reader) {
-                Ok(Some(n)) => return Ok(Some(n)),
-                Ok(None) => {
-                    // The daemon went away. Recycle the pipe and wait for the next one.
-                    self.connected = false;
-                    unsafe { DisconnectNamedPipe(self.handle()) }.map_err(std::io::Error::other)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    // One bad line should not kill a bar. Skip it.
-                    continue;
-                }
-                Err(e) if e.raw_os_error() == Some(109) => {
-                    // ERROR_BROKEN_PIPE, same handling as a clean EOF.
-                    self.connected = false;
-                    let _ = unsafe { DisconnectNamedPipe(self.handle()) };
-                }
-                Err(e) => return Err(e),
-            }
+        self.ensure_connected()?;
+        let next = protocol::read_notification(&mut self.reader)?;
+        if next.is_none() {
+            // Recycled, so the same pipe can be subscribed again.
+            self.connected = false;
+            unsafe { DisconnectNamedPipe(self.handle()) }.map_err(std::io::Error::other)?;
         }
+        Ok(next)
     }
 }
 
@@ -260,5 +248,36 @@ mod tests {
             .next_notification()
             .expect("a daemon that already hung up is not a pipe failure");
         assert_eq!(got.map(|n| n.event), Some(crate::NotificationEvent::Stop));
+    }
+
+    #[test]
+    fn a_daemon_that_lets_go_of_the_pipe_ends_the_subscription() {
+        let name = format!("mochi-test-hangup-{}", std::process::id());
+        let mut sub = create_pipe(&name).expect("create");
+        {
+            let mut daemon = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("{PIPE_PREFIX}{name}"))
+                .expect("open as the daemon would");
+            protocol::write_message(
+                &mut daemon,
+                &Notification::new(crate::NotificationEvent::MonitorsChanged { count: 1 }),
+            )
+            .unwrap();
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = sub.next_notification().map(|n| n.map(|n| n.event));
+            let second = sub.next_notification().map(|n| n.is_none());
+            let _ = done_tx.send((first.ok(), second.ok()));
+        });
+        let (first, second) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the read waited for a daemon that will never connect");
+        assert_eq!(
+            first,
+            Some(Some(crate::NotificationEvent::MonitorsChanged { count: 1 }))
+        );
+        assert_eq!(second, Some(true));
     }
 }
