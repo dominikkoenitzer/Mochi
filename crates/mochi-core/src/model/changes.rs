@@ -67,6 +67,8 @@ pub struct Changes {
     pub warp_mouse_to: Option<Rect>,
     /// `true` when the focused monitor changed, so a bar can update.
     pub focused_monitor_changed: bool,
+    /// Windows sent to another screen without the focus, which must not keep the keyboard.
+    pub sent_away: Vec<WindowId>,
 }
 
 impl Changes {
@@ -89,6 +91,7 @@ impl Changes {
             && self.focus.is_none()
             && self.warp_mouse_to.is_none()
             && !self.focused_monitor_changed
+            && self.sent_away.is_empty()
     }
 
     /// Marks a workspace as needing a fresh layout. Duplicates are dropped.
@@ -148,6 +151,7 @@ impl Changes {
             self.warp_mouse_to = other.warp_mouse_to.or(self.warp_mouse_to);
         }
         self.focused_monitor_changed |= other.focused_monitor_changed;
+        self.sent_away.extend(other.sent_away);
     }
 
     /// Drops the instructions that contradict each other, so the daemon is
@@ -283,6 +287,7 @@ mod tests {
             focus: Some(WindowId(7)),
             warp_mouse_to: Some(Rect::new(0, 0, 1, 1)),
             focused_monitor_changed: true,
+            sent_away: vec![WindowId(8)],
         };
         a.merge(b.clone());
         assert_eq!(a, b);

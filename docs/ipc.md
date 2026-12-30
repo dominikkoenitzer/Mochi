@@ -76,7 +76,7 @@ the daemon start in any order.
 4. `{"cmd":"unsubscribe-pipe","name":"<name>"}` ends it. So does closing the
    pipe: the daemon drops any subscriber whose write fails.
 
-A notification carries a flattened event and an optional state snapshot:
+A notification carries a flattened event:
 
 ```json
 {"event":"focus-change","window":{"hwnd":852368,"title":"Cargo.toml","exe":"Editor.exe"}}
@@ -91,7 +91,9 @@ A notification carries a flattened event and an optional state snapshot:
 {"event":"stop"}
 ```
 
-`{"event":"stop"}` is always the last line on a pipe.
+When the daemon stops, `{"event":"stop"}` is the last line on the pipe. After
+`unsubscribe-pipe`, or when the daemon drops a subscriber that reads too slowly,
+the pipe closes without it.
 
 A `layout` in a notification, and in the `state` document, is the file's
 PascalCase spelling: `BSP`, `VerticalStack`, `UltrawideVerticalStack`. Only the

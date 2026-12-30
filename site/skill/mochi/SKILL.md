@@ -189,7 +189,7 @@ Replace `you` with the user's folder name. JSON needs every backslash doubled.
 | `retile` | none | Recomputes and re-applies every layout. |
 | `pause_tiling` | none | Pauses tiling. Windows stay where they are. |
 | `resume_tiling` | none | Resumes tiling and retiles. |
-| `reload_config` | none | Mochi re-reads its configuration file and hotkey file. A refusal, for example a broken file, comes back as a tool error with Mochi's message; `check_config` shows what is wrong. |
+| `reload_config` | none | Mochi re-reads its configuration file and hotkey file. A refusal, for example a broken file, comes back as a tool error with Mochi's message. For an unreadable hotkey file or application rules file the error comes after the configuration was applied. `check_config` shows what is wrong. |
 
 The action tools answer with a JSON object that holds `"ok": true` and `sent`, the list of commands sent to Mochi. The read-only tools carry the MCP read-only hint.
 
@@ -209,9 +209,9 @@ Change it in this order:
 3. Run `mochic check`. Fix everything it reports and run it again until it is clean.
 4. Save. Mochi watches the file and applies a saved change at once. `mochic reload-configuration` forces a re-read.
 5. Confirm with `mochic state` or the newest log file. A file that does not parse is not applied: Mochi keeps the previous configuration and writes the error to the log.
-6. To undo, copy the backup back over the file. Mochi picks it up on save.
+6. To undo, copy the backup back over the file. Mochi picks it up on save, but a key the edit added, other than a rule list or `scratchpads`, stays in force until its old value is written out or Mochi restarts.
 
-A key the file names replaces a value set with a `mochic` command since the last load, such as borders or padding; a key the file leaves out keeps the command's value. Rules added with `mochic ignore-rule` and the other rule commands survive a reload but are never written to the file; put permanent rules in `mochi.json`.
+A key the file names replaces a value set with a `mochic` command since the last load, such as borders or padding; a key the file leaves out keeps the command's value. A key taken out of the file keeps the value in force, even one the file set, until the value is written out or Mochi restarts. Every rule list, the `app_specific_configuration_path` file and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad taken out does go away. `layout_rules` is not such a list: it stays, and `{}` empties it. `monitor_index_preferences`, `display_index_preferences` and a single colour inside `border_colours` go when they are taken out. Rules added with `mochic ignore-rule` and the other rule commands survive a reload but are never written to the file; put permanent rules in `mochi.json`.
 
 Short example:
 

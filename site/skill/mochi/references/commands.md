@@ -96,7 +96,7 @@ Notes on these commands:
 - A dry run opens no pipe, so no other `mochic` command, `mochic stop` included, can reach it. End it with Ctrl-C. If it exits with an error, `start --dry-run` reports its exit code and exits 1.
 - While paused, commands that change the layout fail with `mochi is paused, nothing was changed` (exit 1). Resuming adopts windows opened during the pause and retiles.
 - `toggle-game-mode` and `set-hotkeys` fail on a daemon started with `--no-hotkeys`.
-- `reload-configuration` keeps the old configuration if the file cannot be loaded and answers with an error. Run `mochic check` to see why.
+- `reload-configuration` keeps the old configuration if the file cannot be loaded and answers with an error. A hotkey file that cannot be read is answered with an error too, after the configuration is applied. So is an application rules file that cannot be read or parsed; the rules last read from it stay. Run `mochic check` to see why.
 
 ## Configuration files (no daemon needed)
 
@@ -131,9 +131,9 @@ Notes on these commands:
 
 Top-level keys of `state`: `version`, `dry_run`, `paused`, `config_path`, `app_config_path`, `manage_classes`, `focused_monitor`, `focused_workspace`, `focused_window`, `foreground_window`, `window_count`, `monitors`, `settings`, `behaviour`, `rules`, `subscribers`, `fullscreen`, `elevated` (an object: `configured`, what the file says, and `running`, whether the daemon runs as administrator). Window handles in `state` are numbers, the `HWND` value; `why` and `doctor` write them as hex strings.
 
-`doctor` text starts with `N windows managed, M taken off screen by Mochi.` (`1 window` when N is 1), then either `Nothing wrong: ...` or one entry per finding (`title  [exe hwnd]` and a detail line). Its JSON has `managed`, `off_screen` and `findings` (each with `kind`, `title`, `exe`, `hwnd`, `detail`; `findings` is empty when nothing is wrong). `kind` is one of `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated`. A stale layout is fixed by `mochic retile`. The JSON also has a top-level `elevated` (boolean, whether the daemon runs as administrator); `not-elevated` means the `elevated` key in `mochi.json` is on but this daemon has normal rights, and names no window.
+`doctor` text starts with `N windows managed, M taken off screen by Mochi.` (`1 window` when N is 1), then either `Nothing wrong: ...` or one entry per finding (`title  [exe hwnd]` and a detail line). Its JSON has `managed`, `off_screen` and `findings` (each with `kind`, `title`, `exe`, `hwnd`, `detail`; `findings` is empty when nothing is wrong). `kind` is one of `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated`, `app-rules`, `scratchpad-no-window`. A stale layout is fixed by `mochic retile`. The JSON also has a top-level `elevated` (boolean, whether the daemon runs as administrator); `not-elevated` means the `elevated` key in `mochi.json` is on but this daemon has normal rights, and names no window.
 
-`why --json` has `hwnd` (hex, for example `0x1a2b`), `title`, `exe`, `class` and `managed`. A managed window adds `monitor` and `workspace`; one that is not managed adds `reason`. `fullscreen_monitor`, `floating`, `scratchpad`, `overridable` and `hotkeys_blocked` are there only when they apply. `reason` is one of `scratchpad`, `paused`, `manage-class`, `rule`, `unknown`, or a trait of the window itself: `not visible`, `cloaked`, `child window`, `tool window`, `no-activate window`, `owned window`, `no title`, `too small`, `shell class`, `shell process`, `elevated, out of reach` (the window runs as administrator and Mochi does not; the `elevated` setting in `mochi.json` lifts this), `always on top`, `click-through overlay`, `no-tiling marker` (the window carries the `NoTiling` property).
+`why --json` has `hwnd` (hex, for example `0x1a2b`), `title`, `exe`, `class` and `managed`. A managed window adds `monitor` and `workspace`; one that is not managed adds `reason`. `fullscreen_monitor`, `floating`, `paused`, `tile` (false), `scratchpad`, `overridable` and `hotkeys_blocked` are there only when they apply. `reason` is one of `scratchpad`, `paused`, `manage-class`, `rule`, `unknown`, or a trait of the window itself: `not visible`, `cloaked`, `child window`, `tool window`, `no-activate window`, `owned window`, `no title`, `too small`, `shell class`, `shell process`, `elevated, out of reach` (the window runs as administrator and Mochi does not; the `elevated` setting in `mochi.json` lifts this), `always on top`, `click-through overlay`, `no-tiling marker` (the window carries the `NoTiling` property).
 
 `hotkeys --json` has `path`, `gate` (`all`, `off` or `game-mode`), `hook` (`installed`, `no-hotkeys`, `dry-run` or `failed`; without a hook `set-hotkeys enable` cannot turn keys on), `bindings` (each `keys`, `command`, optional `mode`) and `errors`.
 
@@ -141,7 +141,7 @@ Top-level keys of `state`: `version`, `dry_run`, `paused`, `config_path`, `app_c
 
 | Syntax | What it does |
 |---|---|
-| `mochic subscribe <name>` | Creates the pipe `\\.\pipe\<name>`, registers it and prints every event as one JSON line until Ctrl-C or until the daemon stops. |
+| `mochic subscribe <name>` | Creates the pipe `\\.\pipe\<name>`, registers it and prints every event as one JSON line until Ctrl-C or until the daemon stops or lets go of the pipe. |
 | `mochic subscribe-pipe <name>` | Registers an existing pipe `\\.\pipe\<name>` for events. |
 | `mochic unsubscribe-pipe <name>` | Stops sending events to that pipe. |
 

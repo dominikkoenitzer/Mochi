@@ -8,8 +8,9 @@
     from a shortcut in the Startup folder is moved aside by
     -DisableStartupItem <name>, which renames <name>.lnk to <name>.lnk.disabled,
     and put back by -EnableStartupItem <name>. A HKCU Run value of the same name
-    is backed up and removed the same way, and restored on the way back. A Run
-    value called Mochi that somebody else wrote is backed up before -Enable
+    is backed up and removed the same way, and restored on the way back. A
+    shortcut or Run value the program has written again since is left as it is.
+    A Run value called Mochi that somebody else wrote is backed up before -Enable
     replaces it and restored by -Disable, and -Disable never removes a value
     that does not run mochic. Nothing else is touched.
 
@@ -170,7 +171,7 @@ function Get-MochiCommand {
     # and because the launcher is hidden nobody ever sees the error: Mochi just
     # never starts at login. Doubling it is how a single quoted string escapes
     # one.
-    $quoted = $MochicPath.Replace("'", "''")
+    $quoted = $MochicPath -replace "(['\u2018-\u201B])", '$1$1'
     $inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden"
     return "powershell.exe -NoProfile -WindowStyle Hidden -Command `"$inner`""
 }
@@ -219,6 +220,10 @@ function Restore-RunValue {
     $backup = Get-BackupValue -Name $Name
     if ($null -eq $backup) { return $false }
     $backupValue = "$script:BackupPrefix$Name"
+
+    # A program that registered itself again since keeps its newer command, and the old one stays backed up.
+    $current = Get-RunValueRaw -Name $Name
+    if (($null -ne $current) -and ($current.Value -ne $backup)) { return $false }
 
     $backups = Open-RegistryKey -Path $script:BackupKey -Write
     try {
@@ -353,7 +358,10 @@ function Enable-OtherAutostart {
     $link = Get-StartupLink -Name $Name
     $linkOff = "$link.disabled"
 
-    if (Test-Path -LiteralPath $linkOff) {
+    if ((Test-Path -LiteralPath $linkOff) -and (Test-Path -LiteralPath $link)) {
+        $found = $true
+        Write-Detail "$link was created again since, leaving it as it is and $linkOff with it"
+    } elseif (Test-Path -LiteralPath $linkOff) {
         $found = $true
         if ($PSCmdlet.ShouldProcess($linkOff, "rename back to $Name.lnk")) {
             Move-Item -LiteralPath $linkOff -Destination $link -Force
@@ -368,8 +376,13 @@ function Enable-OtherAutostart {
     if ($null -ne $backup) {
         $found = $true
         if ($PSCmdlet.ShouldProcess("$script:RunKey\$Name", 'restore from backup')) {
-            [void] (Restore-RunValue -Name $Name)
-            Write-Detail 'Run value restored'
+            if (Restore-RunValue -Name $Name) {
+                Write-Detail 'Run value restored'
+            } else {
+                Write-Detail "$script:RunKey\$Name was written again since, leaving it as it is:"
+                Write-Detail "  $(Get-RunValue -Name $Name)"
+                Write-Detail "the old command stays in $script:BackupKey\$script:BackupPrefix$Name"
+            }
         }
     }
 
@@ -458,7 +471,7 @@ function Enable-MochiWatchdog {
     # it a console: pointing the task straight at it opened a terminal window
     # on the desktop every five minutes, which Mochi then briefly tiled and
     # dropped again. A watchdog nobody can see is the whole point of one.
-    $quoted = $MochicPath.Replace("'", "''")
+    $quoted = $MochicPath -replace "(['\u2018-\u201B])", '$1$1'
     $inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden"
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -WindowStyle Hidden -Command `"$inner`""

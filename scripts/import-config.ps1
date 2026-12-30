@@ -79,7 +79,12 @@ $script:KnownKeys = @(
     'transparency_ignore_rules', 'border_colours', 'animation', 'stackbar',
     'ignore_rules', 'manage_rules', 'floating_applications', 'monitors',
     'work_area_offset', 'unmanaged_window_operation_behaviour',
-    'monitor_index_preferences', 'display_index_preferences'
+    'monitor_index_preferences', 'display_index_preferences', 'window_container_behaviour',
+    'float_override', 'elevated', 'resize_delta', 'minimum_window_width',
+    'minimum_window_height', 'global_work_area_offset', 'tray_and_multi_window_applications',
+    'object_name_change_applications', 'border_overflow_applications', 'layered_whitelist',
+    'layered_applications', 'slow_application_identifiers', 'fullscreen_passthrough',
+    'fullscreen_passthrough_ignore_rules', 'scratchpads'
 )
 
 $script:Changes = 0
@@ -236,8 +241,14 @@ function Convert-Config {
         if ($keys -contains 'app_specific_configuration_path') {
             $asc = $json.app_specific_configuration_path
             Write-Detail "app_specific_configuration_path kept: $asc"
-            $expanded = $asc -replace '\$Env:USERPROFILE', $env:USERPROFILE -replace '/', '\'
-            if (Test-Path -LiteralPath $expanded) {
+            # The spellings the daemon's expand_env reads: $Env:NAME, $NAME and %NAME%.
+            $expanded = [regex]::Replace("$asc", '\$(?i:env:)?([A-Za-z0-9_]+)', {
+                param($match)
+                $value = [Environment]::GetEnvironmentVariable($match.Groups[1].Value)
+                if ($value) { $value } else { $match.Value }
+            })
+            $expanded = [Environment]::ExpandEnvironmentVariables($expanded) -replace '/', '\'
+            if ($expanded -and (Test-Path -LiteralPath $expanded)) {
                 Write-Detail "   the file is there, the applications.json format is read as is"
             } else {
                 Write-Detail "   the file is missing, drop the key or fix the path"

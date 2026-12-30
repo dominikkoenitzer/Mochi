@@ -622,6 +622,22 @@ impl Scratchpad {
                 .launched
                 .is_some_and(|at| at.elapsed() <= SCRATCHPAD_LAUNCH_WINDOW)
     }
+
+    /// What is wrong when `command` ran and its wait ended with no window that matches.
+    fn brought_no_window(&self) -> Option<String> {
+        if let Some(command) = &self.config.command
+            && self.hwnd.is_none()
+            && self.launched.is_some()
+            && !self.is_waiting()
+        {
+            let rule = serde_json::to_string(&self.config.rule).unwrap_or_default();
+            return Some(format!(
+                "the last run of the scratchpad {:?} command {command:?} brought no window that matches {rule}",
+                self.config.name
+            ));
+        }
+        None
+    }
 }
 
 /// One redraw in flight: the windows it minimized.
@@ -633,11 +649,17 @@ struct RedrawBatch {
 }
 
 /// What was focused, so a change can be announced to the subscribers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Focus {
     monitor: usize,
     workspace: usize,
     window: Option<WindowId>,
+    /// The layout and mirroring every workspace shows, by monitor and workspace.
+    arrangements: Vec<(
+        WorkspaceRef,
+        mochi_core::layout::Layout,
+        mochi_core::layout::Flip,
+    )>,
 }
 
 /// A window that was restored and still read minimized.
@@ -766,6 +788,10 @@ pub struct WindowManager {
     /// logged. The visuals are already deliberately sticky across a reload for
     /// the same reason; rules were the one thing that was not.
     added_rules: Vec<(RuleDecision, MatchingRule)>,
+    /// The application rules last read, kept in force while their file cannot be read.
+    app_rules_read: Option<config::AppRules>,
+    /// Why the application rules file named in the configuration is not in use.
+    app_rules_problem: Option<String>,
     /// Workspace rules a `mochic` command added, rebuilt after every reload.
     added_workspace_rules: Vec<AddedRule>,
     /// The foreground window, as far as Mochi knows.
@@ -925,6 +951,8 @@ impl WindowManager {
             redraws: BTreeMap::new(),
             next_redraw: 0,
             added_rules: Vec::new(),
+            app_rules_read: None,
+            app_rules_problem: None,
             added_workspace_rules: Vec::new(),
             foreground: None,
             scratchpads: Vec::new(),
@@ -1009,10 +1037,10 @@ impl WindowManager {
     }
 
     /// Re-reads the hotkey file and hands the bindings to the hook thread.
-    pub fn reload_hotkeys(&mut self) {
-        let Some(mut path) = self.hotkey_path.clone() else {
-            return;
-        };
+    ///
+    /// Gives back the reason when the file is there and no key could be read from it.
+    pub fn reload_hotkeys(&mut self) -> Option<String> {
+        let mut path = self.hotkey_path.clone()?;
         let found = hotkey_file_now(&path, &self.hotkey_candidates);
         if found != path {
             tracing::info!(
@@ -1023,7 +1051,10 @@ impl WindowManager {
             path = found;
             self.hotkey_path = Some(path.clone());
         }
-        let (bindings, errors) = config::load_hotkeys(&path);
+        let (bindings, errors, unreadable) = match config::try_load_hotkeys(&path) {
+            Ok((bindings, errors)) => (bindings, errors, None),
+            Err(message) => (config::way_out(), vec![message.clone()], Some(message)),
+        };
         self.hotkey_rows = rows_of(&bindings);
         self.hotkey_errors = errors;
 
@@ -1058,6 +1089,7 @@ impl WindowManager {
                 hotkeys.set_gate(Gate::All);
             }
         }
+        unreadable
     }
 
     /// Whether the window the user is actually looking at is one Mochi owns.
@@ -1197,14 +1229,16 @@ impl WindowManager {
 
     /// Reads `mochi.json`, applies it to the model and remembers the routing.
     ///
+    /// Answers why the application rules file is not in use; the rest of the configuration still applies.
+    ///
     /// # Errors
     ///
     /// When the file is there and does not parse. The previous configuration
     /// is kept, and the caller has to say so rather than report success for a
     /// file nothing was read from.
-    fn load_config(&mut self) -> Result<()> {
+    fn load_config(&mut self) -> Result<Option<String>> {
         let path = self.session.config_path.clone();
-        let loaded = match config::load(&path) {
+        let mut loaded = match config::load(&path) {
             Ok(loaded) => loaded,
             Err(e) => {
                 // `{e:#}` keeps the cause after the context, which is where
@@ -1214,6 +1248,11 @@ impl WindowManager {
             }
         };
 
+        self.app_rules_read = loaded.keep_last_read(self.app_rules_read.take());
+        self.app_rules_problem = loaded.app_problem_text();
+        if let Some(problem) = &self.app_rules_problem {
+            tracing::warn!("{problem}");
+        }
         loaded.config.apply_to(&mut self.core);
         self.core.rules.extend(loaded.app_rules);
         // After the file and the community list, so a rule the user typed still
@@ -1269,7 +1308,7 @@ impl WindowManager {
             padding = self.core.default_workspace_padding,
             "configuration applied"
         );
-        Ok(())
+        Ok(self.app_rules_problem.clone())
     }
 
     /// The configured workspace rules, resolved against the monitors there
@@ -2464,7 +2503,7 @@ impl WindowManager {
     /// Whether a change set that named no window to focus has stranded the
     /// keyboard on a window the user has navigated away from.
     ///
-    /// Two ways that happens, and the model reports neither as a focus change
+    /// Three ways that happens, and the model reports none as a focus change
     /// because from its point of view there is simply nothing to focus:
     ///
     /// - the focused monitor moved to a workspace with no window on it, so the
@@ -2473,13 +2512,18 @@ impl WindowManager {
     /// - the window holding the keyboard was just taken off screen, which is
     ///   every switch to an empty workspace. Windows then hands the foreground
     ///   to whatever it likes, which can be a window on another monitor.
+    /// - the window holding the keyboard was sent to another screen and the
+    ///   workspace it left has nothing else to focus.
     fn keyboard_was_left_behind(&self, changes: &Changes) -> bool {
         // The window holding the keyboard has just been taken off screen by
         // this very change set. Whatever else is true, it cannot keep it.
-        if self
-            .foreground
-            .is_some_and(|held| changes.hide.iter().any(|id| handle(*id) == held))
-        {
+        if self.foreground.is_some_and(|held| {
+            changes
+                .hide
+                .iter()
+                .chain(&changes.sent_away)
+                .any(|id| handle(*id) == held)
+        }) {
             return true;
         }
         if !changes.focused_monitor_changed {
@@ -4332,8 +4376,12 @@ impl WindowManager {
         match self.core.rules.decide(&rule_info(&info)) {
             RuleDecision::Ignore => self.unmanage(hwnd, "an ignore rule started matching"),
             RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                let before = self.focus();
                 match self.core.float_window(id) {
-                    Ok(changes) => self.apply_changes(changes),
+                    Ok(changes) => {
+                        self.apply_changes(changes);
+                        self.announce(before);
+                    }
                     Err(e) => tracing::debug!(%hwnd, error = %e, "could not float"),
                 }
             }
@@ -4438,7 +4486,8 @@ impl WindowManager {
             tracing::error!("could not enumerate the monitors");
             return;
         };
-        let let_go = self.rebuild_monitors(&monitors);
+        let before = self.focus();
+        let let_go = self.rebuild_monitors(&monitors, Some(before));
         // Before the retile, so the layout pass it triggers hands every border
         // to its window again. A display change can leave a window on exactly
         // the rectangle it already had while the DPI under it changed, and the
@@ -4591,7 +4640,11 @@ impl WindowManager {
     }
 
     /// Answers which screens a fullscreen window let go of by it.
-    fn rebuild_monitors(&mut self, infos: &[MonitorInfo]) -> Vec<usize> {
+    fn rebuild_monitors(
+        &mut self,
+        infos: &[MonitorInfo],
+        announce_from: Option<Focus>,
+    ) -> Vec<usize> {
         // An empty enumeration is not the same as "there are no monitors": a mode
         // switch, a driver restart or a disconnected session can make every handle
         // fail to read, and the platform reports that as Ok(vec![]). Rebuilding on
@@ -4774,6 +4827,10 @@ impl WindowManager {
             self.core.monitors_mut().focus(idx);
         }
 
+        // Before the recheck, which announces what it moves itself.
+        if let Some(before) = announce_from {
+            self.announce(before);
+        }
         // The indices the fullscreen windows were held by belong to the ring
         // that is gone, so each is asked again against the new one.
         let let_go = self.recheck_fullscreen("the displays changed");
@@ -4837,41 +4894,15 @@ impl WindowManager {
     }
 
     /// The same, followed by a `layout-change` notification.
-    /// The layout and mirroring of the focused workspace, or `None` when there
-    /// is no workspace to ask.
-    fn focused_arrangement(
-        &self,
-    ) -> Option<(mochi_core::layout::Layout, mochi_core::layout::Flip)> {
-        let (monitor, workspace) = self.core.focused_indices().ok()?;
-        let target = self.core.workspace(monitor, workspace).ok()?;
-        Some((target.effective_layout(), target.layout_flip))
-    }
-
     fn run_layout_op(
         &mut self,
         op: impl FnOnce(&mut CoreState) -> mochi_core::Result<Changes>,
     ) -> Response {
-        // What the arrangement was before, so a command that asks for the
-        // layout a workspace already has does not tell every subscriber it
-        // changed. The flip is part of it: mirroring a layout keeps its name
-        // and is still a different arrangement, so a bar that redraws on this
-        // notification has to hear about it.
-        let before = self.focused_arrangement();
-        let response = self.run_op(op);
-        if response.is_ok()
-            && let Ok((monitor, workspace)) = self.core.focused_indices()
-            && let Ok(target) = self.core.workspace(monitor, workspace)
-        {
-            let after = (target.effective_layout(), target.layout_flip);
-            if Some(after) != before {
-                self.notify(NotificationEvent::LayoutChange {
-                    monitor,
-                    workspace,
-                    layout: after.0.to_string(),
-                });
-            }
-        }
-        response
+        // `announce` compares the arrangement of every workspace, so a command
+        // that asks for the layout a workspace already has tells nobody. The
+        // flip is part of it: mirroring a layout keeps its name and is still a
+        // different arrangement, so a bar that redraws on this has to hear it.
+        self.run_op(op)
     }
 
     /// Runs a command the user gave, from a bound key or from `mochic`.
@@ -5506,6 +5537,30 @@ impl WindowManager {
             }));
         }
 
+        if let Some(problem) = &self.app_rules_problem {
+            findings.push(serde_json::json!({
+                "kind": "app-rules",
+                "hwnd": "",
+                "title": "",
+                "exe": "",
+                "detail": format!("{problem}: fix the file and run mochic reload-configuration"),
+            }));
+        }
+
+        for problem in self
+            .scratchpads
+            .iter()
+            .filter_map(Scratchpad::brought_no_window)
+        {
+            findings.push(serde_json::json!({
+                "kind": "scratchpad-no-window",
+                "hwnd": "",
+                "title": "",
+                "exe": "",
+                "detail": format!("{problem}: check command and match in mochi.json"),
+            }));
+        }
+
         Response::Doctor {
             doctor: serde_json::json!({
                 "managed": self.core.all_window_ids().count(),
@@ -5558,6 +5613,13 @@ impl WindowManager {
             }
             if self.is_floating(window_id(hwnd)) {
                 object.insert("floating".into(), true.into());
+            }
+            // The names `state` already gives the pause and a workspace with tiling off.
+            if self.core.is_paused {
+                object.insert("paused".into(), true.into());
+            }
+            if !self.is_on_tiled_workspace(window_id(hwnd)) {
+                object.insert("tile".into(), false.into());
             }
             return Response::Why { why };
         }
@@ -5965,8 +6027,12 @@ impl WindowManager {
             match decision {
                 RuleDecision::Ignore => self.unmanage(handle(id), "a rule was added"),
                 RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                    let before = self.focus();
                     match self.core.float_window(id) {
-                        Ok(changes) => self.apply_changes(changes),
+                        Ok(changes) => {
+                            self.apply_changes(changes);
+                            self.announce(before);
+                        }
                         Err(e) => tracing::debug!(%id, error = %e, "could not float"),
                     }
                 }
@@ -6085,10 +6151,18 @@ impl WindowManager {
                         .eq_ignore_ascii_case(config.name.trim())
                 })
                 .map(|index| previous.remove(index));
+            // A run whose wait is over says nothing about a command or match that changed since.
+            let launched = kept
+                .as_ref()
+                .filter(|pad| {
+                    pad.is_waiting()
+                        || (pad.config.command == config.command && pad.config.rule == config.rule)
+                })
+                .and_then(|pad| pad.launched);
             self.scratchpads.push(Scratchpad {
                 config,
                 hwnd: kept.as_ref().and_then(|pad| pad.hwnd),
-                launched: kept.and_then(|pad| pad.launched),
+                launched,
             });
         }
         for gone in previous {
@@ -6468,12 +6542,16 @@ impl WindowManager {
                 pad.config.name
             ));
         };
+        let brought_none = pad.brought_no_window();
         tracing::info!(name = %pad.config.name, line, "starting the scratchpad command");
         if !self.launch_scratchpad(&line) {
             return Response::error("the scratchpad command could not be started");
         }
         self.scratchpads[index].launched = Some(std::time::Instant::now());
-        Response::Ok
+        match brought_none {
+            Some(problem) => Response::error(format!("{problem}, it was started again")),
+            None => Response::Ok,
+        }
     }
 
     /// `scratchpad-claim`: the focused window becomes the scratchpad's.
@@ -6674,19 +6752,33 @@ impl WindowManager {
     /// When the configuration file did not parse. Nothing was read from it, so
     /// no `reload` is announced either: a subscriber that redraws on one would
     /// be redrawing for settings that never changed.
+    ///
+    /// When the rules file cannot be read or parsed, or the hotkey file gives no key, once the configuration is applied.
     pub fn reload_config(&mut self) -> Result<()> {
         let path = self.session.config_path().to_path_buf();
+        let before = self.focus();
         let loaded = self.load_config();
-        self.reload_hotkeys();
-        loaded?;
+        let unreadable = self.reload_hotkeys();
+        let rules_problem = loaded?;
         self.notify(NotificationEvent::Reload {
             path: path.display().to_string(),
         });
+        // Before the recheck, which announces what it moves itself.
+        self.announce(before);
         // Before the retile: a reload that turned passthrough off, or added an
         // ignore rule for the window, hands its monitor back in the same pass.
         self.recheck_fullscreen("the configuration changed");
         self.retile();
-        Ok(())
+        let problems: Vec<String> = rules_problem
+            .map(|problem| format!("{problem}. The rest of the configuration was applied."))
+            .into_iter()
+            .chain(unreadable)
+            .collect();
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(problems.join(" ")))
+        }
     }
 
     /// Uncloaks and restores everything Mochi took off screen.
@@ -6713,7 +6805,7 @@ impl WindowManager {
                         "monitor"
                     );
                 }
-                self.rebuild_monitors(&monitors);
+                self.rebuild_monitors(&monitors, None);
             }
             Err(e) => tracing::error!(error = %e, "could not enumerate monitors"),
         }
@@ -6725,10 +6817,26 @@ impl WindowManager {
 
     fn focus(&self) -> Focus {
         let (monitor, workspace) = self.core.focused_indices().unwrap_or((0, 0));
+        let arrangements = self
+            .core
+            .monitors()
+            .iter()
+            .enumerate()
+            .flat_map(|(m, display)| {
+                display.workspaces().iter().enumerate().map(move |(w, ws)| {
+                    (
+                        WorkspaceRef::new(m, w),
+                        ws.effective_layout(),
+                        ws.layout_flip,
+                    )
+                })
+            })
+            .collect();
         Focus {
             monitor,
             workspace,
             window: self.core.focused_window_id(),
+            arrangements,
         }
     }
 
@@ -6753,6 +6861,16 @@ impl WindowManager {
                 .and_then(|id| self.core.window(id))
                 .map(|w| WindowRef::new(w.id.get() as i64, w.title.clone(), w.exe.clone()));
             self.notify(NotificationEvent::FocusChange { window });
+        }
+        for (at, layout, flip) in &after.arrangements {
+            let was = before.arrangements.iter().find(|(place, ..)| place == at);
+            if was.is_some_and(|(_, l, f)| (l, f) != (layout, flip)) {
+                self.notify(NotificationEvent::LayoutChange {
+                    monitor: at.monitor,
+                    workspace: at.workspace,
+                    layout: layout.to_string(),
+                });
+            }
         }
     }
 
@@ -7084,6 +7202,8 @@ mod tests {
         asks: Mutex<Vec<Hwnd>>,
         /// The frozen windows something waited for.
         waited: Mutex<Vec<Hwnd>>,
+        /// Every window asked to close.
+        closes: Mutex<Vec<Hwnd>>,
     }
 
     impl FakePlatform {
@@ -7123,6 +7243,7 @@ mod tests {
                 silent: crate::platform::Silent::new(),
                 asks: Mutex::new(Vec::new()),
                 waited: Mutex::new(Vec::new()),
+                closes: Mutex::new(Vec::new()),
             }
         }
 
@@ -7465,7 +7586,8 @@ mod tests {
             self.desktop_focus.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn close(&self, _hwnd: Hwnd) -> Result<()> {
+        fn close(&self, hwnd: Hwnd) -> Result<()> {
+            self.closes.lock().unwrap().push(hwnd);
             Ok(())
         }
         fn set_transparency(&self, hwnd: Hwnd, alpha: Option<u8>) -> Result<()> {
@@ -9009,6 +9131,43 @@ alt + j : focus down
     }
 
     #[test]
+    fn sending_the_only_window_to_another_screen_leaves_the_keyboard_behind() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![window(1, "Editor")],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(1),
+        );
+        platform.focused.lock().unwrap().clear();
+        assert_eq!(wm.foreground, Some(Hwnd(1)), "it starts on the window");
+
+        assert_eq!(
+            wm.handle_command(Command::SendToMonitor { index: 1 }).0,
+            Response::Ok
+        );
+
+        assert_eq!(wm.state().locate_window(WindowId(1)), Some((1, 0)));
+        assert_eq!(wm.state().focused_monitor_idx(), 0, "send stays");
+        assert_eq!(
+            platform.desktop_focus.load(Ordering::SeqCst),
+            1,
+            "the keyboard went along with the window that was sent away"
+        );
+        assert_eq!(wm.foreground, None);
+    }
+
+    #[test]
+    fn sending_a_window_another_one_holds_the_keyboard_from_takes_nothing() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![window(1, "Editor"), window(2, "Browser")],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(2),
+        );
+        wm.handle_command(Command::SendToMonitor { index: 1 });
+        assert_eq!(wm.foreground, Some(Hwnd(1)), "the one left gets the keys");
+        assert_eq!(platform.desktop_focus.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn switching_to_an_empty_workspace_does_not_leave_the_keyboard_on_a_cloaked_window() {
         // The common half of the same defect, on one screen: every window of
         // the workspace goes off screen, including the one holding the
@@ -9950,6 +10109,93 @@ alt + j : focus down
     }
 
     #[test]
+    fn every_command_aimed_at_the_focus_is_refused_for_an_unmanaged_window() {
+        use mochi_client::{Axis, CycleDirection, Direction, Sizing};
+        let (mut wm, platform) = manager(vec![window(1, "Draft"), window(2, "Notes")]);
+        wm.handle_command(Command::UnmanagedWindowOperationBehaviour {
+            behaviour: mochi_client::OperationBehaviour::NoOp,
+        });
+
+        // A dialog Mochi does not manage is in front of the managed windows.
+        let mut stray = window(9, "Save changes?");
+        stray.ex_style = crate::platform::types::ex_style::WS_EX_TOOLWINDOW;
+        platform.windows.lock().unwrap().push(stray);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(9));
+        assert!(!wm.foreground_is_managed());
+
+        platform.clear_history();
+        platform.shows.lock().unwrap().clear();
+        let named = |name: &str| name.to_owned();
+        for command in [
+            Command::Close,
+            Command::Minimize,
+            Command::Focus {
+                direction: Direction::Left,
+            },
+            Command::CycleFocus {
+                direction: CycleDirection::Next,
+            },
+            Command::Move {
+                direction: Direction::Left,
+            },
+            Command::CycleMove {
+                direction: CycleDirection::Next,
+            },
+            Command::ResizeAxis {
+                axis: Axis::Horizontal,
+                sizing: Sizing::Increase,
+            },
+            Command::ResizeEdge {
+                direction: Direction::Right,
+                sizing: Sizing::Increase,
+            },
+            Command::Promote,
+            Command::PromoteFocus,
+            Command::ToggleFloat,
+            Command::ToggleMaximize,
+            Command::ToggleMonocle,
+            Command::Unmanage,
+            Command::Stack {
+                direction: Direction::Left,
+            },
+            Command::Unstack,
+            Command::StackAll,
+            Command::UnstackAll,
+            Command::CycleStack {
+                direction: CycleDirection::Next,
+            },
+            Command::FocusStackWindow { index: 0 },
+            Command::MoveToWorkspace { index: 1 },
+            Command::SendToWorkspace { index: 1 },
+            Command::MoveToNamedWorkspace { name: named("2") },
+            Command::SendToNamedWorkspace { name: named("2") },
+            Command::MoveToMonitor { index: 0 },
+            Command::SendToMonitor { index: 0 },
+        ] {
+            let name = command.name();
+            let (response, _) = wm.handle_command(command);
+            assert_eq!(
+                response.error_message(),
+                Some("the focused window is not managed"),
+                "{name} ran under no-op while a window Mochi does not manage was in front"
+            );
+        }
+        assert!(
+            platform.closes.lock().unwrap().is_empty(),
+            "a window the user did not point at was asked to close"
+        );
+        assert!(
+            platform.shows.lock().unwrap().is_empty(),
+            "a window was minimized, maximized or hidden although every command was refused"
+        );
+        assert!(
+            platform.history.lock().unwrap().is_empty(),
+            "a window was moved"
+        );
+        assert_eq!(wm.state().all_window_ids().count(), 2);
+    }
+
+    #[test]
     fn the_three_other_behaviours_reach_the_model() {
         let (mut wm, _) = manager(vec![window(1, "Editor")]);
 
@@ -10333,6 +10579,43 @@ alt + j : focus down
         let why = ask(&mut wm, 1);
         assert_eq!(why["managed"], true);
         assert!(why.get("floating").is_none(), "{why}");
+    }
+
+    #[test]
+    fn why_says_when_the_window_is_not_being_tiled_after_all() {
+        let (mut wm, _) = manager(vec![window(1, "One")]);
+        wm.foreground = Some(Hwnd(1));
+        let ask = |wm: &mut WindowManager| {
+            let (Response::Why { why }, _) = wm.handle_command(Command::Why) else {
+                panic!("why did not answer with an explanation");
+            };
+            why
+        };
+        let why = ask(&mut wm);
+        assert!(
+            why.get("tile").is_none() && why.get("paused").is_none(),
+            "{why}"
+        );
+
+        wm.handle_command(Command::ToggleTiling);
+        let why = ask(&mut wm);
+        assert_eq!(why["managed"], true);
+        assert_eq!(why["tile"], false, "{why}");
+        assert!(why.get("paused").is_none(), "{why}");
+
+        wm.handle_command(Command::ToggleTiling);
+        wm.handle_command(Command::TogglePause);
+        let why = ask(&mut wm);
+        assert_eq!(why["managed"], true);
+        assert_eq!(why["paused"], true, "{why}");
+        assert!(why.get("tile").is_none(), "{why}");
+
+        wm.handle_command(Command::TogglePause);
+        let why = ask(&mut wm);
+        assert!(
+            why.get("tile").is_none() && why.get("paused").is_none(),
+            "{why}"
+        );
     }
 
     #[test]
@@ -11556,6 +11839,44 @@ alt + j : focus down
     }
 
     #[test]
+    fn an_unplugged_focused_screen_announces_where_the_focus_went() {
+        let (mut wm, platform) = manager_on(
+            vec![window(1, "One"), window(2, "Two")],
+            vec![main_screen(), portrait_screen()],
+        );
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        assert_eq!(wm.state().focused_window_id(), None);
+        wm.sent.lock().unwrap().clear();
+
+        platform.set_monitors(vec![main_screen()]);
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+
+        let focused = wm
+            .state()
+            .focused_window_id()
+            .expect("a window has the focus");
+        let sent = wm.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|e| matches!(
+                e,
+                NotificationEvent::WorkspaceChange {
+                    monitor: 0,
+                    workspace: 0,
+                    ..
+                }
+            )),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|e| matches!(
+                e,
+                NotificationEvent::FocusChange { window: Some(w) } if w.hwnd == focused.get() as i64
+            )),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
     fn a_rule_for_a_panel_that_was_asleep_at_startup_routes_once_it_wakes() {
         // The portrait panel is asleep when the configuration is read, so its
         // entry configures nothing and its rule has nowhere to send a window.
@@ -11659,6 +11980,97 @@ alt + j : focus down
             1,
             "a layout that did not change was announced to every subscriber"
         );
+    }
+
+    #[test]
+    fn a_window_that_brings_a_layout_rule_into_play_announces_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "One")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+
+        platform.windows.lock().unwrap().push(window(2, "Two"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        assert_eq!(wm.layout_changes(), ["Columns"], "the state says Columns");
+
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(2));
+        assert_eq!(wm.layout_changes(), ["Columns", "BSP"], "and BSP again");
+    }
+
+    #[test]
+    fn a_float_rule_for_a_tiled_window_announces_the_layout() {
+        let (mut wm, _) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+
+        wm.handle_command(Command::FloatRule {
+            identifier: mochi_client::RuleIdentifier::Title,
+            id: "Two".into(),
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(wm.is_floating(WindowId(2)));
+        assert_eq!(wm.layout_changes(), ["BSP"], "one tile left, so BSP again");
+    }
+
+    #[test]
+    fn a_title_a_float_rule_starts_to_match_announces_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+        wm.handle_command(Command::FloatRule {
+            identifier: mochi_client::RuleIdentifier::Title,
+            id: "Later".into(),
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(wm.layout_changes().is_empty());
+
+        for w in platform.windows.lock().unwrap().iter_mut() {
+            if w.hwnd == Hwnd(2) {
+                w.title = "Later".into();
+            }
+        }
+        wm.on_window_event(WindowEventKind::NameChange, Hwnd(2));
+        assert!(wm.is_floating(WindowId(2)));
+        assert_eq!(wm.layout_changes(), ["BSP"], "one tile left, so BSP again");
+    }
+
+    #[test]
+    fn a_reload_that_changes_the_layout_announces_it() {
+        let dir = std::env::temp_dir().join(format!("mochi-layout-reload-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("mochi.json");
+        std::fs::write(&config, "{}").expect("write");
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "One")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = crate::state::State::new(config.clone(), true);
+        let mut wm = WindowManager::new(platform, tx, rx, session).expect("a manager");
+
+        std::fs::write(
+            &config,
+            r#"{ "monitors": [ { "workspaces": [ { "layout": "Rows" } ] } ] }"#,
+        )
+        .expect("rewrite");
+        wm.reload_config().expect("the file parses");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            wm.state().workspace(0, 0).unwrap().effective_layout(),
+            mochi_core::layout::Layout::Rows
+        );
+        assert_eq!(wm.layout_changes(), ["Rows"]);
     }
 
     #[test]
@@ -12381,6 +12793,37 @@ alt + j : focus down
     }
 
     #[test]
+    fn a_reload_of_a_hotkey_file_mochi_cannot_read_is_not_an_ok() {
+        let (mut wm, _) = manager(vec![window(1, "One")]);
+        let keys = std::env::temp_dir().join("mochi-wm-utf16-hotkeys");
+        // What Notepad saves as "Unicode": UTF-16 LE with a byte order mark.
+        let text = "alt + h : focus left\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(&keys, utf16).unwrap();
+        wm.hotkey_path = Some(keys.clone());
+
+        for _ in 0..2 {
+            let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+            let message = response.error_message().unwrap_or_default().to_owned();
+            assert!(
+                message.ends_with("binds no keys from it: save it as UTF-8."),
+                "mochic reload-configuration reported success for a hotkey file no key \
+                 could be read from: {message:?}"
+            );
+            assert_eq!(wm.hotkey_document()["errors"][0], message.as_str());
+        }
+
+        // A file with one bad line is still used, so the reload stays an Ok.
+        std::fs::write(&keys, "alt + h : focus left\nalt + nosuchkey : retile\n").unwrap();
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.is_ok(), "{:?}", response.error_message());
+        let _ = std::fs::remove_file(&keys);
+    }
+
+    #[test]
     fn a_refused_reload_says_where_the_file_is_broken() {
         let (mut wm, _) = manager(vec![window(1, "One")]);
         let broken = std::env::temp_dir().join("mochi-wm-open-string-config.json");
@@ -12395,6 +12838,165 @@ alt + j : focus down
             "{message}"
         );
         assert!(message.ends_with(" at line 2 column 27"), "{message}");
+    }
+
+    /// A manager on a `mochi.json` whose `apps.json` beside it ignores `madeup.exe`.
+    fn manager_with_rule_file(name: &str) -> (WindowManager, Arc<FakePlatform>, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mochi-wm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps = dir.join("apps.json");
+        std::fs::write(&apps, RULE_FILE).unwrap();
+        let config = dir.join("mochi.json");
+        write_config_naming(&config, &apps, 10);
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "Editor")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = State::new(config.clone(), true);
+        let wm = WindowManager::new(Arc::clone(&platform) as Arc<dyn Platform>, tx, rx, session)
+            .unwrap();
+        (wm, platform, config, apps)
+    }
+
+    const RULE_FILE: &str =
+        r#"{ "Made Up": { "ignore": [{ "kind": "Exe", "id": "madeup.exe" }] } }"#;
+
+    fn write_config_naming(config: &Path, apps: &Path, padding: i32) {
+        let apps = apps.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            config,
+            format!(
+                r#"{{ "app_specific_configuration_path": "{apps}", "default_workspace_padding": {padding} }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Whether a `madeup.exe` window that opens now is tiled.
+    fn madeup_is_tiled(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize) -> bool {
+        let mut made_up = window(hwnd, "Made Up");
+        made_up.exe = "madeup.exe".into();
+        platform.windows.lock().unwrap().push(made_up);
+        wm.on_window_event(WindowEventKind::Created, Hwnd(hwnd));
+        wm.state().is_managed(window_id(Hwnd(hwnd)))
+    }
+
+    fn app_rule_findings(wm: &WindowManager) -> Vec<String> {
+        let Response::Doctor { doctor } = wm.diagnose() else {
+            panic!("doctor answered with the wrong kind of response");
+        };
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "app-rules")
+            .map(|f| {
+                assert_eq!(f["hwnd"], "", "{f}");
+                f["detail"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reload_that_cannot_read_the_rule_file_keeps_its_rules_and_is_not_an_ok() {
+        let (mut wm, platform, config, apps) = manager_with_rule_file("rule-file-reload");
+        let shown = apps.display().to_string();
+        assert_eq!(wm.state().rules.ignore_rules.len(), 1);
+        assert!(app_rule_findings(&wm).is_empty());
+
+        let half_written = &RULE_FILE[..RULE_FILE.len() / 2];
+        let breakages: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| std::fs::remove_file(&apps).unwrap()),
+            ("half written", &|| {
+                std::fs::write(&apps, half_written).unwrap()
+            }),
+            ("unreadable", &|| {
+                std::fs::remove_file(&apps).unwrap();
+                std::fs::create_dir(&apps).unwrap();
+            }),
+        ];
+        let mut hwnd = 10;
+        for (padding, (what, break_it)) in (20..).zip(breakages) {
+            let _ = std::fs::remove_dir(&apps);
+            std::fs::write(&apps, RULE_FILE).unwrap();
+            break_it();
+            write_config_naming(&config, &apps, padding);
+
+            for _ in 0..2 {
+                let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+                let message = response.error_message().unwrap_or_default().to_owned();
+                assert!(message.contains(&shown), "{what}: answered {message:?}");
+                assert!(
+                    message.ends_with(
+                        "the rules last read from it stay in force. The rest of the configuration was applied."
+                    ),
+                    "{what}: {message}"
+                );
+                assert_eq!(wm.state().default_workspace_padding, padding, "{what}");
+                assert_eq!(
+                    wm.state().rules.ignore_rules.len(),
+                    1,
+                    "{what}: the rules went"
+                );
+                hwnd += 1;
+                assert!(!madeup_is_tiled(&mut wm, &platform, hwnd), "{what}");
+                let findings = app_rule_findings(&wm);
+                assert_eq!(findings.len(), 1, "{what}: {findings:?}");
+                assert!(findings[0].contains(&shown), "{what}: {findings:?}");
+            }
+        }
+
+        // Mended, the reload is an Ok again.
+        let _ = std::fs::remove_dir(&apps);
+        std::fs::write(&apps, RULE_FILE).unwrap();
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.is_ok(), "{:?}", response.error_message());
+        assert!(app_rule_findings(&wm).is_empty());
+
+        // Another file that cannot be read brings none of the old rules along.
+        let other = apps.with_file_name("other.json");
+        write_config_naming(&config, &other, 30);
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        let message = response.error_message().unwrap_or_default().to_owned();
+        assert!(message.contains(&other.display().to_string()), "{message}");
+        assert!(
+            message.contains("none of its rules are in force"),
+            "{message}"
+        );
+        assert!(wm.state().rules.ignore_rules.is_empty());
+        hwnd += 1;
+        assert!(madeup_is_tiled(&mut wm, &platform, hwnd));
+
+        // Named again and still unreadable, the first file's old rules stay gone.
+        std::fs::remove_file(&apps).unwrap();
+        write_config_naming(&config, &apps, 30);
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.error_message().is_some());
+        assert!(wm.state().rules.ignore_rules.is_empty());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn a_start_on_a_rule_file_that_is_not_there_runs_and_the_doctor_says_so() {
+        let dir =
+            std::env::temp_dir().join(format!("mochi-wm-rule-file-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("mochi.json");
+        let mistyped = dir.join("aplications.json");
+        write_config_naming(&config, &mistyped, 10);
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "Editor")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wm = WindowManager::new(platform, tx, rx, State::new(config.clone(), true))
+            .expect("the daemon starts without its rule file");
+        assert_eq!(wm.state().default_workspace_padding, 10);
+        let findings = app_rule_findings(&wm);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].contains(&mistyped.display().to_string()),
+            "{findings:?}"
+        );
+        assert!(findings[0].contains("could not be read"), "{findings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn recorded(path: &Path) -> Vec<(isize, Option<HidingBehaviour>, String)> {
@@ -12871,6 +13473,105 @@ alt + j : focus down
         assert_eq!(toggle(&mut wm), Response::Ok);
         assert!(wm.scratchpads[0].launched.is_some());
         assert_eq!(wm.launched.lock().unwrap().len(), 3);
+    }
+
+    /// A launch time the scratchpad's wait is over for.
+    fn past_the_wait() -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(SCRATCHPAD_LAUNCH_WINDOW + std::time::Duration::from_secs(1))
+            .expect("the clock goes back that far")
+    }
+
+    fn scratchpad_findings(wm: &WindowManager) -> Vec<String> {
+        let Response::Doctor { doctor } = wm.diagnose() else {
+            panic!("doctor answered with the wrong kind of response");
+        };
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "scratchpad-no-window")
+            .map(|f| f["detail"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_scratchpad_command_that_brought_no_window_is_an_error_and_is_started_again() {
+        let (mut wm, platform) = scratch_manager(vec![process_window(1, "Editor", 10)]);
+        let other = mochi_core::config::ScratchpadConfig {
+            name: "notes".into(),
+            rule: titled("notes"),
+            command: Some("notepad.exe".into()),
+            ..scratch_pad()
+        };
+        wm.set_scratchpads(vec![scratch_pad(), other]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(toggle(&mut wm), Response::Ok, "while it starts");
+        assert!(scratchpad_findings(&wm).is_empty());
+
+        for runs in 2..4 {
+            wm.scratchpads[0].launched = Some(past_the_wait());
+            let findings = scratchpad_findings(&wm);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert!(findings[0].contains(SCRATCH_COMMAND), "{findings:?}");
+
+            let message = toggle(&mut wm)
+                .error_message()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                message.contains("brought no window that matches"),
+                "{message:?}"
+            );
+            assert!(
+                message.contains(&format!("{SCRATCH_COMMAND:?}")),
+                "{message}"
+            );
+            assert!(message.contains(r#""id":"scratch""#), "{message}");
+            assert_eq!(wm.launched.lock().unwrap().len(), runs, "not tried again");
+
+            // The new run has its own wait, with no second copy.
+            assert_eq!(toggle(&mut wm), Response::Ok);
+            assert_eq!(wm.launched.lock().unwrap().len(), runs);
+            assert!(scratchpad_findings(&wm).is_empty());
+        }
+
+        // A window that matches after all is taken by the next press, without an error.
+        wm.scratchpads[0].launched = Some(past_the_wait());
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .push(process_window(5, "scratch", 50));
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.scratchpads[0].hwnd, Some(Hwnd(5)));
+        assert_eq!(wm.launched.lock().unwrap().len(), 3);
+        assert!(scratchpad_findings(&wm).is_empty());
+    }
+
+    #[test]
+    fn a_scratchpad_command_mended_in_the_file_is_not_blamed_for_the_last_run() {
+        let (mut wm, _platform) = scratch_manager(vec![process_window(1, "Editor", 10)]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        wm.scratchpads[0].launched = Some(past_the_wait());
+
+        // The same entry read again keeps what is wrong with it.
+        wm.set_scratchpads(vec![scratch_pad()]);
+        assert_eq!(scratchpad_findings(&wm).len(), 1);
+
+        let mended = mochi_core::config::ScratchpadConfig {
+            command: Some("wt.exe --title scratch".into()),
+            ..scratch_pad()
+        };
+        wm.set_scratchpads(vec![mended]);
+        assert!(scratchpad_findings(&wm).is_empty());
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.launched.lock().unwrap().len(), 2);
+
+        // While the mended command starts, a reload does not start another copy.
+        wm.set_scratchpads(vec![scratch_pad()]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.launched.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -15594,6 +16295,37 @@ alt + j : focus down
         assert!(recovered.unfinished.is_empty());
         assert_eq!(*platform.shows.lock().unwrap(), []);
         assert!(!path.exists(), "the record still names them");
+    }
+
+    #[test]
+    fn a_hidden_store_app_comes_back_when_its_process_reads_as_the_host() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Minimize,
+            HidingBehaviour::Hide,
+        ] {
+            let path = record_path("store-app-frame");
+            let (mut wm, platform) = manager(vec![WindowInfo {
+                pid: 77,
+                class: FRAME_WINDOW_CLASS.into(),
+                ..window(1, "Settings")
+            }]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            wm.hide_window(Hwnd(1));
+            assert_eq!(recorded(&path).len(), 1, "{behaviour:?}: not recorded");
+
+            // Mochi was killed, and the frame answers with its host by now.
+            change(&platform, 1, |w| w.pid = 10);
+            let recovered = crate::recover::recover(platform.as_ref(), &path);
+            assert_eq!(
+                recovered.back,
+                [Hwnd(1)],
+                "{behaviour:?}: struck from the record and still off screen"
+            );
+            assert!(recovered.unfinished.is_empty(), "{behaviour:?}");
+            assert_eq!(recorded(&path), [], "{behaviour:?}");
+        }
     }
 
     #[test]

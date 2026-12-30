@@ -2,27 +2,34 @@
 
 [![CI](https://github.com/dominikkoenitzer/Mochi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dominikkoenitzer/Mochi/actions/workflows/ci.yml)
 
-A tiling window manager for Windows, written in Rust: it arranges every open
-window into tiles that you focus, move and resize from the keyboard.
+Mochi is a tiling window manager for Windows: it arranges your open windows
+side by side, and you focus, move and resize them from the keyboard.
 
 <img src="site/img/hero.webp" width="720" alt="Four windows tiled side by side by Mochi, the focused one with a pink border">
 
-## Download
+Mochi itself never goes online and needs no admin rights.
 
-[Download Mochi](https://portfolio-izanagi.vercel.app/projects/mochi),
-then double-click it.
+## Start
 
-Know the way out before you click Install. The moment Mochi starts, every window
-on screen is rearranged into tiles. `Pause` turns tiling off and on again, or
-`alt + f12` on a keyboard without a Pause key. Windows on other workspaces stay
-hidden while tiling is off. `alt + shift + e` stops Mochi and brings every
-window back on screen, at the size and place of its last tile. These keys do
-not reach a window that runs as administrator, so click another window first.
-To start it again, open Mochi from the Start menu or run `mochic start`.
+1. Know the way out first. `Pause` turns tiling off and on again, or
+   `alt + f12` on a keyboard without a Pause key; windows on other workspaces
+   stay hidden while tiling is off. `alt + shift + e` stops Mochi and brings
+   every window back on screen, a tiled one at the size and place of its last
+   tile, not where it was before Mochi. These keys do not reach a window that
+   runs as administrator, so click another window first.
+2. [Download Mochi](https://portfolio-izanagi.vercel.app/projects/mochi),
+   double-click it and click Install. Windows may say "Windows protected your
+   PC"; click More info, then Run anyway. Mochi starts at once and rearranges
+   the windows on screen into tiles.
+3. Press `alt + h` and `alt + l` to focus the window to the left or right, and
+   the same with `shift` to move it. `alt + 2` switches to an empty workspace,
+   `alt + 1` back.
 
-Windows may say "Windows protected your PC"; click More info, then Run anyway.
-No admin rights are needed. Setup installs Mochi for your user and starts it,
-now and at every login. The PowerShell line and the zip are under
+Mochi also starts at every login. After you stopped it, open it from the Start
+menu or run `mochic start`. To remove it, open Settings, Apps, Installed apps
+and uninstall Mochi; your settings and hotkeys stay.
+
+You need 64-bit Windows 10 or 11. The PowerShell line and the zip are under
 [Other ways to install](docs/install.md).
 
 To update, download and open `Mochi-Setup.exe` again. It stops the running
@@ -96,9 +103,9 @@ Nothing leaves the computer: the server makes no network connection and needs
 no account. No tool can stop Mochi, close a window or write
 a file. Every tool and what it answers is in [docs/mcp.md](docs/mcp.md).
 
-Without MCP, call `mochic` itself: every command that reports something takes
-`--json` and prints one JSON document, on success and on failure, as
-[docs/json-output.md](docs/json-output.md) describes.
+Without MCP, call `mochic` itself: `state`, `query`, `check`, `schema`,
+`doctor`, `why` and `hotkeys` take `--json` and print one JSON document, on
+success and on failure, as [docs/json-output.md](docs/json-output.md) describes.
 
 ## Running it from a terminal
 

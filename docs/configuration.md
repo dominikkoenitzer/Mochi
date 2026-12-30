@@ -61,7 +61,7 @@ anything, and it names the line and the column. Run it after every edit.
 |---|---|
 | daemon | The `mochi.exe` process that does the tiling. `mochic` only talks to it. |
 | container | One slot in the layout. It holds one window, or several as a stack. Padding and resizing are about containers, not windows. |
-| workspace | One set of containers on one monitor. Switching workspace takes every window of the old one off screen. Nine per monitor. |
+| workspace | One set of containers on one monitor. Switching workspace takes every window of the old one off screen. Nine per monitor are made on demand, and a longer `workspaces` list in the file gives a monitor more. |
 | stack | Several windows sharing one container, one visible at a time, cycled with a key. |
 | BSP | Binary space partitioning, the default layout: each new window splits the space of the one it lands next to, so windows halve as you add them. The first cut divides the longer side, so on a screen taller than it is wide the first two windows are stacked rather than put side by side. |
 | the ring | The containers of a workspace in creation order. `cycle-focus` steps along it by position, which is what a layout with no obvious left and right needs. |
@@ -389,7 +389,8 @@ What a toggle does:
 - Nothing held yet: the first open window that matches is taken out of the
   layout and shown. With none open, `command` is started and the first window
   that matches in the next ten seconds is taken. Pressing the key again while it
-  starts does not start a second copy.
+  starts does not start a second copy. When no window that matches came, the
+  next press starts it again and answers with an error naming `command` and `match`.
 - Off screen: shown on the monitor you are looking at.
 - On screen, on this monitor: taken off screen, and the keyboard goes back to
   the focused window of the layout.
@@ -525,7 +526,16 @@ The file also takes `EaseInQuart`, `EaseOutQuart`, `EaseInOutQuart`,
 The file is watched, so saving it applies at once. `mochic
 reload-configuration` re-reads it on demand, and the hotkey file with it.
 A key the file names replaces whatever a `mochic` command set in the meantime;
-a key it leaves out keeps the command's value. Rules added with `float-rule`,
+a key it leaves out keeps the command's value. A key taken out of the file
+keeps the value in force, even one the file set, until the value is written out
+or Mochi restarts. Every rule array, the `app_specific_configuration_path` file
+and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad
+taken out does go away. `layout_rules` is not such an array: it stays, and `{}`
+empties it. `monitor_index_preferences`, `display_index_preferences` and a
+single colour inside `border_colours` go when they are taken out.
+A rules file that cannot be read or parsed keeps the rules last read from it,
+and the reload answers with an error naming the file.
+Rules added with `float-rule`,
 `ignore-rule`, `manage-rule` and `workspace-rule` survive the reload and stay
 until the daemon stops.
 

@@ -132,7 +132,7 @@
       "label": "Scripting",
       "title": "Every answer as JSON",
       "body": [
-        "<code>mochic</code> drives Mochi from a terminal or a script, and every command that reports something takes <code>--json</code>. <code>mochic why</code> says why a window is or is not tiled.",
+        "<code>mochic</code> drives Mochi from a terminal or a script, and <code>state</code>, <code>query</code>, <code>check</code>, <code>schema</code>, <code>doctor</code>, <code>why</code> and <code>hotkeys</code> take <code>--json</code>. <code>mochic why</code> says why a window is or is not tiled.",
         "The hotkey file is plain text and is reloaded the moment you save it."
       ],
       "main": {

@@ -259,7 +259,7 @@ the file is usable, 1 when it is not.
 | `usable` | boolean | True when the daemon could start with this file. Warnings do not make a file unusable. |
 | `headline` | string or null | One sentence saying what to fix first. Null when the file is usable. `the configuration could not be read` when the file could not be read. |
 | `errors` | array of strings | What makes the file unusable. An entry may span several lines. When the file could not be read, its reason is the only entry. |
-| `warnings` | array of strings | What the daemon would carry on past, the hotkey file findings included. |
+| `warnings` | array of strings | What the daemon would carry on past, the hotkey file findings included. When a running Mochi reads another configuration or hotkey file, the first entries say which. |
 | `notes` | array of strings | Plain facts about what was read, one line each. |
 
 When there is no configuration path at all, `check --json` prints an error
@@ -297,7 +297,7 @@ Each finding:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked` or `not-elevated`. |
+| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated`, `app-rules` or `scratchpad-no-window`. |
 | `hwnd` | string | The window handle. |
 | `title` | string | The window title. |
 | `exe` | string | The executable name. |
@@ -311,6 +311,10 @@ daemon was running. It names no window, so `hwnd`, `title` and `exe` are empty
 strings, and `detail` says that windows running as administrator stay out of
 reach until the daemon is stopped and started again with `mochic start` and the
 prompt is accepted.
+`app-rules` names no window either: the file `app_specific_configuration_path`
+names could not be read or parsed, and `detail` says why.
+`scratchpad-no-window` names no window: a scratchpad's `command` ran and no
+window that matches came within ten seconds.
 
 ### why
 
@@ -327,6 +331,8 @@ Fields marked "sometimes" are only there when they apply.
 | `workspace` | number, sometimes | The workspace it is on, when managed. |
 | `fullscreen_monitor` | number, sometimes | The monitor it holds fullscreen, when it does. |
 | `floating` | boolean, sometimes | Only there when true: it is managed and floats instead of being tiled. |
+| `paused` | boolean, sometimes | Only there when true: it is managed and management is paused, as `paused` in `state`. |
+| `tile` | boolean, sometimes | Only there when false: it is managed and tiling is off for its workspace, as `tile` in `state`. |
 | `reason` | string, sometimes | Why it is left alone, when not managed. One of the values below. |
 | `scratchpad` | string, sometimes | The scratchpad that holds it, when `reason` is `scratchpad`. |
 | `overridable` | boolean, sometimes | Only with a reason from the second table: whether a `manage_rules` entry or `manage-rule` may overrule it. |

@@ -15,6 +15,7 @@ use anyhow::Result;
 use mochi_core::model::HidingBehaviour;
 use serde::{Deserialize, Serialize};
 
+use crate::platform::types::FRAME_WINDOW_CLASS;
 use crate::platform::{CloakUnsupported, Hwnd, Platform, ShowState};
 
 /// One window that was off screen when the file was written.
@@ -204,12 +205,13 @@ fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
 /// it strictly would strand precisely the window the record exists for. A
 /// window that is off screen with no name attached is put back.
 ///
-/// A window that was only faded is known by its class. The process of a store
-/// app's frame reads as the app or as its host, depending on when it is asked,
-/// and a window skipped for that would stay translucent.
+/// A store app's frame is known by its class, as the installer knows it. Its
+/// process reads as the app or as its host, depending on when it is asked, and
+/// one skipped for that is lost: its entry goes, and a cloaked frame is brought
+/// back by nothing but the record.
 fn still_the_same_window(entry: &Entry, info: &crate::platform::WindowInfo) -> bool {
     let anonymous = entry.pid == 0 && entry.class.is_empty();
-    let same_process = info.pid == entry.pid || entry.behaviour.is_none();
+    let same_process = info.pid == entry.pid || entry.class == FRAME_WINDOW_CLASS;
     anonymous || (same_process && info.class == entry.class)
 }
 
@@ -680,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_faded_window_is_known_by_its_class_when_its_process_reads_differently() {
+    fn a_store_app_frame_is_known_by_its_class_when_its_process_reads_differently() {
         let live = crate::platform::WindowInfo {
             pid: 4242,
             class: "ApplicationFrameWindow".to_owned(),
@@ -701,11 +703,43 @@ mod tests {
         };
         assert!(!still_the_same_window(&stranger, &live));
 
-        let hidden = Entry {
-            behaviour: Some(HidingBehaviour::Hide),
-            ..faded
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Minimize,
+            HidingBehaviour::Hide,
+        ] {
+            let hidden = Entry {
+                behaviour: Some(behaviour),
+                ..faded.clone()
+            };
+            assert!(
+                still_the_same_window(&hidden, &live),
+                "a store app's window stayed off screen with nothing left that names it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_faded_window_of_another_class_is_known_by_its_process_too() {
+        let live = crate::platform::WindowInfo {
+            pid: 4242,
+            class: "Chrome_WidgetWin_1".to_owned(),
+            ..crate::platform::WindowInfo::placeholder(Hwnd(1))
         };
-        assert!(!still_the_same_window(&hidden, &live));
+        let faded = Entry {
+            hwnd: 1,
+            pid: 4242,
+            class: "Chrome_WidgetWin_1".to_owned(),
+            behaviour: None,
+            faded: true,
+        };
+        assert!(still_the_same_window(&faded, &live));
+
+        let reused = Entry { pid: 99, ..faded };
+        assert!(
+            !still_the_same_window(&reused, &live),
+            "a handle reused by another program's window of a common class had its alpha cleared"
+        );
     }
 
     #[test]
