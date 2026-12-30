@@ -709,6 +709,9 @@ pub struct WindowManager {
     /// after the screen went, when no layout places the window any more.
     /// A floating window Mochi hides is noted where it was, as it stays there.
     placed: RefCell<HashMap<Hwnd, Rect>>,
+    /// Floating windows fetched from a screen that went: where each lay, and
+    /// where it was put. It goes back when that place is on a screen again.
+    fetched: RefCell<HashMap<Hwnd, (Rect, Rect)>>,
     /// A session end was cancelled in a pause: its end puts the scratchpads away.
     scratchpads_owed: bool,
     /// Windows on their way out of a minimize, whoever restored them. Until its
@@ -928,6 +931,7 @@ impl WindowManager {
             minimize_unseen: HashSet::new(),
             returning,
             placed: RefCell::default(),
+            fetched: RefCell::default(),
             scratchpads_owed: false,
             coming_back: HashMap::new(),
             arrived_maximized: HashMap::new(),
@@ -3038,6 +3042,7 @@ impl WindowManager {
                     self.unmanaged_by_user.remove(&hwnd);
                     self.redraw_owed.remove(&hwnd);
                     self.placed.borrow_mut().remove(&hwnd);
+                    self.fetched.borrow_mut().remove(&hwnd);
                     self.min_size_checks.remove(&hwnd);
                     self.min_size_changes.remove(&hwnd);
                 }
@@ -3329,11 +3334,46 @@ impl WindowManager {
             let height = sent.height().min(area.height());
             let left = area.left + (area.width() - width) / 2;
             let top = area.top + (area.height() - height) / 2;
-            self.apply_layout(&[(hwnd, Rect::new(left, top, left + width, top + height))]);
+            let to = Rect::new(left, top, left + width, top + height);
+            if self.is_floating(window_id(hwnd)) {
+                // Fetched twice, it still belongs where it lay first.
+                let mut fetched = self.fetched.borrow_mut();
+                let from = fetched
+                    .get(&hwnd)
+                    .filter(|(_, put)| (put.left, put.top) == (sent.left, sent.top))
+                    .map_or(sent, |(from, _)| *from);
+                fetched.insert(hwnd, (from, to));
+            }
+            self.apply_layout(&[(hwnd, to)]);
+        }
+    }
+
+    /// Sends a fetched window back once its old place is on a screen again, as
+    /// after sleep or a game. One that was moved in the meantime stays.
+    fn return_the_fetched(&self) {
+        let screens = self.core.monitors();
+        let back: Vec<(Hwnd, (Rect, Rect))> = self
+            .fetched
+            .borrow()
+            .iter()
+            .filter(|(_, (from, _))| screens.iter().any(|m| m.size.intersects(from)))
+            .map(|(hwnd, way)| (*hwnd, *way))
+            .collect();
+        for (hwnd, (from, put)) in back {
+            self.fetched.borrow_mut().remove(&hwnd);
+            let lies_there = self.platform.window_info(hwnd).is_ok_and(|info| {
+                let frame = info.visible_frame();
+                !info.minimized && (frame.left, frame.top) == (put.left, put.top)
+            });
+            if lies_there && self.is_floating(window_id(hwnd)) {
+                tracing::info!(%hwnd, "a screen is back, and so is a window on it");
+                self.apply_layout(&[(hwnd, from)]);
+            }
         }
     }
 
     fn fetch_all_from_nowhere(&self) {
+        self.return_the_fetched();
         // A line of its own: bringing one back writes to the map.
         let placed: Vec<Hwnd> = self.placed.borrow().keys().copied().collect();
         for hwnd in placed {
@@ -19174,6 +19214,61 @@ alt + j : focus down
         assert!(
             small_screen().size.contains_rect(&now),
             "shown again on no screen at all: {now:?}"
+        );
+    }
+
+    /// A floating window at `at` on a workspace nobody looks at.
+    fn hidden_floating(at: Rect) -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Notes")], Hwnd(2));
+        wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+        wm.handle_command(Command::ToggleFloat);
+        lands(&mut wm, &platform, 2, at);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(2)));
+        (wm, platform)
+    }
+
+    fn screens_are(wm: &mut WindowManager, platform: &FakePlatform, screens: Vec<MonitorInfo>) {
+        platform.set_monitors(screens);
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+    }
+
+    #[test]
+    fn a_hidden_floating_window_goes_home_after_sleep_and_after_a_game() {
+        let dragged = Rect::new(1500, 900, 2900, 1700);
+        let (mut wm, platform) = hidden_floating(dragged);
+        let desk = platform.monitors().unwrap();
+        // One stand-in after the other, both too small for the window.
+        for (width, height) in [(1024, 768), (1280, 720)] {
+            screens_are(
+                &mut wm,
+                &platform,
+                vec![MonitorInfo {
+                    size: Rect::new(0, 0, width, height),
+                    work_area: Rect::new(0, 0, width, height),
+                    ..small_screen()
+                }],
+            );
+            assert!(sent_to(&platform, 2).right <= 1280, "left on no screen");
+        }
+        screens_are(&mut wm, &platform, desk);
+        assert_eq!(sent_to(&platform, 2), dragged);
+    }
+
+    #[test]
+    fn a_fetched_window_the_user_moved_stays_when_the_screen_is_back() {
+        let (mut wm, platform) = hidden_floating(Rect::new(1500, 900, 2900, 1700));
+        let desk = platform.monitors().unwrap();
+        screens_are(&mut wm, &platform, vec![small_screen()]);
+        // Whatever it was fetched to, it is taken somewhere else now.
+        let chosen = Rect::new(40, 60, 840, 660);
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+        lands(&mut wm, &platform, 2, chosen);
+        screens_are(&mut wm, &platform, desk);
+        assert_eq!(
+            platform.window_info(Hwnd(2)).unwrap().visible_frame(),
+            chosen
         );
     }
 }
