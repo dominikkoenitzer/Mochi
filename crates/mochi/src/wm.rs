@@ -15878,6 +15878,37 @@ alt + j : focus down
     }
 
     #[test]
+    fn a_hidden_store_app_comes_back_when_its_process_reads_as_the_host() {
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Minimize,
+            HidingBehaviour::Hide,
+        ] {
+            let path = record_path("store-app-frame");
+            let (mut wm, platform) = manager(vec![WindowInfo {
+                pid: 77,
+                class: FRAME_WINDOW_CLASS.into(),
+                ..window(1, "Settings")
+            }]);
+            wm.core.window_hiding_behaviour = behaviour;
+            *wm.hidden.lock().unwrap() = Hidden::with_record(path.clone());
+            wm.hide_window(Hwnd(1));
+            assert_eq!(recorded(&path).len(), 1, "{behaviour:?}: not recorded");
+
+            // Mochi was killed, and the frame answers with its host by now.
+            change(&platform, 1, |w| w.pid = 10);
+            let recovered = crate::recover::recover(platform.as_ref(), &path);
+            assert_eq!(
+                recovered.back,
+                [Hwnd(1)],
+                "{behaviour:?}: struck from the record and still off screen"
+            );
+            assert!(recovered.unfinished.is_empty(), "{behaviour:?}");
+            assert_eq!(recorded(&path), [], "{behaviour:?}");
+        }
+    }
+
+    #[test]
     fn a_rescued_window_that_comes_back_late_leaves_the_record() {
         let (mut wm, platform) = manager(vec![window(1, "A")]);
         let mut late = save_box();

@@ -205,13 +205,13 @@ fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
 /// it strictly would strand precisely the window the record exists for. A
 /// window that is off screen with no name attached is put back.
 ///
-/// A store app's frame that was only faded is known by its class. Its process
-/// reads as the app or as its host, depending on when it is asked, and a
-/// window skipped for that would stay translucent.
+/// A store app's frame is known by its class, as the installer knows it. Its
+/// process reads as the app or as its host, depending on when it is asked, and
+/// one skipped for that is lost: its entry goes, and a cloaked frame is brought
+/// back by nothing but the record.
 fn still_the_same_window(entry: &Entry, info: &crate::platform::WindowInfo) -> bool {
     let anonymous = entry.pid == 0 && entry.class.is_empty();
-    let same_process =
-        info.pid == entry.pid || (entry.behaviour.is_none() && entry.class == FRAME_WINDOW_CLASS);
+    let same_process = info.pid == entry.pid || entry.class == FRAME_WINDOW_CLASS;
     anonymous || (same_process && info.class == entry.class)
 }
 
@@ -682,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_faded_window_is_known_by_its_class_when_its_process_reads_differently() {
+    fn a_store_app_frame_is_known_by_its_class_when_its_process_reads_differently() {
         let live = crate::platform::WindowInfo {
             pid: 4242,
             class: "ApplicationFrameWindow".to_owned(),
@@ -703,11 +703,20 @@ mod tests {
         };
         assert!(!still_the_same_window(&stranger, &live));
 
-        let hidden = Entry {
-            behaviour: Some(HidingBehaviour::Hide),
-            ..faded
-        };
-        assert!(!still_the_same_window(&hidden, &live));
+        for behaviour in [
+            HidingBehaviour::Cloak,
+            HidingBehaviour::Minimize,
+            HidingBehaviour::Hide,
+        ] {
+            let hidden = Entry {
+                behaviour: Some(behaviour),
+                ..faded.clone()
+            };
+            assert!(
+                still_the_same_window(&hidden, &live),
+                "a store app's window stayed off screen with nothing left that names it"
+            );
+        }
     }
 
     #[test]
