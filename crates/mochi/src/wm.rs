@@ -707,6 +707,7 @@ pub struct WindowManager {
     returning: BTreeSet<Hwnd>,
     /// Where Mochi sent each window last. A slow program can get there
     /// after the screen went, when no layout places the window any more.
+    /// A floating window Mochi hides is noted where it was, as it stays there.
     placed: RefCell<HashMap<Hwnd, Rect>>,
     /// A session end was cancelled in a pause: its end puts the scratchpads away.
     scratchpads_owed: bool,
@@ -2339,6 +2340,18 @@ impl WindowManager {
         // record that carries pid 0 and no class can never be matched against
         // the live window on the next start.
         let identity = self.platform.window_info(hwnd).ok();
+        // A hidden window stays put when its screen goes, so a floating one is fetched from where it was.
+        if let Some(info) = identity.as_ref()
+            && !info.minimized
+            && self.is_floating(window_id(hwnd))
+            && self
+                .core
+                .monitors()
+                .iter()
+                .any(|m| m.size.intersects(&info.visible_frame()))
+        {
+            self.placed.borrow_mut().insert(hwnd, info.visible_frame());
+        }
         // Written down before the call: a Mochi that dies in between leaves a
         // record of a window that is still on screen, which costs nothing. The
         // other way round it leaves a hidden window nobody knows of.
@@ -19138,5 +19151,29 @@ alt + j : focus down
         wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
         let moved = platform.history.lock().unwrap().clone();
         assert!(moved.iter().all(|(h, _)| *h != Hwnd(2)), "{moved:?}");
+    }
+
+    #[test]
+    fn a_floating_window_hidden_when_its_screen_goes_comes_back_on_one() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Editor"), window(2, "Notes")], Hwnd(2));
+        wm.core.window_hiding_behaviour = HidingBehaviour::Hide;
+        wm.handle_command(Command::ToggleFloat);
+        // The user drags it to a part of the desk the next screen will not cover.
+        let dragged = Rect::new(2000, 200, 2800, 900);
+        lands(&mut wm, &platform, 2, dragged);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        assert!(wm.we_hid(Hwnd(2)));
+
+        // A hidden window is not moved by Windows when its screen goes.
+        platform.set_monitors(vec![small_screen()]);
+        wm.on_event(Event::Monitors(MonitorEventKind::DisplayChange));
+        wm.handle_command(Command::FocusWorkspace { index: 0 });
+
+        let now = sent_to(&platform, 2);
+        assert!(
+            small_screen().size.contains_rect(&now),
+            "shown again on no screen at all: {now:?}"
+        );
     }
 }
