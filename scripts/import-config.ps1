@@ -79,7 +79,12 @@ $script:KnownKeys = @(
     'transparency_ignore_rules', 'border_colours', 'animation', 'stackbar',
     'ignore_rules', 'manage_rules', 'floating_applications', 'monitors',
     'work_area_offset', 'unmanaged_window_operation_behaviour',
-    'monitor_index_preferences', 'display_index_preferences'
+    'monitor_index_preferences', 'display_index_preferences', 'window_container_behaviour',
+    'float_override', 'elevated', 'resize_delta', 'minimum_window_width',
+    'minimum_window_height', 'global_work_area_offset', 'tray_and_multi_window_applications',
+    'object_name_change_applications', 'border_overflow_applications', 'layered_whitelist',
+    'layered_applications', 'slow_application_identifiers', 'fullscreen_passthrough',
+    'fullscreen_passthrough_ignore_rules', 'scratchpads'
 )
 
 $script:Changes = 0
