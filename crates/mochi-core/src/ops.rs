@@ -951,7 +951,10 @@ impl State {
     ///
     /// Returns an error when there is no focused workspace.
     pub fn cycle_layout(&mut self, direction: CycleDirection) -> Result<Changes> {
-        let next = self.focused_workspace()?.layout.cycle(direction);
+        let next = self
+            .focused_workspace()?
+            .effective_layout()
+            .cycle(direction);
         self.change_layout(next)
     }
 
@@ -3078,6 +3081,31 @@ mod tests {
         assert_eq!(state.workspace(0, 0).unwrap().layout, Layout::Columns);
         state.cycle_layout(CycleDirection::Previous).unwrap();
         assert_eq!(state.workspace(0, 0).unwrap().layout, Layout::Bsp);
+    }
+
+    #[test]
+    fn cycling_the_layout_steps_from_the_layout_on_screen() {
+        let mut state = with_windows(2);
+        state
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, Layout::Columns);
+        state.cycle_layout(CycleDirection::Next).unwrap();
+        assert_eq!(
+            state.workspace(0, 0).unwrap().effective_layout(),
+            Layout::Rows
+        );
+        state
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, Layout::Columns);
+        state.cycle_layout(CycleDirection::Previous).unwrap();
+        assert_eq!(
+            state.workspace(0, 0).unwrap().effective_layout(),
+            Layout::Bsp
+        );
     }
 
     #[test]
