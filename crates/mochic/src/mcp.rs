@@ -223,7 +223,7 @@ fn why_not_tiled(daemon: &dyn Daemon, p: WhyParams) -> Outcome {
     };
     let state = read_state(daemon)?;
     if let Some((place, window)) = locate(&state, hwnd) {
-        return Ok(json!({
+        let mut why = json!({
             "hwnd": format!("0x{hwnd:x}"),
             "title": window["title"],
             "exe": window["exe"],
@@ -231,7 +231,11 @@ fn why_not_tiled(daemon: &dyn Daemon, p: WhyParams) -> Outcome {
             "managed": true,
             "monitor": place.monitor,
             "workspace": place.workspace,
-        }));
+        });
+        if matches!(place.spot, Spot::Floating) {
+            why["floating"] = true.into();
+        }
+        return Ok(why);
     }
     if state["foreground_window"].as_u64() == Some(hwnd) {
         let why = explain_front(daemon)?;
@@ -1655,6 +1659,15 @@ mod tests {
             })
         );
         assert_eq!(fake.sent(), [Command::State]);
+    }
+
+    #[test]
+    fn why_marks_a_floating_window_from_the_state() {
+        let fake = Fake::with_states([desktop(0, 0, 0, 0x10)]);
+        let answer = why_not_tiled(&fake, WhyParams { window: Some(0x40) }).unwrap();
+        assert_eq!(answer["managed"], true);
+        assert_eq!(answer["workspace"], 1);
+        assert_eq!(answer["floating"], true, "{answer}");
     }
 
     #[test]

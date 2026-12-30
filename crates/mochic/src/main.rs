@@ -2065,6 +2065,12 @@ fn why_paragraph(why: &serde_json::Value) -> String {
                 number("workspace"),
                 number("fullscreen_monitor"),
             ));
+        } else if why.get("floating").and_then(serde_json::Value::as_bool) == Some(true) {
+            out.push_str(&format!(
+                "Mochi manages this window, on monitor {}, workspace {}, and keeps it floating rather than tiling it.\n",
+                number("monitor"),
+                number("workspace"),
+            ));
         } else {
             out.push_str(&format!(
                 "Mochi is tiling this window, on monitor {}, workspace {}.\n",
@@ -2347,6 +2353,19 @@ mod tests {
         assert!(out.contains("is tiling this window"), "{out}");
         assert!(out.contains("monitor 1"), "{out}");
         assert!(out.contains("workspace 3"), "{out}");
+    }
+
+    #[test]
+    fn why_does_not_call_a_floating_window_tiled() {
+        let why = serde_json::json!({
+            "hwnd": "0x1a2b", "title": "Calculator", "exe": "CalculatorApp.exe",
+            "class": "ApplicationFrameWindow", "managed": true,
+            "monitor": 0, "workspace": 2, "floating": true,
+        });
+        let out = super::why_paragraph(&why);
+        assert!(!out.contains("is tiling this window"), "{out}");
+        assert!(out.contains("floating"), "{out}");
+        assert!(out.contains("workspace 2"), "{out}");
     }
 
     #[test]

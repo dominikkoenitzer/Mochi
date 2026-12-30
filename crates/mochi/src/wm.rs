@@ -5506,6 +5506,9 @@ impl WindowManager {
             if let Some(&held) = self.fullscreen.get(&hwnd) {
                 object.insert("fullscreen_monitor".into(), held.into());
             }
+            if self.is_floating(window_id(hwnd)) {
+                object.insert("floating".into(), true.into());
+            }
             return Response::Why { why };
         }
         object.insert("managed".into(), false.into());
@@ -10247,6 +10250,29 @@ alt + j : focus down
         let workspace = wm.state().workspace(0, 0).unwrap();
         assert_eq!(workspace.containers().len(), 1);
         assert_eq!(workspace.floating_windows().len(), 1);
+    }
+
+    #[test]
+    fn why_says_a_floating_window_floats() {
+        let (mut wm, _) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.handle_command(Command::FloatRule {
+            identifier: mochi_client::RuleIdentifier::Title,
+            id: "Two".into(),
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        let ask = |wm: &mut WindowManager, hwnd| {
+            wm.foreground = Some(Hwnd(hwnd));
+            let (Response::Why { why }, _) = wm.handle_command(Command::Why) else {
+                panic!("why did not answer with an explanation");
+            };
+            why
+        };
+        let why = ask(&mut wm, 2);
+        assert_eq!(why["managed"], true);
+        assert_eq!(why["floating"], true, "{why}");
+        let why = ask(&mut wm, 1);
+        assert_eq!(why["managed"], true);
+        assert!(why.get("floating").is_none(), "{why}");
     }
 
     #[test]
