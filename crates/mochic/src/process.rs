@@ -93,6 +93,8 @@ pub trait Launch {
     fn daemon_as_administrator(&self, args: &[String]) -> Result<Administrator>;
     /// True while an installer is replacing the files next to this `mochic`.
     fn install_is_running(&self) -> bool;
+    /// Tells the user something went otherwise than asked, although `start` succeeds.
+    fn warn(&self, line: &str);
 }
 
 /// How a start as administrator ended, short of an error.
@@ -122,6 +124,10 @@ impl Launch for System {
 
     fn daemon_as_administrator(&self, args: &[String]) -> Result<Administrator> {
         start_daemon_as_administrator(args)
+    }
+
+    fn warn(&self, line: &str) {
+        eprintln!("warning: {line}");
     }
 
     fn install_is_running(&self) -> bool {
@@ -230,6 +236,9 @@ pub fn start(
     }
     if launch.daemon_is_running() {
         println!("mochi is already running");
+        if let Some(line) = not_applied(args) {
+            launch.warn(&line);
+        }
         return Ok(());
     }
     if let Some(administrator) = administrator
@@ -245,6 +254,18 @@ pub fn start(
         }
     }
     launch.daemon(args)
+}
+
+/// What a start that found Mochi running says about the switches it was given, if any.
+fn not_applied(args: &[String]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let switches: Vec<String> = args.iter().map(|a| quote_argument(a)).collect();
+    Some(format!(
+        "mochi was already running, so these switches were not applied: {}. Run `mochic stop`, then start it again with them.",
+        switches.join(" ")
+    ))
 }
 
 fn mochi_executable() -> Result<PathBuf> {
@@ -277,7 +298,12 @@ fn start_daemon(args: &[String]) -> Result<()> {
     // start worked.
     match answering {
         Answering::Started => println!("started {} (pid {pid})", exe.display()),
-        Answering::Another => println!("mochi is already running"),
+        Answering::Another => {
+            println!("mochi is already running");
+            if let Some(line) = not_applied(args) {
+                System.warn(&line);
+            }
+        }
     }
     Ok(())
 }
@@ -686,6 +712,7 @@ mod tests {
         prompt: Administrator,
         installing: bool,
         calls: std::cell::RefCell<Vec<String>>,
+        warned: std::cell::RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -697,6 +724,7 @@ mod tests {
                 prompt: Administrator::Started,
                 installing: false,
                 calls: std::cell::RefCell::default(),
+                warned: std::cell::RefCell::default(),
             }
         }
 
@@ -717,6 +745,10 @@ mod tests {
 
         fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
+        }
+
+        fn warned(&self) -> Vec<String> {
+            self.warned.borrow().clone()
         }
 
         fn record(&self, call: &str) {
@@ -751,6 +783,10 @@ mod tests {
 
         fn install_is_running(&self) -> bool {
             self.installing
+        }
+
+        fn warn(&self, line: &str) {
+            self.warned.borrow_mut().push(line.to_owned());
         }
 
         fn attached(&self, args: &[String]) -> Result<ExitStatus> {
@@ -1036,6 +1072,70 @@ mod tests {
         let fake = Fake::new(true, 0);
         start(&fake, &args(), false, None).expect("already running is not an error");
         assert_eq!(fake.calls(), ["pipe"]);
+    }
+
+    #[test]
+    fn a_switch_given_to_a_running_mochi_is_said_not_to_be_applied() {
+        let fake = Fake::new(true, 0);
+        start(&fake, &args(), false, None).expect("already running is not an error");
+        assert_eq!(
+            fake.calls(),
+            ["pipe"],
+            "a running daemon is never restarted"
+        );
+        let warned = fake.warned();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains(r"--config D:\mochi.json")
+                && warned[0].contains("not applied")
+                && warned[0].contains("mochic stop"),
+            "the switch, that it was not applied, and the way to apply it: {warned:?}"
+        );
+    }
+
+    #[test]
+    fn no_hotkeys_given_to_a_running_mochi_is_said_not_to_be_applied() {
+        let fake = Fake::new(true, 0);
+        let switches = ["--no-hotkeys".to_owned()];
+        start(&fake, &switches, false, Some(&switches)).expect("already running is not an error");
+        assert_eq!(fake.calls(), ["pipe"]);
+        let warned = fake.warned();
+        assert!(
+            warned.len() == 1 && warned[0].contains("--no-hotkeys"),
+            "{warned:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_start_next_to_a_running_mochi_says_only_that_it_runs() {
+        let fake = Fake::new(true, 0);
+        start(&fake, &[], false, None).expect("the watchdog's start must succeed");
+        assert_eq!(fake.calls(), ["pipe"]);
+        assert!(fake.warned().is_empty(), "{:?}", fake.warned());
+    }
+
+    #[test]
+    fn a_start_that_starts_mochi_warns_about_nothing() {
+        for running in [false, true] {
+            let fake = Fake::new(running, 0);
+            start(&fake, &args(), true, None).expect("the dry run should succeed");
+            assert!(fake.warned().is_empty(), "a dry run applies its switches");
+        }
+        let fake = Fake::new(false, 0);
+        start(&fake, &args(), false, None).expect("the start should succeed");
+        assert!(fake.warned().is_empty(), "{:?}", fake.warned());
+    }
+
+    #[test]
+    fn a_switch_with_a_space_is_quoted_so_it_can_be_pasted() {
+        let fake = Fake::new(true, 0);
+        let switches = ["--config".to_owned(), r"D:\my files\trial.json".to_owned()];
+        start(&fake, &switches, false, None).expect("already running is not an error");
+        assert!(
+            fake.warned()[0].contains(r#"--config "D:\my files\trial.json""#),
+            "{:?}",
+            fake.warned()
+        );
     }
 
     /// What `main` hands over when the file asks for rights: every file named.
