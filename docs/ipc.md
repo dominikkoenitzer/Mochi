@@ -76,7 +76,7 @@ the daemon start in any order.
 4. `{"cmd":"unsubscribe-pipe","name":"<name>"}` ends it. So does closing the
    pipe: the daemon drops any subscriber whose write fails.
 
-A notification carries a flattened event and an optional state snapshot:
+A notification carries a flattened event:
 
 ```json
 {"event":"focus-change","window":{"hwnd":852368,"title":"Cargo.toml","exe":"Editor.exe"}}

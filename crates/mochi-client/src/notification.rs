@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A window as seen by a subscriber. Deliberately tiny: bars want a title and
-/// an exe, nothing more. The full picture is in [`Notification::state`].
+/// an exe, nothing more. The full picture is in the answer to `state`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WindowRef {
     /// Raw `HWND` value as a signed integer, so it survives JSON.
@@ -110,8 +110,7 @@ pub struct Notification {
     /// What happened.
     #[serde(flatten)]
     pub event: NotificationEvent,
-    /// The full state after the event, when the subscriber asked for it.
-    /// Omitted by default because it is large.
+    /// A state snapshot. The daemon never attaches one; send `state` for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<serde_json::Value>,
 }
