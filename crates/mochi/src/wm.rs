@@ -5785,8 +5785,9 @@ impl WindowManager {
         if monitor >= self.core.monitors().len() {
             return Response::error(mochi_core::Error::MonitorNotFound(monitor));
         }
-        if workspace >= mochi_core::MAX_WORKSPACES {
-            return Response::error(mochi_core::Error::WorkspaceIndexOutOfRange(workspace));
+        // A workspace the configuration created counts, as for focus-workspace.
+        if let Err(e) = self.core.check_workspace_idx_on(monitor, workspace) {
+            return Response::error(e);
         }
         // Workspaces exist on demand everywhere else, and routing skips a rule
         // whose destination is not there yet. Without this the command would
@@ -10090,6 +10091,37 @@ alt + j : focus down
         wm.manage(&mail);
 
         assert_eq!(wm.state().workspace(0, 3).unwrap().containers().len(), 1);
+    }
+
+    #[test]
+    fn a_workspace_rule_reaches_a_configured_workspace_past_the_creation_cap() {
+        let (mut wm, _) = manager(vec![window(1, "Editor")]);
+        // What a `monitors` entry with twelve workspaces leaves behind.
+        wm.core
+            .monitors_mut()
+            .get_mut(0)
+            .unwrap()
+            .ensure_workspaces(12);
+        let rule = |workspace| Command::WorkspaceRule {
+            identifier: mochi_client::RuleIdentifier::Exe,
+            id: "Mail.exe".into(),
+            monitor: 0,
+            workspace,
+            initial_only: false,
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        };
+        let (response, _) = wm.handle_command(rule(10));
+        assert_eq!(response, Response::Ok, "focus-workspace 10 works here");
+
+        let mut mail = window(7, "Inbox");
+        mail.exe = "Mail.exe".into();
+        wm.manage(&mail);
+        assert_eq!(wm.state().locate_window(WindowId(7)), Some((0, 10)));
+
+        // Past the configured twelve the cap holds as before.
+        let (response, _) = wm.handle_command(rule(12));
+        assert!(response.error_message().is_some());
+        assert_eq!(wm.workspace_rules.len(), 1);
     }
 
     #[test]
