@@ -1474,6 +1474,7 @@ impl State {
         let Some(container) = source.remove_focused_container() else {
             return Ok(Changes::none());
         };
+        let moved: Vec<WindowId> = container.window_ids().collect();
 
         // The slot the container is going into has to be read before the
         // container that may be swapped out of it is removed, or the moved
@@ -1518,6 +1519,7 @@ impl State {
             changes.focused_monitor_changed = from_monitor != to_monitor;
         } else {
             changes.merge(self.focus_changes(self.focused_window_after()));
+            changes.sent_away = moved;
         }
 
         self.visibility_delta(&before, &mut changes);
@@ -3749,6 +3751,35 @@ mod tests {
         let changes = state.move_focused_container(1, 5, false).unwrap();
         assert_eq!(state.locate_window(WindowId(2)), Some((1, 5)));
         assert!(changes.hide.contains(&WindowId(2)));
+    }
+
+    #[test]
+    fn sending_the_only_window_to_another_monitor_says_it_went() {
+        let mut state = with_windows(1);
+        let changes = state.move_to_monitor(1, false).unwrap();
+        assert_eq!(state.locate_window(WindowId(1)), Some((1, 0)));
+        assert_eq!(state.focused_monitor_idx(), 0, "send stays where it is");
+        // Nothing is focused, hidden or crossed: only this tells the daemon where the keys went.
+        assert_eq!(changes.focus, None);
+        assert!(changes.hide.is_empty(), "{changes:?}");
+        assert!(!changes.focused_monitor_changed);
+        assert_eq!(changes.sent_away, vec![WindowId(1)]);
+    }
+
+    #[test]
+    fn only_a_send_names_the_window_it_sent_away() {
+        let mut state = with_windows(2);
+        let changes = state.move_to_monitor(1, false).unwrap();
+        assert_eq!(
+            changes.focus,
+            Some(WindowId(1)),
+            "the keys go to the one left"
+        );
+        assert_eq!(changes.sent_away, vec![WindowId(2)]);
+
+        let changes = state.move_to_monitor(1, true).unwrap();
+        assert_eq!(changes.focus, Some(WindowId(1)), "followed");
+        assert!(changes.sent_away.is_empty(), "{changes:?}");
     }
 
     // -- retile, pause and tiling -------------------------------------------

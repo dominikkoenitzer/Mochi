@@ -2470,7 +2470,7 @@ impl WindowManager {
     /// Whether a change set that named no window to focus has stranded the
     /// keyboard on a window the user has navigated away from.
     ///
-    /// Two ways that happens, and the model reports neither as a focus change
+    /// Three ways that happens, and the model reports none as a focus change
     /// because from its point of view there is simply nothing to focus:
     ///
     /// - the focused monitor moved to a workspace with no window on it, so the
@@ -2479,13 +2479,18 @@ impl WindowManager {
     /// - the window holding the keyboard was just taken off screen, which is
     ///   every switch to an empty workspace. Windows then hands the foreground
     ///   to whatever it likes, which can be a window on another monitor.
+    /// - the window holding the keyboard was sent to another screen and the
+    ///   workspace it left has nothing else to focus.
     fn keyboard_was_left_behind(&self, changes: &Changes) -> bool {
         // The window holding the keyboard has just been taken off screen by
         // this very change set. Whatever else is true, it cannot keep it.
-        if self
-            .foreground
-            .is_some_and(|held| changes.hide.iter().any(|id| handle(*id) == held))
-        {
+        if self.foreground.is_some_and(|held| {
+            changes
+                .hide
+                .iter()
+                .chain(&changes.sent_away)
+                .any(|id| handle(*id) == held)
+        }) {
             return true;
         }
         if !changes.focused_monitor_changed {
@@ -9032,6 +9037,43 @@ alt + j : focus down
             "a window was focused on a screen that has none: {:?}",
             platform.focused.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn sending_the_only_window_to_another_screen_leaves_the_keyboard_behind() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![window(1, "Editor")],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(1),
+        );
+        platform.focused.lock().unwrap().clear();
+        assert_eq!(wm.foreground, Some(Hwnd(1)), "it starts on the window");
+
+        assert_eq!(
+            wm.handle_command(Command::SendToMonitor { index: 1 }).0,
+            Response::Ok
+        );
+
+        assert_eq!(wm.state().locate_window(WindowId(1)), Some((1, 0)));
+        assert_eq!(wm.state().focused_monitor_idx(), 0, "send stays");
+        assert_eq!(
+            platform.desktop_focus.load(Ordering::SeqCst),
+            1,
+            "the keyboard went along with the window that was sent away"
+        );
+        assert_eq!(wm.foreground, None);
+    }
+
+    #[test]
+    fn sending_a_window_another_one_holds_the_keyboard_from_takes_nothing() {
+        let (mut wm, platform) = manager_on_focused_on(
+            vec![window(1, "Editor"), window(2, "Browser")],
+            vec![main_screen(), portrait_screen()],
+            Hwnd(2),
+        );
+        wm.handle_command(Command::SendToMonitor { index: 1 });
+        assert_eq!(wm.foreground, Some(Hwnd(1)), "the one left gets the keys");
+        assert_eq!(platform.desktop_focus.load(Ordering::SeqCst), 0);
     }
 
     #[test]
