@@ -168,7 +168,10 @@ impl MonitorEventKind {
 /// bring it back. Minimizing and restoring the window does, so Mochi does that
 /// for every one of them once the displays have settled. Neither half activates
 /// anything, because a game holding a screen drops out of it when the keyboard
-/// leaves, and that is another display change and so another redraw.
+/// leaves, and that is another display change and so another redraw. A maximized
+/// window that still holds the keyboard once its minimize has landed is the one
+/// exception: only the restore that activates keeps its maximize, and the
+/// keyboard is already there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
     /// The displays have been still for a while. Carries which display change

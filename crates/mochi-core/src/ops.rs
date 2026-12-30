@@ -844,6 +844,37 @@ impl State {
         Ok(changes)
     }
 
+    /// Lets go of the maximize of a window that Windows has at its normal size
+    /// again, on whatever workspace it is, and leaves the focus where it is.
+    ///
+    /// Does nothing when the window is not the maximized one of its workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace of the window is gone.
+    pub fn release_maximize(&mut self, id: WindowId) -> Result<Changes> {
+        if self.is_paused {
+            return Ok(Changes::none());
+        }
+        let Some((monitor, workspace)) = self.locate_window(id) else {
+            return Ok(Changes::none());
+        };
+        let before = self.visible_window_ids();
+        let target = self.workspace_mut(monitor, workspace)?;
+        if target.maximized_window().map(|w| w.id) != Some(id) {
+            return Ok(Changes::none());
+        }
+        let focused = target.focused_window_id();
+        target.toggle_maximize();
+        // A floating window over the maximize can be the one with the focus.
+        if let Some(focused) = focused {
+            target.focus_window(focused);
+        }
+        let mut changes = self.retiled(monitor, workspace);
+        self.visibility_delta(&before, &mut changes);
+        Ok(changes)
+    }
+
     /// Minimizes the focused window and drops it from the workspace.
     ///
     /// The daemon adds it back when Windows says it was restored.

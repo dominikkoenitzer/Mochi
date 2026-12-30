@@ -68,7 +68,9 @@ was, while the application keeps running. Ending its GPU process does not always
 minimizing and restoring the window does. So once the displays have been still
 for three seconds, Mochi minimizes and restores every visible window of the
 browser engine's window class family, managed or not, without activating any of them, so
-the keyboard stays where it is. Windows it holds off screen at that moment get the same
+the keyboard stays where it is. A maximized window that still holds the keyboard once
+its minimize has landed is restored with the call that activates it, the only one that
+keeps its maximize; the keyboard is already there. Windows it holds off screen at that moment get the same
 treatment the first time they are shown. A window that is minimized, and
 everything while Mochi is paused, is left alone. A window holding a whole
 screen is not: frameless applications maximized over a monitor count as
