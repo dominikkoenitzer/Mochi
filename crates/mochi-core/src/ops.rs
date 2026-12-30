@@ -1574,7 +1574,14 @@ impl State {
             } else {
                 target.focused_container_idx() + 1
             };
+            // As for a stacked one: a monocle hides the new window, so a floating focus stays.
+            let kept = target
+                .focused_window_id()
+                .filter(|_| target.is_monocle() && target.focus_is_floating());
             target.insert_window(at, window);
+            if let Some(kept) = kept {
+                target.focus_window(kept);
+            }
         }
 
         let mut changes = self.retiled(monitor, workspace);
@@ -2099,6 +2106,23 @@ mod tests {
         let changes = state.add_window(Window::new(3)).unwrap();
         assert!(changes.hide.contains(&WindowId(3)));
         assert_eq!(focused(&state), Some(WindowId(4)));
+    }
+
+    #[test]
+    fn a_window_tiled_behind_a_monocle_leaves_the_floating_focus_alone() {
+        let mut state = with_windows(2);
+        state.toggle_monocle().unwrap();
+        state.float_override = true;
+        state.add_window(Window::new(4)).unwrap();
+        state.float_override = false;
+        let changes = state.add_window(Window::new(3)).unwrap();
+        assert!(changes.hide.contains(&WindowId(3)));
+        assert_eq!(changes.focus, None, "the keys stay on the floating window");
+        assert_eq!(focused(&state), Some(WindowId(4)));
+        assert_eq!(
+            state.close_focused_window().unwrap().close,
+            Some(WindowId(4))
+        );
     }
 
     #[test]
