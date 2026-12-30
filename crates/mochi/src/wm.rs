@@ -4538,7 +4538,12 @@ impl WindowManager {
                             from.remove_window(window).map(|now| (now, floats))
                         });
                     let Some((now, floats)) = there else {
-                        if self.minimized.contains(&handle(window)) {
+                        // Down for a redraw, it never left the layout: only the user's minimize is.
+                        let redrawn = self
+                            .redraws
+                            .values()
+                            .any(|redraw| redraw.windows.contains(&handle(window)));
+                        if self.minimized.contains(&handle(window)) && !redrawn {
                             down.entry(handle(window)).or_insert((key, idx));
                         }
                         workspace.remove_window(window);
@@ -11170,6 +11175,33 @@ alt + j : focus down
                 assert_eq!(at, Some(wanted), "by command: {by_command}");
             }
         }
+    }
+
+    /// The screen comes back while a redraw has the window down. It was sent
+    /// elsewhere and is still there, so its old screen has no claim on it.
+    #[test]
+    fn a_window_sent_elsewhere_and_down_for_a_redraw_stays_there() {
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        wm.handle_command(Command::MoveToWorkspace { index: 2 });
+        wm.start_redraw(vec![Hwnd(7)]);
+        sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+
+        desk_changes(&mut wm, &platform, &[main_screen(), portrait_screen()]);
+        wm.finish_redraw(wm.next_redraw);
+        sends(&mut wm, WindowEventKind::MinimizeEnd, 7);
+        assert_eq!(wm.state().locate_window(WindowId(7)), Some((0, 2)));
+
+        alters(&platform, 7, |w| w.minimized = true);
+        sends(&mut wm, WindowEventKind::MinimizeStart, 7);
+        assert!(!wm.state().is_managed(WindowId(7)));
+        restores_7_on(&mut wm, &platform, 1);
+        assert_eq!(
+            wm.state().locate_window(WindowId(7)),
+            Some((0, 2)),
+            "it went to the screen it had left"
+        );
     }
 
     #[test]
