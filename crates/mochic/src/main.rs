@@ -2385,10 +2385,9 @@ fn doctor_report(doctor: &serde_json::Value) -> String {
     // swallowing their key presses, or because the daemon was started without
     // the rights the file asks for, is advice that wastes their time and
     // teaches them the command does nothing.
-    if findings
-        .iter()
-        .any(|f| f["kind"] != "hotkeys-blocked" && f["kind"] != "not-elevated")
-    {
+    if findings.iter().any(|f| {
+        f["kind"] != "hotkeys-blocked" && f["kind"] != "not-elevated" && f["kind"] != "app-rules"
+    }) {
         out.push_str(
             "\nA layout that is merely stale is fixed by `mochic retile`. A finding that\n",
         );
@@ -2694,6 +2693,16 @@ mod tests {
         }));
         assert!(out.contains("Mochi itself"), "{out}");
         assert!(!out.contains("(no title)"), "{out}");
+        assert!(!out.contains("retile"), "{out}");
+
+        let out = super::doctor_report(&serde_json::json!({
+            "managed": 2, "off_screen": 0, "elevated": false,
+            "findings": [{
+                "kind": "app-rules", "hwnd": "", "title": "", "exe": "",
+                "detail": "the application rules file C:\\made\\up.json could not be read",
+            }],
+        }));
+        assert!(out.contains("Mochi itself"), "{out}");
         assert!(!out.contains("retile"), "{out}");
     }
 

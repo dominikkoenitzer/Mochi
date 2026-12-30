@@ -297,7 +297,7 @@ Each finding:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked` or `not-elevated`. |
+| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated` or `app-rules`. |
 | `hwnd` | string | The window handle. |
 | `title` | string | The window title. |
 | `exe` | string | The executable name. |
@@ -311,6 +311,8 @@ daemon was running. It names no window, so `hwnd`, `title` and `exe` are empty
 strings, and `detail` says that windows running as administrator stay out of
 reach until the daemon is stopped and started again with `mochic start` and the
 prompt is accepted.
+`app-rules` names no window either: the file `app_specific_configuration_path`
+names could not be read or parsed, and `detail` says why.
 
 ### why
 

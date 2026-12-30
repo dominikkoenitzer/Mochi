@@ -5518,6 +5518,16 @@ impl WindowManager {
             }));
         }
 
+        if let Some(problem) = &self.app_rules_problem {
+            findings.push(serde_json::json!({
+                "kind": "app-rules",
+                "hwnd": "",
+                "title": "",
+                "exe": "",
+                "detail": format!("{problem}: fix the file and run mochic reload-configuration"),
+            }));
+        }
+
         Response::Doctor {
             doctor: serde_json::json!({
                 "managed": self.core.all_window_ids().count(),
@@ -12825,11 +12835,29 @@ alt + j : focus down
         wm.state().is_managed(window_id(Hwnd(hwnd)))
     }
 
+    fn app_rule_findings(wm: &WindowManager) -> Vec<String> {
+        let Response::Doctor { doctor } = wm.diagnose() else {
+            panic!("doctor answered with the wrong kind of response");
+        };
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "app-rules")
+            .map(|f| {
+                assert_eq!(f["hwnd"], "", "{f}");
+                f["detail"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
     #[test]
     fn a_reload_that_cannot_read_the_rule_file_keeps_its_rules_and_is_not_an_ok() {
         let (mut wm, platform, config, apps) = manager_with_rule_file("rule-file-reload");
         let shown = apps.display().to_string();
         assert_eq!(wm.state().rules.ignore_rules.len(), 1);
+        assert!(app_rule_findings(&wm).is_empty());
+
         let half_written = &RULE_FILE[..RULE_FILE.len() / 2];
         let breakages: [(&str, &dyn Fn()); 3] = [
             ("missing", &|| std::fs::remove_file(&apps).unwrap()),
@@ -12866,6 +12894,9 @@ alt + j : focus down
                 );
                 hwnd += 1;
                 assert!(!madeup_is_tiled(&mut wm, &platform, hwnd), "{what}");
+                let findings = app_rule_findings(&wm);
+                assert_eq!(findings.len(), 1, "{what}: {findings:?}");
+                assert!(findings[0].contains(&shown), "{what}: {findings:?}");
             }
         }
 
@@ -12874,6 +12905,7 @@ alt + j : focus down
         std::fs::write(&apps, RULE_FILE).unwrap();
         let (response, _) = wm.handle_command(Command::ReloadConfiguration);
         assert!(response.is_ok(), "{:?}", response.error_message());
+        assert!(app_rule_findings(&wm).is_empty());
 
         // Another file that cannot be read brings none of the old rules along.
         let other = apps.with_file_name("other.json");
@@ -12896,6 +12928,30 @@ alt + j : focus down
         assert!(response.error_message().is_some());
         assert!(wm.state().rules.ignore_rules.is_empty());
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn a_start_on_a_rule_file_that_is_not_there_runs_and_the_doctor_says_so() {
+        let dir =
+            std::env::temp_dir().join(format!("mochi-wm-rule-file-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("mochi.json");
+        let mistyped = dir.join("aplications.json");
+        write_config_naming(&config, &mistyped, 10);
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "Editor")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wm = WindowManager::new(platform, tx, rx, State::new(config.clone(), true))
+            .expect("the daemon starts without its rule file");
+        assert_eq!(wm.state().default_workspace_padding, 10);
+        let findings = app_rule_findings(&wm);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].contains(&mistyped.display().to_string()),
+            "{findings:?}"
+        );
+        assert!(findings[0].contains("could not be read"), "{findings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn recorded(path: &Path) -> Vec<(isize, Option<HidingBehaviour>, String)> {
