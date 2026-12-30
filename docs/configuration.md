@@ -529,7 +529,9 @@ a key it leaves out keeps the command's value. A key taken out of the file
 keeps the value in force, even one the file set, until the value is written out
 or Mochi restarts. Every rule array, the `app_specific_configuration_path` file
 and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad
-taken out does go away. Rules added with `float-rule`,
+taken out does go away. `layout_rules` is not such an array: it stays, and `{}`
+empties it. `monitor_index_preferences`, `display_index_preferences` and a
+single colour inside `border_colours` go when they are taken out. Rules added with `float-rule`,
 `ignore-rule`, `manage-rule` and `workspace-rule` survive the reload and stay
 until the daemon stops.
 
