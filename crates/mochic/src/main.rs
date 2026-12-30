@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mochi_client::{
-    Command, Error, Response,
+    Command, Error, QueryTarget, Response,
     cli::{Cli, Cmd},
 };
 use mochi_core::config::Config;
@@ -61,7 +61,7 @@ fn real_main() -> std::process::ExitCode {
 
     // `check` answers with an exit code rather than a message, because a file
     // that does not check is not this program failing, it is the answer. It is
-    // also the one command that never touches the pipe, so it still works when
+    // also the one command that never needs the pipe, so it still works when
     // the desktop is broken, which is the only moment anybody runs it. The
     // shared grammar refuses to bind it to a key, along with the other
     // commands that never reach the daemon.
@@ -410,18 +410,7 @@ fn start(
     no_hotkeys: bool,
     dry_run: bool,
 ) -> Result<()> {
-    let mut args = Vec::new();
-    if let Some(path) = config {
-        args.push("--config".to_owned());
-        args.push(path.display().to_string());
-    }
-    if let Some(path) = hotkeys {
-        args.push("--hotkeys".to_owned());
-        args.push(path.display().to_string());
-    }
-    if no_hotkeys {
-        args.push("--no-hotkeys".to_owned());
-    }
+    let args = daemon_args(config, hotkeys, no_hotkeys);
     if !dry_run
         && !no_hotkeys
         && hotkeys.is_none()
@@ -454,6 +443,30 @@ fn start(
         );
     }
     Ok(())
+}
+
+/// The switches `start` hands the daemon.
+fn daemon_args(config: Option<&Path>, hotkeys: Option<&Path>, no_hotkeys: bool) -> Vec<String> {
+    // Absolute, so the daemon reports the file it reads in full and `check` can compare it.
+    let full = |path: &Path| {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .display()
+            .to_string()
+    };
+    let mut args = Vec::new();
+    if let Some(path) = config {
+        args.push("--config".to_owned());
+        args.push(full(path));
+    }
+    if let Some(path) = hotkeys {
+        args.push("--hotkeys".to_owned());
+        args.push(full(path));
+    }
+    if no_hotkeys {
+        args.push("--no-hotkeys".to_owned());
+    }
+    args
 }
 
 /// The files a switch or a variable names that are not there, each with the full path looked for.
@@ -854,7 +867,8 @@ fn check(explicit: Option<&Path>, json: bool) -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let run = check_run(&path, source, explicit.is_none());
+    let mut run = check_run(&path, source, explicit.is_none());
+    add_daemon_warnings(&mut run, explicit.is_none().then_some(path.as_path()));
 
     let label = run.label;
     println!("checking {label}\n  ({})", run.source);
@@ -877,12 +891,100 @@ fn check(explicit: Option<&Path>, json: bool) -> std::process::ExitCode {
     report(&label, run.found)
 }
 
+/// How long `check` waits for a running daemon to say which files it reads.
+const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The files a running daemon reads, as it reports them.
+#[derive(Debug, Default)]
+struct DaemonFiles {
+    /// The configuration file, when the daemon answered `query config-path`.
+    config: Option<PathBuf>,
+    /// The hotkey file, when the daemon answered `hotkeys`: `Some(None)` binds no file.
+    hotkeys: Option<Option<PathBuf>>,
+}
+
+/// Asks a running daemon which files it reads. `None` when none answers in time.
+fn running_daemon_files() -> Option<DaemonFiles> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let config = match mochi_client::send(&Command::Query {
+            target: QueryTarget::ConfigPath,
+        }) {
+            Err(Error::NotRunning) => return,
+            Ok(Response::Query { answer }) => answer.as_str().map(PathBuf::from),
+            _ => None,
+        };
+        let hotkeys = match mochi_client::send(&Command::Hotkeys) {
+            Ok(Response::Hotkeys { hotkeys }) => Some(
+                hotkeys
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from),
+            ),
+            _ => None,
+        };
+        let _ = tx.send(DaemonFiles { config, hotkeys });
+    });
+    rx.recv_timeout(DAEMON_WAIT).ok()
+}
+
+/// Puts first among the warnings which files a running daemon reads, when they are others.
+fn add_daemon_warnings(run: &mut CheckRun, config: Option<&Path>) {
+    if run.app_rules {
+        return;
+    }
+    if let Some(daemon) = running_daemon_files() {
+        let said = daemon_file_warnings(config, hotkey_path().as_deref(), &daemon);
+        run.found.warnings.splice(0..0, said);
+    }
+}
+
+/// What `check` says when the running daemon reads other files than the ones checked.
+///
+/// `config` is `None` when the file was named on the command line: then it is
+/// not presented as the daemon's file, and only the hotkey file is compared.
+fn daemon_file_warnings(
+    config: Option<&Path>,
+    hotkeys: Option<&Path>,
+    daemon: &DaemonFiles,
+) -> Vec<String> {
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+    };
+    let mut said = Vec::new();
+    if let (Some(checked), Some(running)) = (config, daemon.config.as_deref())
+        && !same(checked, running)
+    {
+        said.push(format!(
+            "the running Mochi reads {}, not this file; `mochic check \"{}\"` checks that one.",
+            running.display(),
+            running.display()
+        ));
+    }
+    match (hotkeys, &daemon.hotkeys) {
+        (Some(checked), Some(None)) => said.push(format!(
+            "the running Mochi was started with --no-hotkeys, so it binds no key from {}.",
+            checked.display()
+        )),
+        (checked, Some(Some(running))) if checked.is_none_or(|c| !same(c, running)) => {
+            said.push(format!(
+                "the running Mochi reads the hotkey file {}, not the one checked here.",
+                running.display()
+            ));
+        }
+        _ => {}
+    }
+    said
+}
+
 /// The document `check --json` prints, or the error document when there is no
 /// configuration path at all. `mochic mcp` answers with the same one.
 fn check_document(explicit: Option<&Path>) -> std::result::Result<CheckOutput, ErrorOutput> {
     let (path, source) = resolve_config_path(explicit)
         .map_err(|e| ErrorOutput::new(ErrorCode::Config, format!("{e:#}")))?;
-    let run = check_run(&path, source, explicit.is_none());
+    let mut run = check_run(&path, source, explicit.is_none());
+    add_daemon_warnings(&mut run, explicit.is_none().then_some(path.as_path()));
     let kind = if run.app_rules {
         CheckKind::AppRules
     } else {
@@ -2953,6 +3055,116 @@ mod tests {
         assert_eq!(
             legacy.ok().as_deref(),
             Some("alt + h : mochic focus left\n")
+        );
+    }
+
+    #[test]
+    fn check_says_which_files_a_running_mochi_reads_when_they_are_others() {
+        let dir = std::env::temp_dir().join(format!("mochic-daemonfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["mochi.json", "trial.json", "hotkeys", "trial-keys"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let (config, trial) = (dir.join("mochi.json"), dir.join("trial.json"));
+        let (keys, trial_keys) = (dir.join("hotkeys"), dir.join("trial-keys"));
+        let running = DaemonFiles {
+            config: Some(trial.clone()),
+            hotkeys: Some(Some(trial_keys.clone())),
+        };
+        let other = daemon_file_warnings(Some(&config), Some(&keys), &running);
+        let named = daemon_file_warnings(None, Some(&keys), &running);
+        let same = daemon_file_warnings(
+            Some(&dir.join(".").join("mochi.json")),
+            Some(&keys),
+            &DaemonFiles {
+                config: Some(config.clone()),
+                hotkeys: Some(Some(keys.clone())),
+            },
+        );
+        let keyless = daemon_file_warnings(
+            Some(&config),
+            Some(&keys),
+            &DaemonFiles {
+                config: Some(config.clone()),
+                hotkeys: Some(None),
+            },
+        );
+        let silent = daemon_file_warnings(Some(&config), Some(&keys), &DaemonFiles::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(other.len(), 2, "{other:?}");
+        assert!(
+            other[0].contains(&trial.display().to_string()),
+            "the configuration the daemon reads is named: {other:?}"
+        );
+        assert!(
+            other[1].contains(&trial_keys.display().to_string()),
+            "the hotkey file the daemon reads is named: {other:?}"
+        );
+        assert_eq!(
+            named.len(),
+            1,
+            "a file named on the command line is not the daemon's: {named:?}"
+        );
+        assert!(same.is_empty(), "the same file is the same file: {same:?}");
+        assert!(
+            keyless.len() == 1 && keyless[0].contains("--no-hotkeys"),
+            "{keyless:?}"
+        );
+        assert!(
+            silent.is_empty(),
+            "a daemon that did not say has nothing to compare: {silent:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_default_file_matches_the_daemons_whatever_the_case() {
+        let running = DaemonFiles {
+            config: Some(PathBuf::from(r"C:\Users\Trial\mochi.json")),
+            hotkeys: Some(Some(PathBuf::from(r"C:\Users\Trial\.config\mochi\hotkeys"))),
+        };
+        let said = daemon_file_warnings(
+            Some(Path::new(r"c:\users\trial\mochi.json")),
+            Some(Path::new(r"C:\Users\Trial\.config\mochi\hotkeys")),
+            &running,
+        );
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn check_without_a_daemon_asks_nothing_and_waits_for_nothing() {
+        if mochi_client::is_running() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let answer = running_daemon_files();
+        if answer.is_none() {
+            assert!(started.elapsed() < DAEMON_WAIT, "{:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn start_hands_the_daemon_its_files_in_full() {
+        let args = daemon_args(
+            Some(Path::new("trial.json")),
+            Some(Path::new("trial-keys")),
+            false,
+        );
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            args,
+            [
+                "--config".to_owned(),
+                here.join("trial.json").display().to_string(),
+                "--hotkeys".to_owned(),
+                here.join("trial-keys").display().to_string(),
+            ],
+            "a relative name is read from this folder, and the daemon reports it so"
+        );
+        assert_eq!(daemon_args(None, None, true), ["--no-hotkeys"]);
+        assert!(
+            daemon_args(None, None, false).is_empty(),
+            "a plain start hands over nothing"
         );
     }
 
