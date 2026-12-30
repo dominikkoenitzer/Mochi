@@ -394,10 +394,22 @@ pub fn path_without(raw: &str, dir: &str, expand: &dyn Fn(&str) -> String) -> Op
     (kept.len() != entries.len()).then(|| kept.join(";"))
 }
 
+/// Doubles every quote that ends a single quoted PowerShell string: `'` and U+2018 to U+201B.
+fn single_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The Run value scripts\autostart.ps1 -Enable writes, word for word, so that
 /// script reports it as registered and its -Disable removes it.
 pub fn autostart_command(mochic: &Path) -> String {
-    let quoted = mochic.display().to_string().replace('\'', "''");
+    let quoted = single_quoted(&mochic.display().to_string());
     format!(
         "powershell.exe -NoProfile -WindowStyle Hidden -Command \"Start-Process -FilePath '{quoted}' -ArgumentList 'start' -WindowStyle Hidden\""
     )
@@ -410,7 +422,7 @@ pub fn repoint_watchdog(mochic: &Path) -> String {
     let (program, arguments) = command.split_once(' ').unwrap_or((&command, ""));
     format!(
         "Set-ScheduledTask -TaskName '{WATCHDOG_TASK}' -Action (New-ScheduledTaskAction -Execute '{program}' -Argument '{}') -ErrorAction Stop | Out-Null",
-        arguments.replace('\'', "''")
+        single_quoted(arguments)
     )
 }
 
@@ -1005,6 +1017,43 @@ mod tests {
             r#"powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath 'C:\Users\o''neil\bin\mochic.exe' -ArgumentList 'start' -WindowStyle Hidden""#
         );
         assert!(runs_mochic(&command));
+    }
+
+    #[test]
+    fn typographic_apostrophes_in_the_path_are_doubled_like_a_plain_one() {
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let command = autostart_command(Path::new(&format!(r"C:\{quote}\mochic.exe")));
+            assert!(
+                command.contains(&format!(r"'C:\{quote}{quote}\mochic.exe'")),
+                "{command}"
+            );
+        }
+        let mochic = Path::new(r"C:\Users\Zoë’s PC\bin\mochic.exe");
+        assert_eq!(
+            autostart_command(mochic),
+            r#"powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath 'C:\Users\Zoë’’s PC\bin\mochic.exe' -ArgumentList 'start' -WindowStyle Hidden""#
+        );
+        let watchdog = repoint_watchdog(mochic);
+        assert!(watchdog.contains(r"-FilePath ''C:\Users\Zoë’’’’s PC\bin\mochic.exe''"));
+        let escape = r#"-replace "(['\u2018-\u201B])", '$1$1'"#;
+        for (name, script, uses) in [
+            (
+                "autostart.ps1",
+                include_str!("../../../scripts/autostart.ps1"),
+                2,
+            ),
+            (
+                "install.ps1",
+                include_str!("../../../scripts/install.ps1"),
+                1,
+            ),
+        ] {
+            assert_eq!(
+                script.matches(escape).count(),
+                uses,
+                "{name} doubles only '"
+            );
+        }
     }
 
     #[test]

@@ -486,7 +486,7 @@ function Get-ShortcutPath {
 # it as already registered and its -Disable removes it.
 function Get-AutostartCommand {
     param([Parameter(Mandatory)][string] $Mochic)
-    $quoted = $Mochic.Replace("'", "''")
+    $quoted = $Mochic -replace "(['\u2018-\u201B])", '$1$1'
     $inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden"
     return "powershell.exe -NoProfile -WindowStyle Hidden -Command `"$inner`""
 }

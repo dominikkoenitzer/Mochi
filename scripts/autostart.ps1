@@ -170,7 +170,7 @@ function Get-MochiCommand {
     # and because the launcher is hidden nobody ever sees the error: Mochi just
     # never starts at login. Doubling it is how a single quoted string escapes
     # one.
-    $quoted = $MochicPath.Replace("'", "''")
+    $quoted = $MochicPath -replace "(['\u2018-\u201B])", '$1$1'
     $inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden"
     return "powershell.exe -NoProfile -WindowStyle Hidden -Command `"$inner`""
 }
@@ -458,7 +458,7 @@ function Enable-MochiWatchdog {
     # it a console: pointing the task straight at it opened a terminal window
     # on the desktop every five minutes, which Mochi then briefly tiled and
     # dropped again. A watchdog nobody can see is the whole point of one.
-    $quoted = $MochicPath.Replace("'", "''")
+    $quoted = $MochicPath -replace "(['\u2018-\u201B])", '$1$1'
     $inner = "Start-Process -FilePath '$quoted' -ArgumentList 'start' -WindowStyle Hidden"
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -WindowStyle Hidden -Command `"$inner`""
