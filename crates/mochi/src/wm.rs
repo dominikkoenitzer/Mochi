@@ -628,6 +628,8 @@ impl Scratchpad {
 #[derive(Debug, Clone)]
 struct RedrawBatch {
     windows: Vec<Hwnd>,
+    /// Those of them Windows had maximized when they went down.
+    maximized: HashSet<Hwnd>,
 }
 
 /// What was focused, so a change can be announced to the subscribers.
@@ -3864,21 +3866,32 @@ impl WindowManager {
 
     /// Minimizes `windows` and has them restored a moment later, without
     /// activating anything, so the keyboard stays where the user has it.
+    ///
+    /// The restore that leaves the activation alone brings a maximized window
+    /// back at its normal size. So a maximized one that still holds the
+    /// keyboard once its minimize has landed gets the restore that keeps its
+    /// maximize, which moves nothing.
     fn start_redraw(&mut self, windows: Vec<Hwnd>) {
         if windows.is_empty() {
             return;
         }
         let mut minimized = Vec::new();
+        let mut maximized = HashSet::new();
         for hwnd in windows {
             // Marked first. The minimize comes back as an event, and this is
             // what tells that handler the minimize was Mochi's own, so the
             // window keeps its place in the layout.
             self.ask([hwnd]);
             self.minimized.insert(hwnd);
+            // Read before the minimize: a minimized window reads as not maximized.
+            let was_maximized = self.platform.is_maximized(hwnd);
             match self.platform.show(hwnd, ShowState::MinimizeNoActivate) {
                 Ok(()) => {
                     self.minimize_unseen.insert(hwnd);
                     minimized.push(hwnd);
+                    if was_maximized {
+                        maximized.insert(hwnd);
+                    }
                 }
                 Err(e) => {
                     self.minimized.remove(&hwnd);
@@ -3891,8 +3904,13 @@ impl WindowManager {
         }
         self.next_redraw += 1;
         let batch = self.next_redraw;
-        self.redraws
-            .insert(batch, RedrawBatch { windows: minimized });
+        self.redraws.insert(
+            batch,
+            RedrawBatch {
+                windows: minimized,
+                maximized,
+            },
+        );
         self.send_later(REDRAW_MINIMIZED_FOR, Event::Redraw(Redraw::Restore(batch)));
     }
 
@@ -3911,7 +3929,16 @@ impl WindowManager {
                 continue;
             }
             self.ask([hwnd]);
-            match self.platform.show(hwnd, ShowState::RestoreNoActivate) {
+            // Only once its minimize has landed: a restore queued behind a busy window could activate it after the user moved on.
+            let state = if redraw.maximized.contains(&hwnd)
+                && !self.minimize_unseen.contains(&hwnd)
+                && self.platform.is_minimized(hwnd)
+            {
+                self.restore_state(hwnd).0
+            } else {
+                ShowState::RestoreNoActivate
+            };
+            match self.platform.show(hwnd, state) {
                 Ok(()) => self.note_return(hwnd, false),
                 Err(e) => tracing::debug!(%hwnd, error = %e, "could not restore a redrawn window"),
             }
@@ -7248,7 +7275,8 @@ mod tests {
         }
 
         fn is_maximized(&self, hwnd: Hwnd) -> bool {
-            self.zoomed.lock().unwrap().contains(&hwnd)
+            // Like `IsZoomed`, false while minimized; the window remembers it.
+            !self.is_minimized(hwnd) && self.zoomed.lock().unwrap().contains(&hwnd)
         }
         fn window_shape(&self, hwnd: Hwnd) -> Option<crate::platform::WindowShape> {
             self.windows
@@ -7374,6 +7402,15 @@ mod tests {
             if taken_away || !self.stays_hidden.lock().unwrap().contains(&hwnd) {
                 let mut windows = self.windows.lock().unwrap();
                 if let Some(w) = windows.iter_mut().find(|w| w.hwnd == hwnd) {
+                    // `SW_SHOWNOACTIVATE` brings a minimized window back at its normal size.
+                    if w.minimized
+                        && matches!(
+                            state,
+                            ShowState::RestoreNoActivate | ShowState::ShowNoActivate
+                        )
+                    {
+                        self.zoomed.lock().unwrap().retain(|other| *other != hwnd);
+                    }
                     match state {
                         ShowState::Hide => w.visible = false,
                         ShowState::Minimize | ShowState::MinimizeNoActivate => w.minimized = true,
@@ -13979,6 +14016,57 @@ alt + j : focus down
         assert!(
             !wm.state().is_managed(WindowId(1)),
             "the user's own minimize was taken for Mochi's"
+        );
+    }
+
+    /// A busy window has not even run its minimize when the restore goes out.
+    /// A restore that activates could land after the user moved on.
+    #[test]
+    fn a_maximized_window_whose_minimize_has_not_landed_gets_the_restore_that_does_not_activate() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Browser"), notepad(2, "Notes")], Hwnd(1));
+        platform.user_maximizes(Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        wm.on_event(Event::Redraw(Redraw::DisplaysSettled(1)));
+        let restore = next_redraw_step(&wm, |step| matches!(step, Redraw::Restore(_)));
+        wm.on_event(Event::Redraw(restore));
+
+        assert_eq!(
+            platform.shows.lock().unwrap().last(),
+            Some(&(Hwnd(1), ShowState::RestoreNoActivate)),
+            "a restore that activates went to a window that had not answered"
+        );
+    }
+
+    /// The browser in front is maximized when the displays change. The redraw
+    /// puts it down and back up, and it comes back as the user left it.
+    #[test]
+    fn a_maximized_window_in_front_comes_out_of_the_redraw_maximized() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Browser"), notepad(2, "Notes")], Hwnd(1));
+        platform.user_maximizes(Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        assert!(is_maximized_here(&wm), "the model did not follow");
+        platform.focused.lock().unwrap().clear();
+
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        wm.on_event(Event::Redraw(Redraw::DisplaysSettled(1)));
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(1));
+        let restore = next_redraw_step(&wm, |step| matches!(step, Redraw::Restore(_)));
+        wm.on_event(Event::Redraw(restore));
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+
+        assert!(
+            platform.is_maximized(Hwnd(1)),
+            "it came back at its normal size"
+        );
+        assert!(is_maximized_here(&wm), "the model lost the maximize");
+        assert!(
+            platform.focused.lock().unwrap().is_empty(),
+            "the redraw moved the keyboard"
         );
     }
 
