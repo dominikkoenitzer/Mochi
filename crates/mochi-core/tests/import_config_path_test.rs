@@ -43,3 +43,13 @@ fn percent_spellings_are_expanded_before_the_file_is_looked_for() {
     let test = body.find("Test-Path -LiteralPath $expanded").unwrap();
     assert!(percent < test);
 }
+
+#[test]
+fn a_null_or_empty_path_is_not_handed_to_test_path() {
+    // Windows PowerShell 5.1 stops the whole import when Test-Path gets an empty string.
+    let body = convert_config();
+    assert!(
+        body.contains("if ($expanded -and (Test-Path -LiteralPath $expanded))"),
+        "an empty path reaches Test-Path"
+    );
+}

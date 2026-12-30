@@ -248,7 +248,7 @@ function Convert-Config {
                 if ($value) { $value } else { $match.Value }
             })
             $expanded = [Environment]::ExpandEnvironmentVariables($expanded) -replace '/', '\'
-            if (Test-Path -LiteralPath $expanded) {
+            if ($expanded -and (Test-Path -LiteralPath $expanded)) {
                 Write-Detail "   the file is there, the applications.json format is read as is"
             } else {
                 Write-Detail "   the file is missing, drop the key or fix the path"
