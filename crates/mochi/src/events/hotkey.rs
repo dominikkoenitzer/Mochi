@@ -157,7 +157,7 @@ thread_local! {
     static SWITCH_KEY: Cell<Option<Key>> = const { Cell::new(None) };
     /// Where a match is reported.
     static SENDER: RefCell<Option<EventSender>> = const { RefCell::new(None) };
-    /// What the hook did with the last press of each key that is down.
+    /// Whether the hook has swallowed every press of each key that is down.
     ///
     /// A release has to go the same way its press went, and *both* directions
     /// have to be recorded to know which way that was.
@@ -169,7 +169,7 @@ thread_local! {
     /// first press leaves that key **latched down** in it. The application goes
     /// on repeating a character until the key is pressed again. The mirror case
     /// is a plain key held while Alt is pressed, which starts matching
-    /// half way through.
+    /// half way through. Its release is owed to the application all the same.
     ///
     /// Sixteen slots is more than a keyboard can report at once. A press that
     /// does not fit is never swallowed: see [`record_press`].
@@ -314,9 +314,7 @@ fn record_press(vk: u16, swallowed: bool, time: u32, window: u32) -> Option<bool
         let mut keys = cell.borrow_mut();
         if let Some(slot) = keys.iter_mut().find(|slot| slot.0 == vk) {
             let repeat = time.wrapping_sub(slot.2) <= window;
-            // The last press wins: a key that has changed sides while held is
-            // exactly the case that strands a release.
-            *slot = (vk, swallowed, time);
+            *slot = (vk, still_swallowed(slot.1, swallowed, repeat), time);
             return Some(!repeat);
         }
         if !keys.iter().any(|slot| slot.0 == 0) {
@@ -334,6 +332,16 @@ fn record_press(vk: u16, swallowed: bool, time: u32, window: u32) -> Option<bool
         *slot = (vk, swallowed, time);
         Some(true)
     })
+}
+
+/// Whether a held key's release stays swallowed: only while none of its presses was passed on.
+const fn still_swallowed(before: bool, swallowed: bool, repeat: bool) -> bool {
+    // A fresh press starts over: the slot may be left from a lost release.
+    if repeat {
+        before && swallowed
+    } else {
+        swallowed
+    }
 }
 
 /// Frees the slots of keys that have not gone down within `window` of `now`.
@@ -1250,10 +1258,13 @@ mod tests {
         );
 
         // And the mirror: a plain key held while Alt is pressed starts
-        // matching half way through, and its release belongs to Mochi.
+        // matching half way through, and its release is still the application's.
         assert_eq!(record_press(0x51, false, 1_000, WINDOW), Some(true));
         assert_eq!(record_press(0x51, true, 1_030, WINDOW), Some(false));
-        assert!(take_press(0x51));
+        assert!(
+            !take_press(0x51),
+            "the release was swallowed after the application was given the press"
+        );
     }
 
     #[test]
@@ -1505,6 +1516,83 @@ mod tests {
                 "a press after a lost release was held as a repeat: {presses:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_passed_key_that_starts_matching_while_held_gets_its_release() {
+        let bindings = bindings(
+            "alt + j : focus down\n\
+             alt + k : focus up\n\
+             alt + shift + s : mode resize\n\
+             mode resize {\n\
+                 l : resize-axis horizontal increase\n\
+                 esc : mode default\n\
+             }\n",
+        );
+        let down = |mode: &mut ModeState, key: &str, time| {
+            swallowed_down(&bindings, mode, key.parse().unwrap(), time)
+        };
+        let vk = |key: &str| key.parse::<Trigger>().unwrap().key.vk();
+
+        // j held and typed, then Alt goes down and its repeats are alt + j.
+        let mut mode = ModeState::new();
+        assert_eq!(down(&mut mode, "j", 1_000), Press::Theirs);
+        assert_eq!(down(&mut mode, "j", 1_500), Press::Theirs);
+        assert!(matches!(down(&mut mode, "alt + j", 1_533), Press::Run(_)));
+        assert!(matches!(down(&mut mode, "alt + j", 1_566), Press::Run(_)));
+        assert!(
+            !take_press(vk("j")),
+            "j was left held down in the application"
+        );
+
+        // Two keys at once, both typed and then both matching.
+        assert_eq!(down(&mut mode, "j", 2_000), Press::Theirs);
+        assert_eq!(down(&mut mode, "k", 2_010), Press::Theirs);
+        assert!(matches!(down(&mut mode, "alt + j", 2_500), Press::Run(_)));
+        assert!(matches!(down(&mut mode, "alt + k", 2_510), Press::Run(_)));
+        assert!(
+            !take_press(vk("k")),
+            "k was left held down in the application"
+        );
+        assert!(
+            !take_press(vk("j")),
+            "j was left held down in the application"
+        );
+
+        // l held and typed, then a hotkey enters a mode that binds l.
+        assert_eq!(down(&mut mode, "l", 3_000), Press::Theirs);
+        assert!(matches!(
+            down(&mut mode, "alt + shift + s", 3_100),
+            Press::Run(_)
+        ));
+        assert_eq!(bindings.mode_name(mode.active()), "resize");
+        assert!(matches!(down(&mut mode, "l", 3_500), Press::Run(_)));
+        assert!(
+            !take_press(vk("l")),
+            "l was left held down in the application"
+        );
+        assert!(
+            take_press(vk("s")),
+            "the key that switched the mode was swallowed"
+        );
+
+        // A key swallowed from its first press keeps its release swallowed.
+        let mut mode = ModeState::new();
+        assert!(matches!(down(&mut mode, "alt + j", 4_000), Press::Run(_)));
+        assert!(matches!(down(&mut mode, "alt + j", 4_500), Press::Run(_)));
+        assert!(take_press(vk("j")));
+    }
+
+    #[test]
+    fn a_release_stays_swallowed_only_while_every_press_was() {
+        // A fresh press decides alone, whatever a lost release left behind.
+        assert!(still_swallowed(false, true, false));
+        assert!(!still_swallowed(true, false, false));
+        // A repeat can only hand the release to the application, never take it back.
+        assert!(still_swallowed(true, true, true));
+        assert!(!still_swallowed(true, false, true));
+        assert!(!still_swallowed(false, true, true));
+        assert!(!still_swallowed(false, false, true));
     }
 
     #[test]
