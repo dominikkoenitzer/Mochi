@@ -163,13 +163,14 @@
     "code": "{\n  \"mcpServers\": {\n    \"mochi\": {\n      \"command\": \"C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\Programs\\\\Mochi\\\\bin\\\\mochic.exe\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
   },
   "new": {
-    "version": "0.1.37",
+    "version": "0.1.38",
     "items": [
-      "Mochi no longer touches a window of another program that got the number of a closed one.",
-      "Tiling a floating window over a maximized one keeps it on screen.",
-      "A misspelt block in the hotkey file no longer takes single letters away from you.",
-      "An unpacked copy brings the default hotkeys at its first start. Keep them off with <code>--no-hotkeys</code>.",
-      "A list where the settings want an object is refused now. <code>mochic check</code> names the line."
+      "When the last tile closes or moves away, the floating window that is left gets the focus.",
+      "A new tile that opens behind a monocle no longer takes the keys from a floating window.",
+      "After you follow a window to a screen with a maximized one, the keys go to the window in front.",
+      "With one screen pinned in the settings, the others keep their own places.",
+      "<code>mochic check</code> reports a rule written as an empty list, which matches no window.",
+      "Uninstall no longer risks losing the login entry another program had under the same name."
     ]
   },
   "requirements": [
