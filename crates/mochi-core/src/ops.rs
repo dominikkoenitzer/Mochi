@@ -4496,6 +4496,29 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_coming_back_with_the_keyboard_ends_a_maximize_there() {
+        let mut state = with_windows(2);
+        let none = std::iter::empty();
+        let (_, place) = state.lend_tile(WindowId(1), 1, true, none).unwrap();
+        // Meanwhile the other window is maximized on the first screen.
+        state.focus_window(WindowId(2)).unwrap();
+        state.toggle_maximize().unwrap();
+        assert!(state.workspace(0, 0).unwrap().is_maximized());
+
+        let changes = state
+            .return_tile(WindowId(1), 0, place.as_ref(), true)
+            .unwrap();
+        let workspace = state.workspace(0, 0).unwrap();
+        assert!(
+            !workspace.is_maximized(),
+            "the window with the keyboard went in behind a maximize: {changes:?}"
+        );
+        assert!(state.visible_window_ids().contains(&WindowId(1)));
+        assert_eq!(focused(&state), Some(WindowId(1)));
+        assert_eq!(changes.restore, vec![WindowId(2)], "{changes:?}");
+    }
+
+    #[test]
     fn focusing_a_window_under_a_maximize_releases_it() {
         let mut state = with_windows(3);
         state.toggle_maximize().unwrap();
