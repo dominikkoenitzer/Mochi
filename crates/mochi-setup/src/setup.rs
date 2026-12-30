@@ -350,7 +350,7 @@ fn give_windows_back(layout: &Layout) -> Result<Option<String>, String> {
         .filter(|(entry, window)| entry.off_screen && window.hidden)
         .map(|(_, window)| window.title)
         .collect();
-    Ok(plan::left_hidden(&titles))
+    Ok(plan::given_back(&before, &titles))
 }
 
 /// The windows of the record that still exist, as they are right now.

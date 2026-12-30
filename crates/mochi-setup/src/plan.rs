@@ -700,6 +700,18 @@ pub fn left_hidden(titles: &[String]) -> Option<String> {
     ))
 }
 
+/// The closing line after a start when the list was damaged: nobody can say whether Mochi found every window in it.
+pub const UNREAD_HIDDEN: &str =
+    "Mochi's list of hidden windows was damaged, so a window may still be hidden.";
+
+/// The closing line after a Mochi that started gave windows back, from the record as it was before.
+pub fn given_back(record: &Record, titles: &[String]) -> Option<String> {
+    match record {
+        Record::Damaged => Some(UNREAD_HIDDEN.to_owned()),
+        Record::Entries(_) => left_hidden(titles),
+    }
+}
+
 /// What an uninstall deletes, in order. Folders go only when they are empty
 /// by then, so nothing the user put there is lost.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,6 +1242,21 @@ mod tests {
         assert_eq!(
             left_hidden(&["Notes".into(), " ".into()]).as_deref(),
             Some("Still hidden, bring it back from the taskbar: Notes, a window without a title.")
+        );
+    }
+
+    #[test]
+    fn a_damaged_record_is_told_also_when_mochi_started() {
+        assert_eq!(
+            given_back(&Record::Damaged, &[]).as_deref(),
+            Some(UNREAD_HIDDEN),
+            "a damaged record may name windows that are still hidden"
+        );
+        let entries = Record::Entries(vec![recorded(1, true)]);
+        assert_eq!(given_back(&entries, &[]), None);
+        assert_eq!(
+            given_back(&entries, &["Notes".into()]),
+            left_hidden(&["Notes".into()])
         );
     }
 
