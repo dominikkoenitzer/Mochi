@@ -297,8 +297,12 @@ impl MatchingRule {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidRegex`] when a condition's pattern does not compile.
+    /// Returns [`Error::InvalidRegex`] when a condition's pattern does not compile,
+    /// and [`Error::EmptyRule`] for an empty composite rule.
     pub fn validate(&self) -> Result<()> {
+        if self.conditions().is_empty() {
+            return Err(Error::EmptyRule);
+        }
         self.conditions()
             .iter()
             .try_for_each(IdWithIdentifier::validate)
@@ -554,7 +558,7 @@ impl RuleSets {
     }
 
     /// Reports every rule that cannot do what it says: a broken regular
-    /// expression, or an empty identifier.
+    /// expression, an empty identifier, or an empty list.
     ///
     /// The rules stay in place. Use [`RuleSets::drop_invalid`] to remove them.
     #[must_use]

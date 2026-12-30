@@ -1314,13 +1314,15 @@ fn check_config_text(label: &str, text: &str) -> Findings {
         } else {
             names.push(pad.name.trim());
         }
-        let by_file_only = pad.rule.conditions().iter().all(|condition| {
-            matches!(
-                condition.kind,
-                mochi_core::rules::ApplicationIdentifier::Exe
-                    | mochi_core::rules::ApplicationIdentifier::Path
-            )
-        });
+        let conditions = pad.rule.conditions();
+        let by_file_only = !conditions.is_empty()
+            && conditions.iter().all(|condition| {
+                matches!(
+                    condition.kind,
+                    mochi_core::rules::ApplicationIdentifier::Exe
+                        | mochi_core::rules::ApplicationIdentifier::Path
+                )
+            });
         if by_file_only {
             found.warnings.push(format!(
                 concat!(
@@ -3116,6 +3118,26 @@ mod tests {
                 .iter()
                 .any(|warning| warning.starts_with("scratchpads[3] matches on the executable")),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_is_reported_as_a_rule_that_matches_nothing() {
+        let text = r#"{
+  "ignore_rules": [[]],
+  "scratchpads": [{ "name": "term", "match": [] }]
+}
+"#;
+        let found = check_config_text("mochi.json", text);
+        assert_eq!(found.errors.len(), 2, "{found:?}");
+        assert!(found.errors[0].starts_with("ignore_rules[0]:"), "{found:?}");
+        assert!(found.errors[1].starts_with("scratchpads[0]:"), "{found:?}");
+        assert!(
+            !found
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("executable alone")),
+            "a rule with no condition says nothing about the executable: {found:?}"
         );
     }
 

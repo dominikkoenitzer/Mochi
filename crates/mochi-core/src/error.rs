@@ -80,6 +80,10 @@ pub enum Error {
         kind: crate::rules::ApplicationIdentifier,
     },
 
+    /// A rule written as an empty list, which has no condition and names no window.
+    #[error("a rule is an empty list, which matches no window")]
+    EmptyRule,
+
     /// A `scratchpads` entry had no name, so no command could ever reach it.
     #[error("a scratchpad has an empty name, so no command can reach it")]
     EmptyScratchpadName,
