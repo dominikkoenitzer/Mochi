@@ -235,6 +235,12 @@ fn why_not_tiled(daemon: &dyn Daemon, p: WhyParams) -> Outcome {
         if matches!(place.spot, Spot::Floating) {
             why["floating"] = true.into();
         }
+        if state["paused"] == true {
+            why["paused"] = true.into();
+        }
+        if state["monitors"][place.monitor]["workspaces"][place.workspace]["tile"] == false {
+            why["tile"] = false.into();
+        }
         return Ok(why);
     }
     if state["foreground_window"].as_u64() == Some(hwnd) {
@@ -1668,6 +1674,29 @@ mod tests {
         assert_eq!(answer["managed"], true);
         assert_eq!(answer["workspace"], 1);
         assert_eq!(answer["floating"], true, "{answer}");
+    }
+
+    #[test]
+    fn why_says_from_the_state_when_nothing_is_tiled() {
+        let mut state = desktop(0, 0, 0, 0x10);
+        state["monitors"][0]["workspaces"][0]["tile"] = false.into();
+        let answer = why_not_tiled(
+            &Fake::with_states([state.clone()]),
+            WhyParams { window: Some(0x31) },
+        )
+        .unwrap();
+        assert_eq!(answer["tile"], false, "{answer}");
+        assert!(answer.get("paused").is_none(), "{answer}");
+
+        state["monitors"][0]["workspaces"][0]["tile"] = true.into();
+        state["paused"] = true.into();
+        let answer = why_not_tiled(
+            &Fake::with_states([state]),
+            WhyParams { window: Some(0x31) },
+        )
+        .unwrap();
+        assert_eq!(answer["paused"], true, "{answer}");
+        assert!(answer.get("tile").is_none(), "{answer}");
     }
 
     #[test]

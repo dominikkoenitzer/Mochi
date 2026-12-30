@@ -2068,6 +2068,18 @@ fn why_paragraph(why: &serde_json::Value) -> String {
                 number("monitor"),
                 number("workspace"),
             ));
+        } else if why.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+            out.push_str(&format!(
+                "Mochi manages this window, on monitor {}, workspace {}, and is paused, so it tiles nothing until mochic toggle-pause.\n",
+                number("monitor"),
+                number("workspace"),
+            ));
+        } else if why.get("tile").and_then(serde_json::Value::as_bool) == Some(false) {
+            out.push_str(&format!(
+                "Mochi manages this window, on monitor {}, workspace {}, and tiling is off for that workspace until mochic toggle-tiling.\n",
+                number("monitor"),
+                number("workspace"),
+            ));
         } else {
             out.push_str(&format!(
                 "Mochi is tiling this window, on monitor {}, workspace {}.\n",
@@ -2363,6 +2375,25 @@ mod tests {
         assert!(!out.contains("is tiling this window"), "{out}");
         assert!(out.contains("floating"), "{out}");
         assert!(out.contains("workspace 2"), "{out}");
+    }
+
+    #[test]
+    fn why_does_not_call_a_window_tiled_while_nothing_is_tiled() {
+        for (key, value, says) in [
+            ("tile", false, "mochic toggle-tiling"),
+            ("paused", true, "mochic toggle-pause"),
+        ] {
+            let mut why = serde_json::json!({
+                "hwnd": "0x1a2b", "title": "Inbox", "exe": "mail.exe",
+                "class": "Chrome_WidgetWin_1", "managed": true,
+                "monitor": 0, "workspace": 2,
+            });
+            why[key] = value.into();
+            let out = super::why_paragraph(&why);
+            assert!(!out.contains("is tiling this window"), "{out}");
+            assert!(out.contains("workspace 2"), "{out}");
+            assert!(out.contains(says), "{out}");
+        }
     }
 
     #[test]

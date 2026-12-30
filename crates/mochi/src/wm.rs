@@ -5561,6 +5561,13 @@ impl WindowManager {
             if self.is_floating(window_id(hwnd)) {
                 object.insert("floating".into(), true.into());
             }
+            // The names `state` already gives the pause and a workspace with tiling off.
+            if self.core.is_paused {
+                object.insert("paused".into(), true.into());
+            }
+            if !self.is_on_tiled_workspace(window_id(hwnd)) {
+                object.insert("tile".into(), false.into());
+            }
             return Response::Why { why };
         }
         object.insert("managed".into(), false.into());
@@ -10410,6 +10417,43 @@ alt + j : focus down
         let why = ask(&mut wm, 1);
         assert_eq!(why["managed"], true);
         assert!(why.get("floating").is_none(), "{why}");
+    }
+
+    #[test]
+    fn why_says_when_the_window_is_not_being_tiled_after_all() {
+        let (mut wm, _) = manager(vec![window(1, "One")]);
+        wm.foreground = Some(Hwnd(1));
+        let ask = |wm: &mut WindowManager| {
+            let (Response::Why { why }, _) = wm.handle_command(Command::Why) else {
+                panic!("why did not answer with an explanation");
+            };
+            why
+        };
+        let why = ask(&mut wm);
+        assert!(
+            why.get("tile").is_none() && why.get("paused").is_none(),
+            "{why}"
+        );
+
+        wm.handle_command(Command::ToggleTiling);
+        let why = ask(&mut wm);
+        assert_eq!(why["managed"], true);
+        assert_eq!(why["tile"], false, "{why}");
+        assert!(why.get("paused").is_none(), "{why}");
+
+        wm.handle_command(Command::ToggleTiling);
+        wm.handle_command(Command::TogglePause);
+        let why = ask(&mut wm);
+        assert_eq!(why["managed"], true);
+        assert_eq!(why["paused"], true, "{why}");
+        assert!(why.get("tile").is_none(), "{why}");
+
+        wm.handle_command(Command::TogglePause);
+        let why = ask(&mut wm);
+        assert!(
+            why.get("tile").is_none() && why.get("paused").is_none(),
+            "{why}"
+        );
     }
 
     #[test]

@@ -327,6 +327,8 @@ Fields marked "sometimes" are only there when they apply.
 | `workspace` | number, sometimes | The workspace it is on, when managed. |
 | `fullscreen_monitor` | number, sometimes | The monitor it holds fullscreen, when it does. |
 | `floating` | boolean, sometimes | Only there when true: it is managed and floats instead of being tiled. |
+| `paused` | boolean, sometimes | Only there when true: it is managed and management is paused, as `paused` in `state`. |
+| `tile` | boolean, sometimes | Only there when false: it is managed and tiling is off for its workspace, as `tile` in `state`. |
 | `reason` | string, sometimes | Why it is left alone, when not managed. One of the values below. |
 | `scratchpad` | string, sometimes | The scratchpad that holds it, when `reason` is `scratchpad`. |
 | `overridable` | boolean, sometimes | Only with a reason from the second table: whether a `manage_rules` entry or `manage-rule` may overrule it. |
