@@ -531,7 +531,10 @@ or Mochi restarts. Every rule array, the `app_specific_configuration_path` file
 and `scratchpads` are replaced as a whole, so a rule, rule file or scratchpad
 taken out does go away. `layout_rules` is not such an array: it stays, and `{}`
 empties it. `monitor_index_preferences`, `display_index_preferences` and a
-single colour inside `border_colours` go when they are taken out. Rules added with `float-rule`,
+single colour inside `border_colours` go when they are taken out.
+A rules file that cannot be read or parsed keeps the rules last read from it,
+and the reload answers with an error naming the file.
+Rules added with `float-rule`,
 `ignore-rule`, `manage-rule` and `workspace-rule` survive the reload and stay
 until the daemon stops.
 

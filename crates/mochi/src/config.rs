@@ -262,8 +262,54 @@ pub struct Loaded {
     pub app_rules: RuleSets,
     /// The community rule file that was read, for the log and for `state`.
     pub app_path: Option<PathBuf>,
+    /// Why the file `app_path` names gave no rules, when it could not be read or parsed.
+    pub app_problem: Option<String>,
+    /// Whether [`Loaded::keep_last_read`] put back the rules last read from that file.
+    pub app_rules_kept: bool,
     /// `false` when no configuration file existed and the defaults were used.
     pub present: bool,
+}
+
+/// The application rules last read, and the file they came from.
+#[derive(Debug, Clone)]
+pub struct AppRules {
+    /// The file, with its variables expanded.
+    pub path: PathBuf,
+    /// What was read from it.
+    pub rules: RuleSets,
+}
+
+impl Loaded {
+    /// Puts back the rules last read from this same file when it could not be read, and returns what to remember.
+    pub fn keep_last_read(&mut self, last: Option<AppRules>) -> Option<AppRules> {
+        let path = self.app_path.clone()?;
+        if self.app_problem.is_none() {
+            return Some(AppRules {
+                path,
+                rules: self.app_rules.clone(),
+            });
+        }
+        let last = last.filter(|last| last.path == path)?;
+        self.app_rules.clone_from(&last.rules);
+        self.app_rules_kept = true;
+        Some(last)
+    }
+
+    /// What is wrong with the rules file, without a full stop; `None` when it was read or none is named.
+    #[must_use]
+    pub fn app_problem_text(&self) -> Option<String> {
+        let problem = self.app_problem.as_ref()?;
+        let path = self.app_path.as_deref().unwrap_or(Path::new(""));
+        let in_force = if self.app_rules_kept {
+            "the rules last read from it stay in force"
+        } else {
+            "none of its rules are in force"
+        };
+        Some(format!(
+            "the application rules file {} {problem}, so {in_force}",
+            path.display()
+        ))
+    }
 }
 
 /// Reads `mochi.json` and, if it names one, the community rule file next to it.
@@ -276,7 +322,7 @@ pub struct Loaded {
 /// # Errors
 ///
 /// When the file exists and cannot be read or parsed. A broken community rule
-/// file is only logged, because it is not Mochi's file.
+/// file is not an error, because it is not Mochi's file: why is in [`Loaded::app_problem`].
 pub fn load(path: &Path) -> Result<Loaded> {
     if !path.exists() {
         tracing::info!(path = %path.display(), "no configuration file, using the defaults");
@@ -299,6 +345,8 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let mut loaded = Loaded {
         app_rules: RuleSets::new(),
         app_path: None,
+        app_problem: None,
+        app_rules_kept: false,
         present: true,
         config,
     };
@@ -315,17 +363,23 @@ pub fn load(path: &Path) -> Result<Loaded> {
                     );
                     loaded.app_rules = rules;
                 }
-                Err(e) => tracing::warn!(
+                Err(e) => {
+                    tracing::warn!(
+                        path = %app_path.display(),
+                        error = %e,
+                        "the application rules could not be parsed, ignoring them"
+                    );
+                    loaded.app_problem = Some(format!("could not be parsed: {e}"));
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
                     path = %app_path.display(),
                     error = %e,
-                    "the application rules could not be parsed, ignoring them"
-                ),
-            },
-            Err(e) => tracing::warn!(
-                path = %app_path.display(),
-                error = %e,
-                "the application rules could not be read, ignoring them"
-            ),
+                    "the application rules could not be read, ignoring them"
+                );
+                loaded.app_problem = Some(format!("could not be read: {e}"));
+            }
         }
         loaded.app_path = Some(app_path);
     }
@@ -751,6 +805,129 @@ mod tests {
         let path = dir.join("mochi.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert!(load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `mochi.json` in its own folder naming `apps.json` beside it, and that rule file.
+    fn config_with_rule_file(name: &str, rules: &[u8]) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mochi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps = dir.join("apps.json");
+        std::fs::write(&apps, rules).unwrap();
+        let path = dir.join("mochi.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{ "app_specific_configuration_path": "{}", "default_workspace_padding": 7 }}"#,
+                apps.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        (dir, path, apps)
+    }
+
+    const ONE_IGNORE: &[u8] =
+        br#"{ "Made Up": { "ignore": [{ "kind": "Exe", "id": "madeup.exe" }] } }"#;
+
+    #[test]
+    fn a_rule_file_that_went_bad_keeps_the_rules_last_read_and_says_why() {
+        let (dir, path, apps) = config_with_rule_file("rules-gone-bad", ONE_IGNORE);
+        let mut first = load(&path).unwrap();
+        assert_eq!(first.app_problem, None);
+        let last = first.keep_last_read(None);
+        assert_eq!(last.as_ref().map(|l| l.rules.ignore_rules.len()), Some(1));
+
+        let half_written = &ONE_IGNORE[..ONE_IGNORE.len() / 2];
+        let breakages: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| std::fs::remove_file(&apps).unwrap()),
+            ("half written", &|| {
+                std::fs::write(&apps, half_written).unwrap()
+            }),
+            ("a folder, not a file", &|| {
+                let _ = std::fs::remove_file(&apps);
+                std::fs::create_dir(&apps).unwrap();
+            }),
+        ];
+        for (what, break_it) in breakages {
+            let _ = std::fs::remove_dir(&apps);
+            std::fs::write(&apps, ONE_IGNORE).unwrap();
+            break_it();
+            let mut loaded = load(&path).unwrap();
+            assert_eq!(loaded.config.default_workspace_padding, Some(7), "{what}");
+            assert!(
+                loaded.app_problem.is_some(),
+                "{what}: no reason for the lost rules"
+            );
+            let kept = loaded.keep_last_read(last.clone());
+            assert_eq!(
+                loaded.app_rules.ignore_rules.len(),
+                1,
+                "{what}: the rules were lost"
+            );
+            let text = loaded.app_problem_text().unwrap();
+            assert!(text.contains(&apps.display().to_string()), "{what}: {text}");
+            assert!(
+                text.ends_with("the rules last read from it stay in force"),
+                "{text}"
+            );
+            // The same break twice still keeps them.
+            let mut again = load(&path).unwrap();
+            assert!(again.keep_last_read(kept).is_some(), "{what}, twice");
+            assert_eq!(again.app_rules.ignore_rules.len(), 1, "{what}, twice");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_file_never_read_or_named_anew_brings_no_old_rules_back() {
+        let (dir, path, apps) = config_with_rule_file("rules-other-path", b"{ \"Made Up\": ");
+        // A first start with a broken file: nothing to keep, and it says so.
+        let mut first = load(&path).unwrap();
+        assert!(first.keep_last_read(None).is_none());
+        assert!(first.app_rules.is_empty());
+        let text = first.app_problem_text().unwrap();
+        assert!(text.contains("could not be parsed"), "{text}");
+        assert!(text.ends_with("none of its rules are in force"), "{text}");
+
+        // Rules read from another file are not put back for this one.
+        let other = AppRules {
+            path: dir.join("other.json"),
+            rules: load_app_specific_configuration(std::str::from_utf8(ONE_IGNORE).unwrap())
+                .unwrap(),
+        };
+        let mut loaded = load(&path).unwrap();
+        assert!(loaded.keep_last_read(Some(other.clone())).is_none());
+        assert!(loaded.app_rules.is_empty());
+        assert!(!loaded.app_rules_kept);
+
+        // A configuration that names no rule file any more drops them too.
+        std::fs::write(&path, "{}").unwrap();
+        let mut loaded = load(&path).unwrap();
+        let same = AppRules {
+            path: apps.clone(),
+            ..other
+        };
+        assert!(loaded.keep_last_read(Some(same)).is_none());
+        assert!(loaded.app_rules.is_empty());
+        assert_eq!(loaded.app_problem_text(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_file_that_reads_replaces_the_rules_last_read() {
+        let (dir, path, apps) = config_with_rule_file("rules-replaced", ONE_IGNORE);
+        let mut first = load(&path).unwrap();
+        let last = first.keep_last_read(None);
+        std::fs::write(&apps, "{}").unwrap();
+        let mut loaded = load(&path).unwrap();
+        let now = loaded.keep_last_read(last);
+        assert!(
+            loaded.app_rules.is_empty(),
+            "an emptied file kept the old rules"
+        );
+        assert_eq!(now.map(|n| n.rules.len()), Some(0));
+        assert_eq!(loaded.app_problem_text(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

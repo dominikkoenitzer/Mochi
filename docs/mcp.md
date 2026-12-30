@@ -248,7 +248,8 @@ No arguments. Mochi re-reads its configuration file and its hotkey file.
 Answers with `ok` and `sent`, which is `["reload-configuration"]`. When Mochi
 refuses, for example because the file is broken, the tool answers with an
 error that carries Mochi's message. A hotkey file Mochi cannot read is
-answered with an error too, after the configuration is applied.
+answered with an error too, after the configuration is applied. So is an
+application rules file Mochi cannot read or parse.
 `check_config` shows what is wrong.
 
 ## Errors

@@ -772,6 +772,10 @@ pub struct WindowManager {
     /// logged. The visuals are already deliberately sticky across a reload for
     /// the same reason; rules were the one thing that was not.
     added_rules: Vec<(RuleDecision, MatchingRule)>,
+    /// The application rules last read, kept in force while their file cannot be read.
+    app_rules_read: Option<config::AppRules>,
+    /// Why the application rules file named in the configuration is not in use.
+    app_rules_problem: Option<String>,
     /// Workspace rules a `mochic` command added, rebuilt after every reload.
     added_workspace_rules: Vec<AddedRule>,
     /// The foreground window, as far as Mochi knows.
@@ -931,6 +935,8 @@ impl WindowManager {
             redraws: BTreeMap::new(),
             next_redraw: 0,
             added_rules: Vec::new(),
+            app_rules_read: None,
+            app_rules_problem: None,
             added_workspace_rules: Vec::new(),
             foreground: None,
             scratchpads: Vec::new(),
@@ -1207,14 +1213,16 @@ impl WindowManager {
 
     /// Reads `mochi.json`, applies it to the model and remembers the routing.
     ///
+    /// Answers why the application rules file is not in use; the rest of the configuration still applies.
+    ///
     /// # Errors
     ///
     /// When the file is there and does not parse. The previous configuration
     /// is kept, and the caller has to say so rather than report success for a
     /// file nothing was read from.
-    fn load_config(&mut self) -> Result<()> {
+    fn load_config(&mut self) -> Result<Option<String>> {
         let path = self.session.config_path.clone();
-        let loaded = match config::load(&path) {
+        let mut loaded = match config::load(&path) {
             Ok(loaded) => loaded,
             Err(e) => {
                 // `{e:#}` keeps the cause after the context, which is where
@@ -1224,6 +1232,8 @@ impl WindowManager {
             }
         };
 
+        self.app_rules_read = loaded.keep_last_read(self.app_rules_read.take());
+        self.app_rules_problem = loaded.app_problem_text();
         loaded.config.apply_to(&mut self.core);
         self.core.rules.extend(loaded.app_rules);
         // After the file and the community list, so a rule the user typed still
@@ -1279,7 +1289,7 @@ impl WindowManager {
             padding = self.core.default_workspace_padding,
             "configuration applied"
         );
-        Ok(())
+        Ok(self.app_rules_problem.clone())
     }
 
     /// The configured workspace rules, resolved against the monitors there
@@ -6688,13 +6698,13 @@ impl WindowManager {
     /// no `reload` is announced either: a subscriber that redraws on one would
     /// be redrawing for settings that never changed.
     ///
-    /// When no key could be read from the hotkey file, once the configuration is applied.
+    /// When the rules file cannot be read or parsed, or the hotkey file gives no key, once the configuration is applied.
     pub fn reload_config(&mut self) -> Result<()> {
         let path = self.session.config_path().to_path_buf();
         let before = self.focus();
         let loaded = self.load_config();
         let unreadable = self.reload_hotkeys();
-        loaded?;
+        let rules_problem = loaded?;
         self.notify(NotificationEvent::Reload {
             path: path.display().to_string(),
         });
@@ -6704,9 +6714,15 @@ impl WindowManager {
         // ignore rule for the window, hands its monitor back in the same pass.
         self.recheck_fullscreen("the configuration changed");
         self.retile();
-        match unreadable {
-            Some(reason) => Err(anyhow::anyhow!(reason)),
-            None => Ok(()),
+        let problems: Vec<String> = rules_problem
+            .map(|problem| format!("{problem}. The rest of the configuration was applied."))
+            .into_iter()
+            .chain(unreadable)
+            .collect();
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(problems.join(" ")))
         }
     }
 
@@ -12767,6 +12783,119 @@ alt + j : focus down
             "{message}"
         );
         assert!(message.ends_with(" at line 2 column 27"), "{message}");
+    }
+
+    /// A manager on a `mochi.json` whose `apps.json` beside it ignores `madeup.exe`.
+    fn manager_with_rule_file(name: &str) -> (WindowManager, Arc<FakePlatform>, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mochi-wm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps = dir.join("apps.json");
+        std::fs::write(&apps, RULE_FILE).unwrap();
+        let config = dir.join("mochi.json");
+        write_config_naming(&config, &apps, 10);
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "Editor")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = State::new(config.clone(), true);
+        let wm = WindowManager::new(Arc::clone(&platform) as Arc<dyn Platform>, tx, rx, session)
+            .unwrap();
+        (wm, platform, config, apps)
+    }
+
+    const RULE_FILE: &str =
+        r#"{ "Made Up": { "ignore": [{ "kind": "Exe", "id": "madeup.exe" }] } }"#;
+
+    fn write_config_naming(config: &Path, apps: &Path, padding: i32) {
+        let apps = apps.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            config,
+            format!(
+                r#"{{ "app_specific_configuration_path": "{apps}", "default_workspace_padding": {padding} }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Whether a `madeup.exe` window that opens now is tiled.
+    fn madeup_is_tiled(wm: &mut WindowManager, platform: &FakePlatform, hwnd: isize) -> bool {
+        let mut made_up = window(hwnd, "Made Up");
+        made_up.exe = "madeup.exe".into();
+        platform.windows.lock().unwrap().push(made_up);
+        wm.on_window_event(WindowEventKind::Created, Hwnd(hwnd));
+        wm.state().is_managed(window_id(Hwnd(hwnd)))
+    }
+
+    #[test]
+    fn a_reload_that_cannot_read_the_rule_file_keeps_its_rules_and_is_not_an_ok() {
+        let (mut wm, platform, config, apps) = manager_with_rule_file("rule-file-reload");
+        let shown = apps.display().to_string();
+        assert_eq!(wm.state().rules.ignore_rules.len(), 1);
+        let half_written = &RULE_FILE[..RULE_FILE.len() / 2];
+        let breakages: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| std::fs::remove_file(&apps).unwrap()),
+            ("half written", &|| {
+                std::fs::write(&apps, half_written).unwrap()
+            }),
+            ("unreadable", &|| {
+                std::fs::remove_file(&apps).unwrap();
+                std::fs::create_dir(&apps).unwrap();
+            }),
+        ];
+        let mut hwnd = 10;
+        for (padding, (what, break_it)) in (20..).zip(breakages) {
+            let _ = std::fs::remove_dir(&apps);
+            std::fs::write(&apps, RULE_FILE).unwrap();
+            break_it();
+            write_config_naming(&config, &apps, padding);
+
+            for _ in 0..2 {
+                let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+                let message = response.error_message().unwrap_or_default().to_owned();
+                assert!(message.contains(&shown), "{what}: answered {message:?}");
+                assert!(
+                    message.ends_with(
+                        "the rules last read from it stay in force. The rest of the configuration was applied."
+                    ),
+                    "{what}: {message}"
+                );
+                assert_eq!(wm.state().default_workspace_padding, padding, "{what}");
+                assert_eq!(
+                    wm.state().rules.ignore_rules.len(),
+                    1,
+                    "{what}: the rules went"
+                );
+                hwnd += 1;
+                assert!(!madeup_is_tiled(&mut wm, &platform, hwnd), "{what}");
+            }
+        }
+
+        // Mended, the reload is an Ok again.
+        let _ = std::fs::remove_dir(&apps);
+        std::fs::write(&apps, RULE_FILE).unwrap();
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.is_ok(), "{:?}", response.error_message());
+
+        // Another file that cannot be read brings none of the old rules along.
+        let other = apps.with_file_name("other.json");
+        write_config_naming(&config, &other, 30);
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        let message = response.error_message().unwrap_or_default().to_owned();
+        assert!(message.contains(&other.display().to_string()), "{message}");
+        assert!(
+            message.contains("none of its rules are in force"),
+            "{message}"
+        );
+        assert!(wm.state().rules.ignore_rules.is_empty());
+        hwnd += 1;
+        assert!(madeup_is_tiled(&mut wm, &platform, hwnd));
+
+        // Named again and still unreadable, the first file's old rules stay gone.
+        std::fs::remove_file(&apps).unwrap();
+        write_config_naming(&config, &apps, 30);
+        let (response, _) = wm.handle_command(Command::ReloadConfiguration);
+        assert!(response.error_message().is_some());
+        assert!(wm.state().rules.ignore_rules.is_empty());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 
     fn recorded(path: &Path) -> Vec<(isize, Option<HidingBehaviour>, String)> {
