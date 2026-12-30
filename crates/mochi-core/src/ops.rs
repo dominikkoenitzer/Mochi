@@ -1564,6 +1564,10 @@ impl State {
             if let Some(container) = target.focused_container_mut() {
                 container.add_window(window);
             }
+            // A floating window that had the focus gives it up, unless a monocle hides the new one.
+            if !target.is_monocle() {
+                target.focus_window(id);
+            }
         } else {
             let at = if target.containers().is_empty() {
                 0
@@ -2064,6 +2068,63 @@ mod tests {
         let workspace = state.workspace(0, 0).unwrap();
         assert_eq!(workspace.containers().len(), 1);
         assert_eq!(workspace.containers().get(0).unwrap().len(), 2);
+        assert_eq!(focused(&state), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn a_window_stacked_while_a_floating_one_has_focus_takes_the_focus() {
+        let mut state = state();
+        state.window_container_behaviour = WindowContainerBehaviour::Append;
+        state.add_window(Window::new(1)).unwrap();
+        state.add_window(Window::new(2)).unwrap();
+        state.toggle_float().unwrap();
+        let changes = state.add_window(Window::new(3)).unwrap();
+        assert_eq!(changes.focus, Some(WindowId(3)));
+        assert_eq!(
+            focused(&state),
+            Some(WindowId(3)),
+            "the model agrees with the keyboard"
+        );
+    }
+
+    #[test]
+    fn a_window_stacked_behind_a_monocle_leaves_the_floating_focus_alone() {
+        let mut state = with_windows(2);
+        state.focus_window(WindowId(1)).unwrap();
+        state.toggle_monocle().unwrap();
+        state.float_override = true;
+        state.add_window(Window::new(4)).unwrap();
+        state.float_override = false;
+        state.window_container_behaviour = WindowContainerBehaviour::Append;
+        let changes = state.add_window(Window::new(3)).unwrap();
+        assert!(changes.hide.contains(&WindowId(3)));
+        assert_eq!(focused(&state), Some(WindowId(4)));
+    }
+
+    #[test]
+    fn adding_a_window_managed_on_another_workspace_keeps_it_in_one_place() {
+        let mut state = with_windows(1);
+        state.focus_workspace(1).unwrap();
+        state.add_window(Window::new(1)).unwrap();
+        assert_eq!(
+            state
+                .all_window_ids()
+                .filter(|id| *id == WindowId(1))
+                .count(),
+            1
+        );
+        assert_eq!(focused(&state), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn a_window_moved_with_follow_takes_the_focus_along() {
+        let mut state = with_windows(2);
+        let changes = state.move_to_workspace(3, true).unwrap();
+        assert_eq!(changes.focus, Some(WindowId(2)));
+        assert!(!changes.focused_monitor_changed);
+        let changes = state.move_to_monitor(1, true).unwrap();
+        assert_eq!(changes.focus, Some(WindowId(2)));
+        assert!(changes.focused_monitor_changed);
         assert_eq!(focused(&state), Some(WindowId(2)));
     }
 
@@ -2968,6 +3029,20 @@ mod tests {
         assert_eq!(
             state.rect_for_window(WindowId(2)),
             Some(Rect::new(960, 0, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn the_third_window_of_three_can_move_its_left_edge() {
+        let mut state = with_windows(3);
+        state.focus_window(WindowId(3)).unwrap();
+        state
+            .resize_edge(Direction::Left, Sizing::Increase)
+            .unwrap();
+        assert_eq!(
+            state.rect_for_window(WindowId(3)),
+            Some(Rect::new(910, 540, 1920, 1080)),
+            "the left edge is the first cut, not the screen edge"
         );
     }
 

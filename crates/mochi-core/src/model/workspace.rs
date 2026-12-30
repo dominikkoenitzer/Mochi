@@ -1293,6 +1293,53 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_floating_window_keeps_the_focus_among_the_floating_ones_then_on_a_tile() {
+        let mut ws = workspace_with(2);
+        ws.add_floating_window(Window::new(8));
+        ws.add_floating_window(Window::new(9));
+        ws.remove_window(WindowId(9));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(8)));
+        ws.remove_window(WindowId(8));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn absorbing_a_lost_screen_keeps_every_window_and_the_focus() {
+        let mut ws = workspace_with(3);
+        ws.focus_window(WindowId(2));
+        let mut lost = Workspace::new();
+        lost.add_window(Window::new(10));
+        lost.add_window(Window::new(11));
+        lost.add_floating_window(Window::new(12));
+        ws.absorb(lost);
+        let mut ids: Vec<_> = ws.all_window_ids().map(|id| id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 10, 11, 12]);
+        assert_eq!(ws.floating_windows().len(), 1);
+        assert_eq!(ws.focused_window_id(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn absorbing_keeps_a_floating_focus_and_brings_monocle_and_maximize_along() {
+        let mut ws = workspace_with(1);
+        ws.add_floating_window(Window::new(5));
+        let mut monocled = Workspace::new();
+        monocled.add_window(Window::new(30));
+        monocled.add_window(Window::new(31));
+        monocled.toggle_monocle();
+        let mut maximized = Workspace::new();
+        maximized.add_window(Window::new(20));
+        maximized.toggle_maximize();
+        ws.absorb(monocled);
+        ws.absorb(maximized);
+        assert_eq!(ws.focused_window_id(), Some(WindowId(5)));
+        assert!(!ws.is_monocle() && !ws.is_maximized());
+        let mut ids: Vec<_> = ws.all_window_ids().map(|id| id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 5, 20, 30, 31]);
+    }
+
+    #[test]
     fn a_new_workspace_is_empty_and_tiles() {
         let ws = Workspace::new();
         assert!(ws.is_empty());
