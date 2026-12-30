@@ -1250,6 +1250,9 @@ impl WindowManager {
 
         self.app_rules_read = loaded.keep_last_read(self.app_rules_read.take());
         self.app_rules_problem = loaded.app_problem_text();
+        if let Some(problem) = &self.app_rules_problem {
+            tracing::warn!("{problem}");
+        }
         loaded.config.apply_to(&mut self.core);
         self.core.rules.extend(loaded.app_rules);
         // After the file and the community list, so a rule the user typed still

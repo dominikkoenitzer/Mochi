@@ -367,7 +367,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
                     tracing::warn!(
                         path = %app_path.display(),
                         error = %e,
-                        "the application rules could not be parsed, ignoring them"
+                        "the application rules could not be parsed"
                     );
                     loaded.app_problem = Some(format!("could not be parsed: {e}"));
                 }
@@ -376,7 +376,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
                 tracing::warn!(
                     path = %app_path.display(),
                     error = %e,
-                    "the application rules could not be read, ignoring them"
+                    "the application rules could not be read"
                 );
                 loaded.app_problem = Some(format!("could not be read: {e}"));
             }

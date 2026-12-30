@@ -189,7 +189,7 @@ Replace `you` with the user's folder name. JSON needs every backslash doubled.
 | `retile` | none | Recomputes and re-applies every layout. |
 | `pause_tiling` | none | Pauses tiling. Windows stay where they are. |
 | `resume_tiling` | none | Resumes tiling and retiles. |
-| `reload_config` | none | Mochi re-reads its configuration file and hotkey file. A refusal, for example a broken file, comes back as a tool error with Mochi's message; `check_config` shows what is wrong. |
+| `reload_config` | none | Mochi re-reads its configuration file and hotkey file. A refusal, for example a broken file, comes back as a tool error with Mochi's message. For an unreadable hotkey file or application rules file the error comes after the configuration was applied. `check_config` shows what is wrong. |
 
 The action tools answer with a JSON object that holds `"ok": true` and `sent`, the list of commands sent to Mochi. The read-only tools carry the MCP read-only hint.
 
