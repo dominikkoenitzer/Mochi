@@ -4448,7 +4448,8 @@ impl WindowManager {
             tracing::error!("could not enumerate the monitors");
             return;
         };
-        let let_go = self.rebuild_monitors(&monitors);
+        let before = self.focus();
+        let let_go = self.rebuild_monitors(&monitors, Some(before));
         // Before the retile, so the layout pass it triggers hands every border
         // to its window again. A display change can leave a window on exactly
         // the rectangle it already had while the DPI under it changed, and the
@@ -4601,7 +4602,11 @@ impl WindowManager {
     }
 
     /// Answers which screens a fullscreen window let go of by it.
-    fn rebuild_monitors(&mut self, infos: &[MonitorInfo]) -> Vec<usize> {
+    fn rebuild_monitors(
+        &mut self,
+        infos: &[MonitorInfo],
+        announce_from: Option<Focus>,
+    ) -> Vec<usize> {
         // An empty enumeration is not the same as "there are no monitors": a mode
         // switch, a driver restart or a disconnected session can make every handle
         // fail to read, and the platform reports that as Ok(vec![]). Rebuilding on
@@ -4784,6 +4789,10 @@ impl WindowManager {
             self.core.monitors_mut().focus(idx);
         }
 
+        // Before the recheck, which announces what it moves itself.
+        if let Some(before) = announce_from {
+            self.announce(before);
+        }
         // The indices the fullscreen windows were held by belong to the ring
         // that is gone, so each is asked again against the new one.
         let let_go = self.recheck_fullscreen("the displays changed");
@@ -6704,7 +6713,7 @@ impl WindowManager {
                         "monitor"
                     );
                 }
-                self.rebuild_monitors(&monitors);
+                self.rebuild_monitors(&monitors, None);
             }
             Err(e) => tracing::error!(error = %e, "could not enumerate monitors"),
         }
@@ -11569,6 +11578,44 @@ alt + j : focus down
         assert_eq!(
             wm.state().focused_monitor().map(|m| m.size).ok(),
             Some(main_screen().size)
+        );
+    }
+
+    #[test]
+    fn an_unplugged_focused_screen_announces_where_the_focus_went() {
+        let (mut wm, platform) = manager_on(
+            vec![window(1, "One"), window(2, "Two")],
+            vec![main_screen(), portrait_screen()],
+        );
+        wm.handle_command(Command::FocusMonitor { index: 1 });
+        assert_eq!(wm.state().focused_window_id(), None);
+        wm.sent.lock().unwrap().clear();
+
+        platform.set_monitors(vec![main_screen()]);
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+
+        let focused = wm
+            .state()
+            .focused_window_id()
+            .expect("a window has the focus");
+        let sent = wm.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|e| matches!(
+                e,
+                NotificationEvent::WorkspaceChange {
+                    monitor: 0,
+                    workspace: 0,
+                    ..
+                }
+            )),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|e| matches!(
+                e,
+                NotificationEvent::FocusChange { window: Some(w) } if w.hwnd == focused.get() as i64
+            )),
+            "{sent:?}"
         );
     }
 
