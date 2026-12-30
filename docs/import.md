@@ -39,7 +39,7 @@ follow along. A program that would rather own the pipe itself uses
 ## 1. Install
 
 ```
-git clone git@github.com:dominikkoenitzer/Mochi.git
+git clone https://github.com/dominikkoenitzer/Mochi
 cd Mochi
 .\scripts\install.ps1 -SkipStart -SkipAutostart -SkipQuickstart
 ```
