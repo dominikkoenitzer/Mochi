@@ -389,7 +389,8 @@ What a toggle does:
 - Nothing held yet: the first open window that matches is taken out of the
   layout and shown. With none open, `command` is started and the first window
   that matches in the next ten seconds is taken. Pressing the key again while it
-  starts does not start a second copy.
+  starts does not start a second copy. When no window that matches came, the
+  next press starts it again and answers with an error naming `command` and `match`.
 - Off screen: shown on the monitor you are looking at.
 - On screen, on this monitor: taken off screen, and the keyboard goes back to
   the focused window of the layout.

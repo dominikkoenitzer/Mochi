@@ -622,6 +622,22 @@ impl Scratchpad {
                 .launched
                 .is_some_and(|at| at.elapsed() <= SCRATCHPAD_LAUNCH_WINDOW)
     }
+
+    /// What is wrong when `command` ran and its wait ended with no window that matches.
+    fn brought_no_window(&self) -> Option<String> {
+        if let Some(command) = &self.config.command
+            && self.hwnd.is_none()
+            && self.launched.is_some()
+            && !self.is_waiting()
+        {
+            let rule = serde_json::to_string(&self.config.rule).unwrap_or_default();
+            return Some(format!(
+                "the last run of the scratchpad {:?} command {command:?} brought no window that matches {rule}",
+                self.config.name
+            ));
+        }
+        None
+    }
 }
 
 /// One redraw in flight: the windows it minimized.
@@ -5528,6 +5544,20 @@ impl WindowManager {
             }));
         }
 
+        for problem in self
+            .scratchpads
+            .iter()
+            .filter_map(Scratchpad::brought_no_window)
+        {
+            findings.push(serde_json::json!({
+                "kind": "scratchpad-no-window",
+                "hwnd": "",
+                "title": "",
+                "exe": "",
+                "detail": format!("{problem}: check command and match in mochi.json"),
+            }));
+        }
+
         Response::Doctor {
             doctor: serde_json::json!({
                 "managed": self.core.all_window_ids().count(),
@@ -6118,10 +6148,18 @@ impl WindowManager {
                         .eq_ignore_ascii_case(config.name.trim())
                 })
                 .map(|index| previous.remove(index));
+            // A run whose wait is over says nothing about a command or match that changed since.
+            let launched = kept
+                .as_ref()
+                .filter(|pad| {
+                    pad.is_waiting()
+                        || (pad.config.command == config.command && pad.config.rule == config.rule)
+                })
+                .and_then(|pad| pad.launched);
             self.scratchpads.push(Scratchpad {
                 config,
                 hwnd: kept.as_ref().and_then(|pad| pad.hwnd),
-                launched: kept.and_then(|pad| pad.launched),
+                launched,
             });
         }
         for gone in previous {
@@ -6501,12 +6539,16 @@ impl WindowManager {
                 pad.config.name
             ));
         };
+        let brought_none = pad.brought_no_window();
         tracing::info!(name = %pad.config.name, line, "starting the scratchpad command");
         if !self.launch_scratchpad(&line) {
             return Response::error("the scratchpad command could not be started");
         }
         self.scratchpads[index].launched = Some(std::time::Instant::now());
-        Response::Ok
+        match brought_none {
+            Some(problem) => Response::error(format!("{problem}, it was started again")),
+            None => Response::Ok,
+        }
     }
 
     /// `scratchpad-claim`: the focused window becomes the scratchpad's.
@@ -13428,6 +13470,105 @@ alt + j : focus down
         assert_eq!(toggle(&mut wm), Response::Ok);
         assert!(wm.scratchpads[0].launched.is_some());
         assert_eq!(wm.launched.lock().unwrap().len(), 3);
+    }
+
+    /// A launch time the scratchpad's wait is over for.
+    fn past_the_wait() -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(SCRATCHPAD_LAUNCH_WINDOW + std::time::Duration::from_secs(1))
+            .expect("the clock goes back that far")
+    }
+
+    fn scratchpad_findings(wm: &WindowManager) -> Vec<String> {
+        let Response::Doctor { doctor } = wm.diagnose() else {
+            panic!("doctor answered with the wrong kind of response");
+        };
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "scratchpad-no-window")
+            .map(|f| f["detail"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_scratchpad_command_that_brought_no_window_is_an_error_and_is_started_again() {
+        let (mut wm, platform) = scratch_manager(vec![process_window(1, "Editor", 10)]);
+        let other = mochi_core::config::ScratchpadConfig {
+            name: "notes".into(),
+            rule: titled("notes"),
+            command: Some("notepad.exe".into()),
+            ..scratch_pad()
+        };
+        wm.set_scratchpads(vec![scratch_pad(), other]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(toggle(&mut wm), Response::Ok, "while it starts");
+        assert!(scratchpad_findings(&wm).is_empty());
+
+        for runs in 2..4 {
+            wm.scratchpads[0].launched = Some(past_the_wait());
+            let findings = scratchpad_findings(&wm);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert!(findings[0].contains(SCRATCH_COMMAND), "{findings:?}");
+
+            let message = toggle(&mut wm)
+                .error_message()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                message.contains("brought no window that matches"),
+                "{message:?}"
+            );
+            assert!(
+                message.contains(&format!("{SCRATCH_COMMAND:?}")),
+                "{message}"
+            );
+            assert!(message.contains(r#""id":"scratch""#), "{message}");
+            assert_eq!(wm.launched.lock().unwrap().len(), runs, "not tried again");
+
+            // The new run has its own wait, with no second copy.
+            assert_eq!(toggle(&mut wm), Response::Ok);
+            assert_eq!(wm.launched.lock().unwrap().len(), runs);
+            assert!(scratchpad_findings(&wm).is_empty());
+        }
+
+        // A window that matches after all is taken by the next press, without an error.
+        wm.scratchpads[0].launched = Some(past_the_wait());
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .push(process_window(5, "scratch", 50));
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.scratchpads[0].hwnd, Some(Hwnd(5)));
+        assert_eq!(wm.launched.lock().unwrap().len(), 3);
+        assert!(scratchpad_findings(&wm).is_empty());
+    }
+
+    #[test]
+    fn a_scratchpad_command_mended_in_the_file_is_not_blamed_for_the_last_run() {
+        let (mut wm, _platform) = scratch_manager(vec![process_window(1, "Editor", 10)]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        wm.scratchpads[0].launched = Some(past_the_wait());
+
+        // The same entry read again keeps what is wrong with it.
+        wm.set_scratchpads(vec![scratch_pad()]);
+        assert_eq!(scratchpad_findings(&wm).len(), 1);
+
+        let mended = mochi_core::config::ScratchpadConfig {
+            command: Some("wt.exe --title scratch".into()),
+            ..scratch_pad()
+        };
+        wm.set_scratchpads(vec![mended]);
+        assert!(scratchpad_findings(&wm).is_empty());
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.launched.lock().unwrap().len(), 2);
+
+        // While the mended command starts, a reload does not start another copy.
+        wm.set_scratchpads(vec![scratch_pad()]);
+        assert_eq!(toggle(&mut wm), Response::Ok);
+        assert_eq!(wm.launched.lock().unwrap().len(), 2);
     }
 
     #[test]

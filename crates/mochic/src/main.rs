@@ -2386,7 +2386,10 @@ fn doctor_report(doctor: &serde_json::Value) -> String {
     // the rights the file asks for, is advice that wastes their time and
     // teaches them the command does nothing.
     if findings.iter().any(|f| {
-        f["kind"] != "hotkeys-blocked" && f["kind"] != "not-elevated" && f["kind"] != "app-rules"
+        f["kind"] != "hotkeys-blocked"
+            && f["kind"] != "not-elevated"
+            && f["kind"] != "app-rules"
+            && f["kind"] != "scratchpad-no-window"
     }) {
         out.push_str(
             "\nA layout that is merely stale is fixed by `mochic retile`. A finding that\n",
@@ -2700,6 +2703,16 @@ mod tests {
             "findings": [{
                 "kind": "app-rules", "hwnd": "", "title": "", "exe": "",
                 "detail": "the application rules file C:\\made\\up.json could not be read",
+            }],
+        }));
+        assert!(out.contains("Mochi itself"), "{out}");
+        assert!(!out.contains("retile"), "{out}");
+
+        let out = super::doctor_report(&serde_json::json!({
+            "managed": 2, "off_screen": 0, "elevated": false,
+            "findings": [{
+                "kind": "scratchpad-no-window", "hwnd": "", "title": "", "exe": "",
+                "detail": "the last run of the scratchpad \"term\" command \"made-up.exe\" brought no window",
             }],
         }));
         assert!(out.contains("Mochi itself"), "{out}");

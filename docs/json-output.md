@@ -297,7 +297,7 @@ Each finding:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated` or `app-rules`. |
+| `kind` | string | `gone`, `unreachable`, `hole`, `stale-record`, `wrong-record`, `cannot-restore`, `hotkeys-blocked`, `not-elevated`, `app-rules` or `scratchpad-no-window`. |
 | `hwnd` | string | The window handle. |
 | `title` | string | The window title. |
 | `exe` | string | The executable name. |
@@ -313,6 +313,8 @@ reach until the daemon is stopped and started again with `mochic start` and the
 prompt is accepted.
 `app-rules` names no window either: the file `app_specific_configuration_path`
 names could not be read or parsed, and `detail` says why.
+`scratchpad-no-window` names no window: a scratchpad's `command` ran and no
+window that matches came within ten seconds.
 
 ### why
 
