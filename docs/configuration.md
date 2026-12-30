@@ -61,7 +61,7 @@ anything, and it names the line and the column. Run it after every edit.
 |---|---|
 | daemon | The `mochi.exe` process that does the tiling. `mochic` only talks to it. |
 | container | One slot in the layout. It holds one window, or several as a stack. Padding and resizing are about containers, not windows. |
-| workspace | One set of containers on one monitor. Switching workspace takes every window of the old one off screen. Nine per monitor. |
+| workspace | One set of containers on one monitor. Switching workspace takes every window of the old one off screen. Nine per monitor are made on demand, and a longer `workspaces` list in the file gives a monitor more. |
 | stack | Several windows sharing one container, one visible at a time, cycled with a key. |
 | BSP | Binary space partitioning, the default layout: each new window splits the space of the one it lands next to, so windows halve as you add them. The first cut divides the longer side, so on a screen taller than it is wide the first two windows are stacked rather than put side by side. |
 | the ring | The containers of a workspace in creation order. `cycle-focus` steps along it by position, which is what a layout with no obvious left and right needs. |
