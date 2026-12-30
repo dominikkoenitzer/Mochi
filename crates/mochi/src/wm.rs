@@ -633,11 +633,17 @@ struct RedrawBatch {
 }
 
 /// What was focused, so a change can be announced to the subscribers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Focus {
     monitor: usize,
     workspace: usize,
     window: Option<WindowId>,
+    /// The layout and mirroring every workspace shows, by monitor and workspace.
+    arrangements: Vec<(
+        WorkspaceRef,
+        mochi_core::layout::Layout,
+        mochi_core::layout::Flip,
+    )>,
 }
 
 /// A window that was restored and still read minimized.
@@ -4332,8 +4338,12 @@ impl WindowManager {
         match self.core.rules.decide(&rule_info(&info)) {
             RuleDecision::Ignore => self.unmanage(hwnd, "an ignore rule started matching"),
             RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                let before = self.focus();
                 match self.core.float_window(id) {
-                    Ok(changes) => self.apply_changes(changes),
+                    Ok(changes) => {
+                        self.apply_changes(changes);
+                        self.announce(before);
+                    }
                     Err(e) => tracing::debug!(%hwnd, error = %e, "could not float"),
                 }
             }
@@ -4837,41 +4847,15 @@ impl WindowManager {
     }
 
     /// The same, followed by a `layout-change` notification.
-    /// The layout and mirroring of the focused workspace, or `None` when there
-    /// is no workspace to ask.
-    fn focused_arrangement(
-        &self,
-    ) -> Option<(mochi_core::layout::Layout, mochi_core::layout::Flip)> {
-        let (monitor, workspace) = self.core.focused_indices().ok()?;
-        let target = self.core.workspace(monitor, workspace).ok()?;
-        Some((target.effective_layout(), target.layout_flip))
-    }
-
     fn run_layout_op(
         &mut self,
         op: impl FnOnce(&mut CoreState) -> mochi_core::Result<Changes>,
     ) -> Response {
-        // What the arrangement was before, so a command that asks for the
-        // layout a workspace already has does not tell every subscriber it
-        // changed. The flip is part of it: mirroring a layout keeps its name
-        // and is still a different arrangement, so a bar that redraws on this
-        // notification has to hear about it.
-        let before = self.focused_arrangement();
-        let response = self.run_op(op);
-        if response.is_ok()
-            && let Ok((monitor, workspace)) = self.core.focused_indices()
-            && let Ok(target) = self.core.workspace(monitor, workspace)
-        {
-            let after = (target.effective_layout(), target.layout_flip);
-            if Some(after) != before {
-                self.notify(NotificationEvent::LayoutChange {
-                    monitor,
-                    workspace,
-                    layout: after.0.to_string(),
-                });
-            }
-        }
-        response
+        // `announce` compares the arrangement of every workspace, so a command
+        // that asks for the layout a workspace already has tells nobody. The
+        // flip is part of it: mirroring a layout keeps its name and is still a
+        // different arrangement, so a bar that redraws on this has to hear it.
+        self.run_op(op)
     }
 
     /// Runs a command the user gave, from a bound key or from `mochic`.
@@ -5965,8 +5949,12 @@ impl WindowManager {
             match decision {
                 RuleDecision::Ignore => self.unmanage(handle(id), "a rule was added"),
                 RuleDecision::Float if !self.core.is_tiled_by_hand(id) => {
+                    let before = self.focus();
                     match self.core.float_window(id) {
-                        Ok(changes) => self.apply_changes(changes),
+                        Ok(changes) => {
+                            self.apply_changes(changes);
+                            self.announce(before);
+                        }
                         Err(e) => tracing::debug!(%id, error = %e, "could not float"),
                     }
                 }
@@ -6676,12 +6664,15 @@ impl WindowManager {
     /// be redrawing for settings that never changed.
     pub fn reload_config(&mut self) -> Result<()> {
         let path = self.session.config_path().to_path_buf();
+        let before = self.focus();
         let loaded = self.load_config();
         self.reload_hotkeys();
         loaded?;
         self.notify(NotificationEvent::Reload {
             path: path.display().to_string(),
         });
+        // Before the recheck, which announces what it moves itself.
+        self.announce(before);
         // Before the retile: a reload that turned passthrough off, or added an
         // ignore rule for the window, hands its monitor back in the same pass.
         self.recheck_fullscreen("the configuration changed");
@@ -6725,10 +6716,26 @@ impl WindowManager {
 
     fn focus(&self) -> Focus {
         let (monitor, workspace) = self.core.focused_indices().unwrap_or((0, 0));
+        let arrangements = self
+            .core
+            .monitors()
+            .iter()
+            .enumerate()
+            .flat_map(|(m, display)| {
+                display.workspaces().iter().enumerate().map(move |(w, ws)| {
+                    (
+                        WorkspaceRef::new(m, w),
+                        ws.effective_layout(),
+                        ws.layout_flip,
+                    )
+                })
+            })
+            .collect();
         Focus {
             monitor,
             workspace,
             window: self.core.focused_window_id(),
+            arrangements,
         }
     }
 
@@ -6753,6 +6760,16 @@ impl WindowManager {
                 .and_then(|id| self.core.window(id))
                 .map(|w| WindowRef::new(w.id.get() as i64, w.title.clone(), w.exe.clone()));
             self.notify(NotificationEvent::FocusChange { window });
+        }
+        for (at, layout, flip) in &after.arrangements {
+            let was = before.arrangements.iter().find(|(place, ..)| place == at);
+            if was.is_some_and(|(_, l, f)| (l, f) != (layout, flip)) {
+                self.notify(NotificationEvent::LayoutChange {
+                    monitor: at.monitor,
+                    workspace: at.workspace,
+                    layout: layout.to_string(),
+                });
+            }
         }
     }
 
@@ -11659,6 +11676,97 @@ alt + j : focus down
             1,
             "a layout that did not change was announced to every subscriber"
         );
+    }
+
+    #[test]
+    fn a_window_that_brings_a_layout_rule_into_play_announces_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "One")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+
+        platform.windows.lock().unwrap().push(window(2, "Two"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        assert_eq!(wm.layout_changes(), ["Columns"], "the state says Columns");
+
+        platform
+            .windows
+            .lock()
+            .unwrap()
+            .retain(|w| w.hwnd != Hwnd(2));
+        wm.on_window_event(WindowEventKind::Destroyed, Hwnd(2));
+        assert_eq!(wm.layout_changes(), ["Columns", "BSP"], "and BSP again");
+    }
+
+    #[test]
+    fn a_float_rule_for_a_tiled_window_announces_the_layout() {
+        let (mut wm, _) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+
+        wm.handle_command(Command::FloatRule {
+            identifier: mochi_client::RuleIdentifier::Title,
+            id: "Two".into(),
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(wm.is_floating(WindowId(2)));
+        assert_eq!(wm.layout_changes(), ["BSP"], "one tile left, so BSP again");
+    }
+
+    #[test]
+    fn a_title_a_float_rule_starts_to_match_announces_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "One"), window(2, "Two")]);
+        wm.core
+            .workspace_mut(0, 0)
+            .unwrap()
+            .layout_rules
+            .insert(2, mochi_core::layout::Layout::Columns);
+        wm.handle_command(Command::FloatRule {
+            identifier: mochi_client::RuleIdentifier::Title,
+            id: "Later".into(),
+            matching_strategy: mochi_client::MatchingStrategy::Equals,
+        });
+        assert!(wm.layout_changes().is_empty());
+
+        for w in platform.windows.lock().unwrap().iter_mut() {
+            if w.hwnd == Hwnd(2) {
+                w.title = "Later".into();
+            }
+        }
+        wm.on_window_event(WindowEventKind::NameChange, Hwnd(2));
+        assert!(wm.is_floating(WindowId(2)));
+        assert_eq!(wm.layout_changes(), ["BSP"], "one tile left, so BSP again");
+    }
+
+    #[test]
+    fn a_reload_that_changes_the_layout_announces_it() {
+        let dir = std::env::temp_dir().join(format!("mochi-layout-reload-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("mochi.json");
+        std::fs::write(&config, "{}").expect("write");
+        let platform = Arc::new(FakePlatform::new(vec![window(1, "One")]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = crate::state::State::new(config.clone(), true);
+        let mut wm = WindowManager::new(platform, tx, rx, session).expect("a manager");
+
+        std::fs::write(
+            &config,
+            r#"{ "monitors": [ { "workspaces": [ { "layout": "Rows" } ] } ] }"#,
+        )
+        .expect("rewrite");
+        wm.reload_config().expect("the file parses");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            wm.state().workspace(0, 0).unwrap().effective_layout(),
+            mochi_core::layout::Layout::Rows
+        );
+        assert_eq!(wm.layout_changes(), ["Rows"]);
     }
 
     #[test]
