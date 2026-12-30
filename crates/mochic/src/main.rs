@@ -437,16 +437,67 @@ fn start(
     let administrator = (!dry_run && wants_elevation(config))
         .then(|| administrator_args(config, hotkeys, no_hotkeys));
     // Asked before the start: a daemon that is already up read the file earlier.
-    let unreadable = (!dry_run && !mochi_client::is_running())
-        .then(|| unreadable_config(config))
-        .flatten();
+    let fresh = !dry_run && !mochi_client::is_running();
+    let unreadable = fresh.then(|| unreadable_config(config)).flatten();
+    let missing = if fresh {
+        missing_named_files(config, hotkeys, no_hotkeys, &|name| std::env::var_os(name))
+    } else {
+        Vec::new()
+    };
     process::start(&process::System, &args, dry_run, administrator.as_deref())?;
+    for line in missing {
+        eprintln!("warning: {line}");
+    }
     if let Some(reason) = unreadable {
         eprintln!(
             "warning: {reason}\nMochi started without the settings in that file; `mochic check` shows what is wrong."
         );
     }
     Ok(())
+}
+
+/// The files a switch or a variable names that are not there, each with the full path looked for.
+///
+/// Only a missing file at the default place is quiet: the daemon starts on its
+/// defaults there as asked, but a named file that is not there is a typo.
+fn missing_named_files(
+    config: Option<&Path>,
+    hotkeys: Option<&Path>,
+    no_hotkeys: bool,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let named = |given: Option<&Path>, switch: &'static str, variable: &'static str| {
+        given.map(|path| (path.to_path_buf(), switch)).or_else(|| {
+            var(variable)
+                .filter(|v| !v.is_empty())
+                .map(|v| (PathBuf::from(v), variable))
+        })
+    };
+    let full = |path: &Path| {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .display()
+            .to_string()
+    };
+    let mut missing = Vec::new();
+    if let Some((path, by)) = named(config, "--config", "MOCHI_CONFIG")
+        && !path.exists()
+    {
+        missing.push(format!(
+            "there is no file at {}, named by {by}, so Mochi started on its built-in defaults.",
+            full(&path)
+        ));
+    }
+    if !no_hotkeys
+        && let Some((path, by)) = named(hotkeys, "--hotkeys", "MOCHI_HOTKEYS")
+        && !path.exists()
+    {
+        missing.push(format!(
+            "there is no file at {}, named by {by}, so Mochi binds only pause, alt + f12 and alt + shift + e.",
+            full(&path)
+        ));
+    }
+    missing
 }
 
 /// What `mochic check` says first about the configuration the daemon would
@@ -2902,6 +2953,87 @@ mod tests {
         assert_eq!(
             legacy.ok().as_deref(),
             Some("alt + h : mochic focus left\n")
+        );
+    }
+
+    /// What `start` warns about for these switches, with `MOCHI_CONFIG` and `MOCHI_HOTKEYS` as given.
+    fn missing_in(
+        config: Option<&Path>,
+        hotkeys: Option<&Path>,
+        no_hotkeys: bool,
+        env: (Option<&Path>, Option<&Path>),
+    ) -> Vec<String> {
+        missing_named_files(config, hotkeys, no_hotkeys, &|name| match name {
+            "MOCHI_CONFIG" => env.0.map(|p| p.as_os_str().to_owned()),
+            "MOCHI_HOTKEYS" => env.1.map(|p| p.as_os_str().to_owned()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_start_with_a_mistyped_file_name_says_which_file_is_not_there() {
+        let dir = std::env::temp_dir().join(format!("mochic-mistyped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("trial.json"), "{}").unwrap();
+        std::fs::write(dir.join("trial-keys"), "alt + h : focus left\n").unwrap();
+        let config = dir.join("trial.jsno");
+        let hotkeys = dir.join("trial-kyes");
+        let both = missing_in(Some(&config), Some(&hotkeys), false, (None, None));
+        let present = missing_in(
+            Some(&dir.join("trial.json")),
+            Some(&dir.join("trial-keys")),
+            false,
+            (Some(&config), Some(&hotkeys)),
+        );
+        let from_env = missing_in(None, None, false, (Some(&config), Some(&hotkeys)));
+        let keyless = missing_in(None, None, true, (None, Some(&hotkeys)));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(
+            both[0].contains(&config.display().to_string()) && both[0].contains("--config"),
+            "the mistyped configuration is named with its full path: {both:?}"
+        );
+        assert!(
+            both[1].contains(&hotkeys.display().to_string()) && both[1].contains("--hotkeys"),
+            "the mistyped hotkey file is named with its full path: {both:?}"
+        );
+        assert!(
+            present.is_empty(),
+            "a switch wins over the variables: {present:?}"
+        );
+        assert_eq!(from_env.len(), 2, "{from_env:?}");
+        assert!(from_env[0].contains("MOCHI_CONFIG") && from_env[1].contains("MOCHI_HOTKEYS"));
+        assert!(
+            keyless.is_empty(),
+            "--no-hotkeys reads no hotkey file: {keyless:?}"
+        );
+    }
+
+    #[test]
+    fn a_relative_name_that_is_not_there_is_shown_in_full() {
+        let name = Path::new("mochic-no-such-trial.jsno");
+        let said = missing_in(Some(name), None, false, (None, None));
+        let full = std::env::current_dir().unwrap().join(name);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&full.display().to_string()), "{said:?}");
+    }
+
+    #[test]
+    fn nothing_named_and_nothing_there_stays_quiet() {
+        assert!(
+            missing_in(None, None, false, (None, None)).is_empty(),
+            "no file at the default place means the built-in defaults, quietly"
+        );
+        assert!(
+            missing_in(
+                None,
+                None,
+                false,
+                (Some(Path::new("")), Some(Path::new("")))
+            )
+            .is_empty(),
+            "an empty variable names nothing"
         );
     }
 
