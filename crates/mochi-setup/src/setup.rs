@@ -171,11 +171,7 @@ fn install(options: Options, layout: &Layout) -> i32 {
     }
     match started {
         Ok(None) if problems.is_empty() => {
-            win::tell(
-                "Mochi is running",
-                "It starts with Windows from now on. alt + shift + e brings every window back on screen.",
-                false,
-            );
+            win::tell("Mochi is running", RUNNING, false);
             0
         }
         Ok(Some(warning)) if problems.is_empty() => {
@@ -755,6 +751,9 @@ fn other_bin(layout: &Layout) -> Option<PathBuf> {
     plan::other_bin(Some(&recorded), layout)
 }
 
+/// The last window of an install. The keys are those of the default hotkey file.
+const RUNNING: &str = "It starts with Windows from now on. With the default keys, alt + h, j, k and l move the focus from window to window, and alt + shift + e stops Mochi and brings every window back on screen. `mochic hotkeys` in a new terminal lists your keys.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +764,28 @@ mod tests {
         mochi: b"new mochi",
         mochic: b"new mochic",
     };
+
+    #[test]
+    fn the_last_window_names_keys_the_default_file_binds() {
+        let file = include_str!("../../mochi-hotkey/src/default.rs");
+        let binds = |key: &str, command: &str| {
+            file.lines().any(|line| {
+                line.split_once(" : ")
+                    .is_some_and(|(k, c)| k.trim() == key && c.trim() == command)
+            })
+        };
+        for (key, command) in [
+            ("alt + h", "focus left"),
+            ("alt + j", "focus down"),
+            ("alt + k", "focus up"),
+            ("alt + l", "focus right"),
+            ("alt + shift + e", "stop"),
+        ] {
+            assert!(binds(key, command), "{key} is not bound to {command}");
+        }
+        assert!(RUNNING.contains("alt + h, j, k and l"));
+        assert!(RUNNING.contains("alt + shift + e"));
+    }
 
     /// A folder of its own under TEMP, removed again even when a test fails.
     struct Scratch(PathBuf);
