@@ -1314,13 +1314,15 @@ fn check_config_text(label: &str, text: &str) -> Findings {
         } else {
             names.push(pad.name.trim());
         }
-        let by_file_only = pad.rule.conditions().iter().all(|condition| {
-            matches!(
-                condition.kind,
-                mochi_core::rules::ApplicationIdentifier::Exe
-                    | mochi_core::rules::ApplicationIdentifier::Path
-            )
-        });
+        let conditions = pad.rule.conditions();
+        let by_file_only = !conditions.is_empty()
+            && conditions.iter().all(|condition| {
+                matches!(
+                    condition.kind,
+                    mochi_core::rules::ApplicationIdentifier::Exe
+                        | mochi_core::rules::ApplicationIdentifier::Path
+                )
+            });
         if by_file_only {
             found.warnings.push(format!(
                 concat!(
@@ -2063,6 +2065,12 @@ fn why_paragraph(why: &serde_json::Value) -> String {
                 number("workspace"),
                 number("fullscreen_monitor"),
             ));
+        } else if why.get("floating").and_then(serde_json::Value::as_bool) == Some(true) {
+            out.push_str(&format!(
+                "Mochi manages this window, on monitor {}, workspace {}, and keeps it floating rather than tiling it.\n",
+                number("monitor"),
+                number("workspace"),
+            ));
         } else {
             out.push_str(&format!(
                 "Mochi is tiling this window, on monitor {}, workspace {}.\n",
@@ -2345,6 +2353,19 @@ mod tests {
         assert!(out.contains("is tiling this window"), "{out}");
         assert!(out.contains("monitor 1"), "{out}");
         assert!(out.contains("workspace 3"), "{out}");
+    }
+
+    #[test]
+    fn why_does_not_call_a_floating_window_tiled() {
+        let why = serde_json::json!({
+            "hwnd": "0x1a2b", "title": "Calculator", "exe": "CalculatorApp.exe",
+            "class": "ApplicationFrameWindow", "managed": true,
+            "monitor": 0, "workspace": 2, "floating": true,
+        });
+        let out = super::why_paragraph(&why);
+        assert!(!out.contains("is tiling this window"), "{out}");
+        assert!(out.contains("floating"), "{out}");
+        assert!(out.contains("workspace 2"), "{out}");
     }
 
     #[test]
@@ -3116,6 +3137,26 @@ mod tests {
                 .iter()
                 .any(|warning| warning.starts_with("scratchpads[3] matches on the executable")),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_is_reported_as_a_rule_that_matches_nothing() {
+        let text = r#"{
+  "ignore_rules": [[]],
+  "scratchpads": [{ "name": "term", "match": [] }]
+}
+"#;
+        let found = check_config_text("mochi.json", text);
+        assert_eq!(found.errors.len(), 2, "{found:?}");
+        assert!(found.errors[0].starts_with("ignore_rules[0]:"), "{found:?}");
+        assert!(found.errors[1].starts_with("scratchpads[0]:"), "{found:?}");
+        assert!(
+            !found
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("executable alone")),
+            "a rule with no condition says nothing about the executable: {found:?}"
         );
     }
 

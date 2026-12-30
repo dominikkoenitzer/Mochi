@@ -187,7 +187,7 @@ in [hotkeys.md](hotkeys.md).
 | `float-rule` | `exe` \| `class` \| `title` \| `path`, id, [`--matching-strategy`] | Add a rule that floats matching windows. |
 | `ignore-rule` | `exe` \| `class` \| `title` \| `path`, id, [`--matching-strategy`] | Add a rule that ignores matching windows. An ignore rule you type here is your own word, so a later `manage-rule` cannot cancel it. |
 | `manage-rule` | `exe` \| `class` \| `title` \| `path`, id, [`--matching-strategy`] | Add a rule that manages matching windows Mochi would otherwise skip, and adopt the ones already on screen. It can only overrule the soft reasons for skipping a window, never the ones that describe something nothing could tile. |
-| `workspace-rule` | `exe` \| `class` \| `title` \| `path`, id, monitor, workspace, [`--initial-only`], [`--matching-strategy`] | Open matching windows on that monitor and workspace. The workspace is created if it is not there yet. `--initial-only` routes only the first window the rule ever matches, so a second window of the same application opens where you are. |
+| `workspace-rule` | `exe` \| `class` \| `title` \| `path`, id, monitor, workspace, [`--initial-only`], [`--matching-strategy`] | Open matching windows on that monitor and workspace. The workspace is created if it is not there yet. `--initial-only` routes a window only the first time it appears, so a window you move elsewhere afterwards stays there. |
 
 Rules added with `float-rule`, `ignore-rule`, `manage-rule` and
 `workspace-rule` live until the daemon stops. A reload keeps them: the rules in

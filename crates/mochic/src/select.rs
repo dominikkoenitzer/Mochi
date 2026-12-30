@@ -42,12 +42,20 @@ impl Filter {
         let text = |key: &str| window.get(key).and_then(Value::as_str).unwrap_or("");
         self.exe
             .as_deref()
-            .is_none_or(|exe| text("exe").to_lowercase() == exe.to_lowercase())
+            .is_none_or(|exe| folded(text("exe")) == folded(exe))
             && self
                 .title
                 .as_ref()
                 .is_none_or(|title| title.is_match(text("title")))
     }
+}
+
+/// Lower case per character, a final sigma as σ, the way a rule folds a file name.
+fn folded(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
 }
 
 /// The entries of a list in the document, or none when it is missing.
@@ -168,6 +176,17 @@ mod tests {
         }] }] });
         let filter = Filter::new(Some("überweisung.exe"), None).unwrap().unwrap();
         assert_eq!(hwnds(&windows(&state, &filter)), [9]);
+    }
+
+    #[test]
+    fn a_program_name_folds_a_final_sigma_as_a_rule_does() {
+        let state = json!({ "monitors": [{ "workspaces": [{
+            "containers": [{ "windows": [window(9, "ΟΔΟΣ-Setup.exe", "Setup")] }],
+        }] }] });
+        for typed in ["οδοσ-setup.exe", "οδος-setup.exe", "ΟΔΟΣ-SETUP.EXE"] {
+            let filter = Filter::new(Some(typed), None).unwrap().unwrap();
+            assert_eq!(hwnds(&windows(&state, &filter)), [9], "{typed}");
+        }
     }
 
     #[test]

@@ -530,13 +530,15 @@ function Unregister-Autostart {
     } elseif (-not (Test-MochiCommand -Value "$current")) {
         Write-Detail "$RunKey\$RunValue does not run mochic, left alone"
     } elseif ($PSCmdlet.ShouldProcess("$RunKey\$RunValue", 'remove')) {
-        Remove-ItemProperty -Path $RunKey -Name $RunValue
-        Write-Detail "removed $RunKey\$RunValue"
         # scripts\autostart.ps1 -Enable backs up a value it replaced under this
         # name. It goes back exactly as it was, under its own registry kind.
         $backup = "RunBackup_$RunValue"
         $saved = Get-ItemProperty -Path $StateKey -Name $backup -ErrorAction SilentlyContinue
-        if ($null -ne $saved) {
+        # Written over ours rather than after removing it, so no stop leaves the name free.
+        if ($null -eq $saved) {
+            Remove-ItemProperty -Path $RunKey -Name $RunValue
+            Write-Detail "removed $RunKey\$RunValue"
+        } else {
             $kind = 'String'
             $recorded = Get-ItemProperty -Path $StateKey -Name "${backup}_Kind" -ErrorAction SilentlyContinue
             if (($null -ne $recorded) -and ($recorded."${backup}_Kind" -eq 'ExpandString')) { $kind = 'ExpandString' }
@@ -1158,12 +1160,14 @@ function Restore-HiddenWindows {
     }
     if ($owed.Count -gt 0) { throw $stillHidden }
     $leftHidden.Titles = @(Get-StillHidden -Entries $living | ForEach-Object { $_.Title })
+    # A damaged record may name windows Mochi could not bring back.
+    $leftHidden.Unread = $record.State -eq 'damaged'
 }
 
 function Uninstall-Mochi {
     Assert-MochicIsFree
     # Before anything is touched, so that a refusal leaves Mochi as it was.
-    $leftHidden = @{ Titles = @(); Unsure = $false }
+    $leftHidden = @{ Titles = @(); Unsure = $false; Unread = $false }
     Restore-HiddenWindows
 
     # First, while mochic is still there to ask, and before the files go: a
@@ -1231,6 +1235,9 @@ function Uninstall-Mochi {
     }
     if ($leftHidden.Unsure) {
         Write-Step 'Mochi did not start and its list of hidden windows is damaged, so a window may still be hidden'
+    }
+    if ($leftHidden.Unread) {
+        Write-Step "Mochi's list of hidden windows was damaged, so a window may still be hidden"
     }
 }
 

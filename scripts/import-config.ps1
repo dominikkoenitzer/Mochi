@@ -267,7 +267,7 @@ function Convert-Hotkeys {
     # Standalone token only, so a name like <command>-no-console.exe and paths
     # that merely contain the old name are left for the human to look at.
     $name = [regex]::Escape($Command)
-    $token = "(?<![\w.-])$name(?![\w-])"
+    $token = "(?<![\w.\\/-])$name(?![\w\\/-])"
     $hits = ([regex]::Matches($raw, $token)).Count
     $text = [regex]::Replace($raw, $token, 'mochic')
 

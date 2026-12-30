@@ -444,6 +444,24 @@ pub fn run_action(current: Option<&str>, wanted: &str) -> RunAction {
     }
 }
 
+/// What an uninstall does to the Run value, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStep {
+    /// Delete mochic's value.
+    Remove,
+    /// Write the value scripts\autostart.ps1 -Enable saved over mochic's, then drop the saved copy.
+    PutBack,
+}
+
+/// Mochic's value goes, and a saved one is written over it in one step, so no stop leaves the name free with the other program's value only in the backup.
+pub fn run_removal(current: Option<&str>, saved: bool) -> &'static [RunStep] {
+    match current {
+        Some(value) if runs_mochic(value) && saved => &[RunStep::PutBack],
+        Some(value) if runs_mochic(value) => &[RunStep::Remove],
+        _ => &[],
+    }
+}
+
 /// `mochic quickstart` writes whichever of the two files is missing and
 /// never overwrites one, so it only has to run when one of them is.
 pub fn needs_quickstart(config: bool, hotkeys: bool, legacy_hotkeys: bool) -> bool {
@@ -680,6 +698,18 @@ pub fn left_hidden(titles: &[String]) -> Option<String> {
         "Still hidden, bring it back from the taskbar: {}.",
         names.join(", ")
     ))
+}
+
+/// The closing line after a start when the list was damaged: nobody can say whether Mochi found every window in it.
+pub const UNREAD_HIDDEN: &str =
+    "Mochi's list of hidden windows was damaged, so a window may still be hidden.";
+
+/// The closing line after a Mochi that started gave windows back, from the record as it was before.
+pub fn given_back(record: &Record, titles: &[String]) -> Option<String> {
+    match record {
+        Record::Damaged => Some(UNREAD_HIDDEN.to_owned()),
+        Record::Entries(_) => left_hidden(titles),
+    }
 }
 
 /// What an uninstall deletes, in order. Folders go only when they are empty
@@ -995,6 +1025,22 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_run_value_replaces_ours_without_a_moment_in_between() {
+        let ours = autostart_command(Path::new(r"C:\b\mochic.exe"));
+        assert_eq!(
+            run_removal(Some(&ours), true),
+            &[RunStep::PutBack],
+            "a stop after removing ours left the other program's value only in the backup"
+        );
+        assert_eq!(run_removal(Some(&ours), false), &[RunStep::Remove]);
+        assert_eq!(run_removal(None, true), &[] as &[RunStep]);
+        assert_eq!(
+            run_removal(Some(r"C:\Other\app.exe"), true),
+            &[] as &[RunStep]
+        );
+    }
+
+    #[test]
     fn quickstart_runs_only_when_a_file_is_missing() {
         assert!(!needs_quickstart(true, true, false));
         assert!(!needs_quickstart(true, false, true));
@@ -1196,6 +1242,21 @@ mod tests {
         assert_eq!(
             left_hidden(&["Notes".into(), " ".into()]).as_deref(),
             Some("Still hidden, bring it back from the taskbar: Notes, a window without a title.")
+        );
+    }
+
+    #[test]
+    fn a_damaged_record_is_told_also_when_mochi_started() {
+        assert_eq!(
+            given_back(&Record::Damaged, &[]).as_deref(),
+            Some(UNREAD_HIDDEN),
+            "a damaged record may name windows that are still hidden"
+        );
+        let entries = Record::Entries(vec![recorded(1, true)]);
+        assert_eq!(given_back(&entries, &[]), None);
+        assert_eq!(
+            given_back(&entries, &["Notes".into()]),
+            left_hidden(&["Notes".into()])
         );
     }
 

@@ -1018,16 +1018,18 @@ impl Config {
             }
         }
 
+        // Every own position first, so a fallback never takes a later entry's.
         for (idx, slot) in assigned.iter_mut().enumerate() {
-            if pinned[idx] {
+            if !pinned[idx] && claimed.get(idx).is_some_and(|taken| !taken) {
+                claimed[idx] = true;
+                *slot = Some(idx);
+            }
+        }
+        for (idx, slot) in assigned.iter_mut().enumerate() {
+            if pinned[idx] || slot.is_some() {
                 continue;
             }
-            let at = if claimed.get(idx).is_some_and(|taken| !taken) {
-                Some(idx)
-            } else {
-                claimed.iter().position(|taken| !taken)
-            };
-            if let Some(at) = at {
+            if let Some(at) = claimed.iter().position(|taken| !taken) {
                 claimed[at] = true;
                 *slot = Some(at);
             }
@@ -2693,6 +2695,26 @@ mod tests {
         assert_eq!(
             config.monitor_assignments(&state),
             vec![Some(0), None, Some(2)]
+        );
+    }
+
+    #[test]
+    fn an_unpinned_entry_keeps_its_own_position_past_an_earlier_unpinned_one() {
+        let config = Config::from_json(
+            r#"{
+                "monitor_index_preferences": { "2": { "left": 0, "top": 0, "right": 1920, "bottom": 1080 } },
+                "monitors": [{}, {}, {}]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::new();
+        for (id, left) in [(1, 0), (2, 1920), (3, 3840)] {
+            let rect = Rect::new(left, 0, left + 1920, 1080);
+            state.add_monitor(Monitor::new(id, rect, rect));
+        }
+        assert_eq!(
+            config.monitor_assignments(&state),
+            vec![Some(2), Some(1), Some(0)]
         );
     }
 

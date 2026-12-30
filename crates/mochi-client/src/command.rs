@@ -602,7 +602,7 @@ pub enum Command {
         monitor: usize,
         /// Zero-based workspace index on that monitor.
         workspace: usize,
-        /// Only route the first window the rule ever matches.
+        /// Only route a window the first time it appears.
         #[serde(default)]
         initial_only: bool,
         /// How to compare.

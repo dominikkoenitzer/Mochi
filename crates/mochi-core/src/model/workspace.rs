@@ -57,7 +57,7 @@ pub struct Workspace {
     containers: Ring<Container>,
     /// Windows that are managed but never tiled.
     floating_windows: Ring<Window>,
-    /// `true` when the focused window is one of the floating ones.
+    /// `true` when a floating window was given the focus; with no tile left one has it anyway.
     focus_is_floating: bool,
     /// The container that is currently filling the whole workspace, if any.
     monocle_container: Option<Container>,
@@ -214,7 +214,11 @@ impl Workspace {
     /// `true` when the focused window is a floating one.
     #[must_use]
     pub fn focus_is_floating(&self) -> bool {
-        self.focus_is_floating && !self.floating_windows.is_empty()
+        // With no tile, monocle or maximize left, a floating window is all there is to focus.
+        let nothing_else = self.containers.is_empty()
+            && self.monocle_container.is_none()
+            && self.maximized_window.is_none();
+        (self.focus_is_floating || nothing_else) && !self.floating_windows.is_empty()
     }
 
     /// The container that fills the whole workspace, if monocle mode is on.
@@ -814,7 +818,7 @@ impl Workspace {
         // did: the focus silently moved off a floating window onto a tiled one
         // while the real foreground stayed put, so the border jumped and the
         // next command acted on a window the user was not looking at.
-        let was_floating = self.focus_is_floating;
+        let was_floating = self.focus_is_floating();
 
         let mut incoming: Vec<Container> = other.containers.into_vec();
         if let Some(container) = other.monocle_container {
@@ -1290,6 +1294,67 @@ mod tests {
         }
         ws.update_layout(WORK_AREA, 0, 0);
         ws
+    }
+
+    #[test]
+    fn closing_a_floating_window_keeps_the_focus_among_the_floating_ones_then_on_a_tile() {
+        let mut ws = workspace_with(2);
+        ws.add_floating_window(Window::new(8));
+        ws.add_floating_window(Window::new(9));
+        ws.remove_window(WindowId(9));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(8)));
+        ws.remove_window(WindowId(8));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn absorbing_tiles_leaves_the_focus_on_a_floating_window_left_alone() {
+        let mut ws = Workspace::new();
+        ws.add_window(Window::new(1));
+        ws.add_floating_window(Window::new(5));
+        ws.focus_window(WindowId(1));
+        ws.remove_window(WindowId(1));
+        assert_eq!(ws.focused_window_id(), Some(WindowId(5)));
+        let mut lost = Workspace::new();
+        lost.add_window(Window::new(10));
+        ws.absorb(lost);
+        assert_eq!(ws.focused_window_id(), Some(WindowId(5)));
+    }
+
+    #[test]
+    fn absorbing_a_lost_screen_keeps_every_window_and_the_focus() {
+        let mut ws = workspace_with(3);
+        ws.focus_window(WindowId(2));
+        let mut lost = Workspace::new();
+        lost.add_window(Window::new(10));
+        lost.add_window(Window::new(11));
+        lost.add_floating_window(Window::new(12));
+        ws.absorb(lost);
+        let mut ids: Vec<_> = ws.all_window_ids().map(|id| id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 10, 11, 12]);
+        assert_eq!(ws.floating_windows().len(), 1);
+        assert_eq!(ws.focused_window_id(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn absorbing_keeps_a_floating_focus_and_brings_monocle_and_maximize_along() {
+        let mut ws = workspace_with(1);
+        ws.add_floating_window(Window::new(5));
+        let mut monocled = Workspace::new();
+        monocled.add_window(Window::new(30));
+        monocled.add_window(Window::new(31));
+        monocled.toggle_monocle();
+        let mut maximized = Workspace::new();
+        maximized.add_window(Window::new(20));
+        maximized.toggle_maximize();
+        ws.absorb(monocled);
+        ws.absorb(maximized);
+        assert_eq!(ws.focused_window_id(), Some(WindowId(5)));
+        assert!(!ws.is_monocle() && !ws.is_maximized());
+        let mut ids: Vec<_> = ws.all_window_ids().map(|id| id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 5, 20, 30, 31]);
     }
 
     #[test]

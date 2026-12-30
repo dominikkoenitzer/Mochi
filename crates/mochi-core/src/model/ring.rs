@@ -428,6 +428,15 @@ mod tests {
     }
 
     #[test]
+    fn insert_at_the_focused_index_keeps_the_same_element_focused() {
+        let mut r = ring();
+        r.focus(2);
+        r.insert(2, 99);
+        assert_eq!(r.elements(), &[0, 1, 99, 2, 3]);
+        assert_eq!(r.focused(), Some(&2));
+    }
+
+    #[test]
     fn insert_focused_focuses_the_new_element() {
         let mut r = ring();
         let idx = r.insert_focused(2, 99);
