@@ -627,20 +627,24 @@ fn register_autostart(layout: &Layout) -> Result<(), String> {
 /// Removes the Run value when it runs mochic, and puts back the value
 /// scripts\autostart.ps1 -Enable saved when it replaced one.
 fn unregister_autostart() -> Result<(), String> {
-    let Some((current, _)) = win::read_text(plan::RUN_KEY, plan::RUN_VALUE)? else {
-        return Ok(());
+    let current = win::read_text(plan::RUN_KEY, plan::RUN_VALUE)?.map(|(value, _)| value);
+    let saved = match &current {
+        Some(value) if plan::runs_mochic(value) => win::read_text(plan::STATE_KEY, RUN_BACKUP)?,
+        _ => None,
     };
-    if !plan::runs_mochic(&current) {
-        return Ok(());
-    }
-    win::delete_value(plan::RUN_KEY, plan::RUN_VALUE)?;
-    if let Some((saved, _)) = win::read_text(plan::STATE_KEY, RUN_BACKUP)? {
-        let kind_name = format!("{RUN_BACKUP}_Kind");
-        let expandable = win::read_text(plan::STATE_KEY, &kind_name)?
-            .is_some_and(|(kind, _)| kind == "ExpandString");
-        win::write_text(plan::RUN_KEY, plan::RUN_VALUE, &saved, expandable)?;
-        win::delete_value(plan::STATE_KEY, RUN_BACKUP)?;
-        win::delete_value(plan::STATE_KEY, &kind_name)?;
+    let kind_name = format!("{RUN_BACKUP}_Kind");
+    for step in plan::run_removal(current.as_deref(), saved.is_some()) {
+        match step {
+            plan::RunStep::Remove => win::delete_value(plan::RUN_KEY, plan::RUN_VALUE)?,
+            plan::RunStep::PutBack => {
+                let Some((saved, _)) = &saved else { continue };
+                let expandable = win::read_text(plan::STATE_KEY, &kind_name)?
+                    .is_some_and(|(kind, _)| kind == "ExpandString");
+                win::write_text(plan::RUN_KEY, plan::RUN_VALUE, saved, expandable)?;
+                win::delete_value(plan::STATE_KEY, RUN_BACKUP)?;
+                win::delete_value(plan::STATE_KEY, &kind_name)?;
+            }
+        }
     }
     Ok(())
 }

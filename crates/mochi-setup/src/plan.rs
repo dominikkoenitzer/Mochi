@@ -444,6 +444,24 @@ pub fn run_action(current: Option<&str>, wanted: &str) -> RunAction {
     }
 }
 
+/// What an uninstall does to the Run value, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStep {
+    /// Delete mochic's value.
+    Remove,
+    /// Write the value scripts\autostart.ps1 -Enable saved over mochic's, then drop the saved copy.
+    PutBack,
+}
+
+/// Mochic's value goes, and a saved one is written over it in one step, so no stop leaves the name free with the other program's value only in the backup.
+pub fn run_removal(current: Option<&str>, saved: bool) -> &'static [RunStep] {
+    match current {
+        Some(value) if runs_mochic(value) && saved => &[RunStep::PutBack],
+        Some(value) if runs_mochic(value) => &[RunStep::Remove],
+        _ => &[],
+    }
+}
+
 /// `mochic quickstart` writes whichever of the two files is missing and
 /// never overwrites one, so it only has to run when one of them is.
 pub fn needs_quickstart(config: bool, hotkeys: bool, legacy_hotkeys: bool) -> bool {
@@ -991,6 +1009,22 @@ mod tests {
         assert_eq!(
             run_action(Some(r"C:\Other\app.exe"), &wanted),
             RunAction::LeaveAlone
+        );
+    }
+
+    #[test]
+    fn a_saved_run_value_replaces_ours_without_a_moment_in_between() {
+        let ours = autostart_command(Path::new(r"C:\b\mochic.exe"));
+        assert_eq!(
+            run_removal(Some(&ours), true),
+            &[RunStep::PutBack],
+            "a stop after removing ours left the other program's value only in the backup"
+        );
+        assert_eq!(run_removal(Some(&ours), false), &[RunStep::Remove]);
+        assert_eq!(run_removal(None, true), &[] as &[RunStep]);
+        assert_eq!(
+            run_removal(Some(r"C:\Other\app.exe"), true),
+            &[] as &[RunStep]
         );
     }
 
