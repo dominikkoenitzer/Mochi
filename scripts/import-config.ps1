@@ -236,7 +236,13 @@ function Convert-Config {
         if ($keys -contains 'app_specific_configuration_path') {
             $asc = $json.app_specific_configuration_path
             Write-Detail "app_specific_configuration_path kept: $asc"
-            $expanded = $asc -replace '\$Env:USERPROFILE', $env:USERPROFILE -replace '/', '\'
+            # The spellings the daemon's expand_env reads: $Env:NAME, $NAME and %NAME%.
+            $expanded = [regex]::Replace("$asc", '\$(?i:env:)?([A-Za-z0-9_]+)', {
+                param($match)
+                $value = [Environment]::GetEnvironmentVariable($match.Groups[1].Value)
+                if ($value) { $value } else { $match.Value }
+            })
+            $expanded = [Environment]::ExpandEnvironmentVariables($expanded) -replace '/', '\'
             if (Test-Path -LiteralPath $expanded) {
                 Write-Detail "   the file is there, the applications.json format is read as is"
             } else {
