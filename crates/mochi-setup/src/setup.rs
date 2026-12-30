@@ -752,7 +752,7 @@ fn other_bin(layout: &Layout) -> Option<PathBuf> {
 }
 
 /// The last window of an install. The keys are those of the default hotkey file.
-const RUNNING: &str = "It starts with Windows from now on. With the default keys, alt + h, j, k and l move the focus from window to window, and alt + shift + e stops Mochi and brings every window back on screen. `mochic hotkeys` in a new terminal lists your keys.";
+const RUNNING: &str = "It starts with Windows from now on. alt + shift + e brings every window back on screen.";
 
 #[cfg(test)]
 mod tests {

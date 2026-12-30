@@ -101,7 +101,7 @@ $ConfigPath = Join-Path $env:USERPROFILE 'mochi.json'
 $HotkeyDir = Join-Path $env:USERPROFILE '.config\mochi'
 $HotkeyPath = Join-Path $HotkeyDir 'hotkeys'
 $LegacyHotkeyPath = Join-Path $HotkeyDir 'whkdrc'
-$LogPath = Join-Path $env:LOCALAPPDATA 'mochi'
+$LogPath = Join-Path $env:LOCALAPPDATA 'mochi\mochi.log'
 $EnvKey = 'HKCU:\Environment'
 $EnvValueName = 'Path'
 # What the acquisition step fetched, filled in by the functions below. A
