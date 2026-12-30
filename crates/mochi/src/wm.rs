@@ -7131,6 +7131,8 @@ mod tests {
         asks: Mutex<Vec<Hwnd>>,
         /// The frozen windows something waited for.
         waited: Mutex<Vec<Hwnd>>,
+        /// Every window asked to close.
+        closes: Mutex<Vec<Hwnd>>,
     }
 
     impl FakePlatform {
@@ -7170,6 +7172,7 @@ mod tests {
                 silent: crate::platform::Silent::new(),
                 asks: Mutex::new(Vec::new()),
                 waited: Mutex::new(Vec::new()),
+                closes: Mutex::new(Vec::new()),
             }
         }
 
@@ -7512,7 +7515,8 @@ mod tests {
             self.desktop_focus.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn close(&self, _hwnd: Hwnd) -> Result<()> {
+        fn close(&self, hwnd: Hwnd) -> Result<()> {
+            self.closes.lock().unwrap().push(hwnd);
             Ok(())
         }
         fn set_transparency(&self, hwnd: Hwnd, alpha: Option<u8>) -> Result<()> {
@@ -10031,6 +10035,93 @@ alt + j : focus down
             direction: mochi_client::Direction::Left,
         });
         assert_eq!(response, Response::Ok);
+    }
+
+    #[test]
+    fn every_command_aimed_at_the_focus_is_refused_for_an_unmanaged_window() {
+        use mochi_client::{Axis, CycleDirection, Direction, Sizing};
+        let (mut wm, platform) = manager(vec![window(1, "Draft"), window(2, "Notes")]);
+        wm.handle_command(Command::UnmanagedWindowOperationBehaviour {
+            behaviour: mochi_client::OperationBehaviour::NoOp,
+        });
+
+        // A dialog Mochi does not manage is in front of the managed windows.
+        let mut stray = window(9, "Save changes?");
+        stray.ex_style = crate::platform::types::ex_style::WS_EX_TOOLWINDOW;
+        platform.windows.lock().unwrap().push(stray);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(9));
+        assert!(!wm.foreground_is_managed());
+
+        platform.clear_history();
+        platform.shows.lock().unwrap().clear();
+        let named = |name: &str| name.to_owned();
+        for command in [
+            Command::Close,
+            Command::Minimize,
+            Command::Focus {
+                direction: Direction::Left,
+            },
+            Command::CycleFocus {
+                direction: CycleDirection::Next,
+            },
+            Command::Move {
+                direction: Direction::Left,
+            },
+            Command::CycleMove {
+                direction: CycleDirection::Next,
+            },
+            Command::ResizeAxis {
+                axis: Axis::Horizontal,
+                sizing: Sizing::Increase,
+            },
+            Command::ResizeEdge {
+                direction: Direction::Right,
+                sizing: Sizing::Increase,
+            },
+            Command::Promote,
+            Command::PromoteFocus,
+            Command::ToggleFloat,
+            Command::ToggleMaximize,
+            Command::ToggleMonocle,
+            Command::Unmanage,
+            Command::Stack {
+                direction: Direction::Left,
+            },
+            Command::Unstack,
+            Command::StackAll,
+            Command::UnstackAll,
+            Command::CycleStack {
+                direction: CycleDirection::Next,
+            },
+            Command::FocusStackWindow { index: 0 },
+            Command::MoveToWorkspace { index: 1 },
+            Command::SendToWorkspace { index: 1 },
+            Command::MoveToNamedWorkspace { name: named("2") },
+            Command::SendToNamedWorkspace { name: named("2") },
+            Command::MoveToMonitor { index: 0 },
+            Command::SendToMonitor { index: 0 },
+        ] {
+            let name = command.name();
+            let (response, _) = wm.handle_command(command);
+            assert_eq!(
+                response.error_message(),
+                Some("the focused window is not managed"),
+                "{name} ran under no-op while a window Mochi does not manage was in front"
+            );
+        }
+        assert!(
+            platform.closes.lock().unwrap().is_empty(),
+            "a window the user did not point at was asked to close"
+        );
+        assert!(
+            platform.shows.lock().unwrap().is_empty(),
+            "a window was minimized, maximized or hidden although every command was refused"
+        );
+        assert!(
+            platform.history.lock().unwrap().is_empty(),
+            "a window was moved"
+        );
+        assert_eq!(wm.state().all_window_ids().count(), 2);
     }
 
     #[test]
