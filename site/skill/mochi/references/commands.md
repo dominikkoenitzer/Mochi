@@ -285,7 +285,7 @@ Animation styles: `linear`, `ease-in-sine`, `ease-out-sine`, `ease-in-out-sine`,
 | `mochic float-rule <identifier> <id> [--matching-strategy <strategy>]` | Floats windows that match. |
 | `mochic ignore-rule <identifier> <id> [--matching-strategy <strategy>]` | Ignores windows that match. |
 | `mochic manage-rule <identifier> <id> [--matching-strategy <strategy>]` | Manages matching windows Mochi would otherwise skip. |
-| `mochic workspace-rule <identifier> <id> <monitor> <workspace> [--initial-only] [--matching-strategy <strategy>]` | Opens matching windows on that monitor and workspace. `--initial-only` routes only the first window the rule ever matches. |
+| `mochic workspace-rule <identifier> <id> <monitor> <workspace> [--initial-only] [--matching-strategy <strategy>]` | Opens matching windows on that monitor and workspace. `--initial-only` routes a window only the first time it appears. |
 
 - `<identifier>` is one of `exe`, `class`, `title`, `path`.
 - `<id>` is the value to match. Quote it if it contains spaces.

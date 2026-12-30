@@ -487,7 +487,7 @@ pub enum Cmd {
         monitor: usize,
         /// Zero-based workspace index on that monitor
         workspace: usize,
-        /// Only route the first window the rule ever matches
+        /// Only route a window the first time it appears
         #[arg(long)]
         initial_only: bool,
         /// How to compare
@@ -881,6 +881,32 @@ mod tests {
     #[test]
     fn the_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_text_on_initial_only_says_it_routes_each_window_once() {
+        // The daemon keeps a set of window handles, not of rules: each new window is routed once.
+        let help = Cli::command()
+            .find_subcommand_mut("workspace-rule")
+            .expect("workspace-rule exists")
+            .render_long_help()
+            .to_string();
+        let texts = [
+            ("mochic workspace-rule --help", help.as_str()),
+            ("docs/cli.md", include_str!("../../../docs/cli.md")),
+            (
+                "site/skill/mochi/references/commands.md",
+                include_str!("../../../site/skill/mochi/references/commands.md"),
+            ),
+        ];
+        for (name, text) in texts {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(!text.contains("the rule ever matches"), "{name}");
+            assert!(
+                !text.contains("a second window of the same application opens where you are"),
+                "{name}"
+            );
+        }
     }
 
     fn parse(args: &[&str]) -> Command {
