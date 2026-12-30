@@ -3117,6 +3117,10 @@ impl WindowManager {
             return;
         }
 
+        // Down by Mochi's own minimize, for a redraw: a minimized window reads as not maximized.
+        if self.minimized.contains(&hwnd) {
+            return;
+        }
         let model_says = target.maximized_window().map(|w| w.id) == Some(id);
         let windows_says = self.platform.is_maximized(hwnd);
         if model_says == windows_says {
@@ -14067,6 +14071,34 @@ alt + j : focus down
         assert!(
             platform.focused.lock().unwrap().is_empty(),
             "the redraw moved the keyboard"
+        );
+    }
+
+    /// While the redraw has the maximized window down, it moves and reads as
+    /// not maximized. That is Mochi's own minimize, not the user's restore.
+    #[test]
+    fn a_maximized_window_down_for_the_redraw_keeps_its_maximize_in_the_model() {
+        let (mut wm, platform) =
+            manager_focused_on(vec![window(1, "Browser"), notepad(2, "Notes")], Hwnd(1));
+        platform.user_maximizes(Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        assert!(
+            wm.we_hid(Hwnd(2)),
+            "the maximize left the other window in view"
+        );
+
+        wm.on_monitor_event(MonitorEventKind::DisplayChange);
+        wm.on_event(Event::Redraw(Redraw::DisplaysSettled(1)));
+        wm.on_window_event(WindowEventKind::MinimizeStart, Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+
+        assert!(
+            is_maximized_here(&wm),
+            "the redraw's minimize ended the maximize"
+        );
+        assert!(
+            wm.we_hid(Hwnd(2)),
+            "the window behind the maximize came out"
         );
     }
 
