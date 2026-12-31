@@ -163,14 +163,14 @@
     "code": "{\n  \"mcpServers\": {\n    \"mochi\": {\n      \"command\": \"C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\Programs\\\\Mochi\\\\bin\\\\mochic.exe\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}"
   },
   "new": {
-    "version": "0.1.38",
+    "version": "0.1.39",
     "items": [
-      "When the last tile closes or moves away, the floating window that is left gets the focus.",
-      "A new tile that opens behind a monocle no longer takes the keys from a floating window.",
-      "After you follow a window to a screen with a maximized one, the keys go to the window in front.",
-      "With one screen pinned in the settings, the others keep their own places.",
-      "<code>mochic check</code> reports a rule written as an empty list, which matches no window.",
-      "Uninstall no longer risks losing the login entry another program had under the same name."
+      "A floating window whose screen went away while it was hidden comes back within reach, and goes home when the screen returns.",
+      "A maximized window stays maximized when Windows redraws the screens, as after sleep.",
+      "When the only window of a workspace is sent to another monitor, it no longer keeps the keyboard.",
+      "A reload that cannot read the hotkey file or the application rules says so and keeps the ones last read.",
+      "<code>mochic check</code> says when the running Mochi reads other files than the ones it checked.",
+      "The import reads every key Mochi knows and finds a rules file named by a variable."
     ]
   },
   "requirements": [
