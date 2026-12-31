@@ -3308,6 +3308,10 @@ impl WindowManager {
     /// Brings a window back that lies on no screen, where Mochi once sent it.
     /// One anywhere else off screen was put there by its program.
     fn fetch_from_nowhere(&self, hwnd: Hwnd) {
+        // Nothing is moved in a pause, so no way home is written down either.
+        if self.core.is_paused {
+            return;
+        }
         let Some(sent) = self.placed.borrow().get(&hwnd).copied() else {
             return;
         };
@@ -19272,6 +19276,32 @@ alt + j : focus down
         lands(&mut wm, &platform, 2, fetched_to);
 
         wm.handle_command(Command::TogglePause);
+        screens_are(&mut wm, &platform, desk);
+        assert_eq!(sent_to(&platform, 2), fetched_to, "moved in a pause");
+        wm.handle_command(Command::TogglePause);
+        assert_eq!(sent_to(&platform, 2), dragged);
+    }
+
+    #[test]
+    fn a_fetched_window_goes_home_after_a_pause_with_a_smaller_screen_in_between() {
+        let dragged = Rect::new(1900, 1300, 2500, 1700);
+        let (mut wm, platform) = hidden_floating(dragged);
+        let desk = platform.monitors().unwrap();
+        let screen = |width, height| {
+            vec![MonitorInfo {
+                size: Rect::new(0, 0, width, height),
+                work_area: Rect::new(0, 0, width, height),
+                ..small_screen()
+            }]
+        };
+        screens_are(&mut wm, &platform, screen(1800, 1200));
+        let fetched_to = sent_to(&platform, 2);
+        assert_ne!(fetched_to, dragged, "never fetched");
+        lands(&mut wm, &platform, 2, fetched_to);
+
+        wm.handle_command(Command::TogglePause);
+        // The place it was fetched to is on no screen now.
+        screens_are(&mut wm, &platform, screen(600, 400));
         screens_are(&mut wm, &platform, desk);
         assert_eq!(sent_to(&platform, 2), fetched_to, "moved in a pause");
         wm.handle_command(Command::TogglePause);
