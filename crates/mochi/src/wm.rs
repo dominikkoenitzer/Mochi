@@ -19250,7 +19250,9 @@ alt + j : focus down
                     ..small_screen()
                 }],
             );
-            assert!(sent_to(&platform, 2).right <= 1280, "left on no screen");
+            let fetched_to = sent_to(&platform, 2);
+            assert!(fetched_to.right <= 1280, "left on no screen");
+            lands(&mut wm, &platform, 2, fetched_to);
         }
         screens_are(&mut wm, &platform, desk);
         assert_eq!(sent_to(&platform, 2), dragged);
@@ -19261,7 +19263,9 @@ alt + j : focus down
         let (mut wm, platform) = hidden_floating(Rect::new(1500, 900, 2900, 1700));
         let desk = platform.monitors().unwrap();
         screens_are(&mut wm, &platform, vec![small_screen()]);
-        // Whatever it was fetched to, it is taken somewhere else now.
+        let fetched_to = sent_to(&platform, 2);
+        lands(&mut wm, &platform, 2, fetched_to);
+        // The user takes it somewhere else.
         let chosen = Rect::new(40, 60, 840, 660);
         wm.handle_command(Command::FocusWorkspace { index: 0 });
         lands(&mut wm, &platform, 2, chosen);
