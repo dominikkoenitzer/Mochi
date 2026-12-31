@@ -3351,6 +3351,10 @@ impl WindowManager {
     /// Sends a fetched window back once its old place is on a screen again, as
     /// after sleep or a game. One that was moved in the meantime stays.
     fn return_the_fetched(&self) {
+        // Nothing is moved in a pause, and its end asks again.
+        if self.core.is_paused {
+            return;
+        }
         let screens = self.core.monitors();
         let back: Vec<(Hwnd, (Rect, Rect))> = self
             .fetched
@@ -19255,6 +19259,22 @@ alt + j : focus down
             lands(&mut wm, &platform, 2, fetched_to);
         }
         screens_are(&mut wm, &platform, desk);
+        assert_eq!(sent_to(&platform, 2), dragged);
+    }
+
+    #[test]
+    fn a_fetched_window_goes_home_after_a_pause_in_which_its_screen_came_back() {
+        let dragged = Rect::new(1500, 900, 2900, 1700);
+        let (mut wm, platform) = hidden_floating(dragged);
+        let desk = platform.monitors().unwrap();
+        screens_are(&mut wm, &platform, vec![small_screen()]);
+        let fetched_to = sent_to(&platform, 2);
+        lands(&mut wm, &platform, 2, fetched_to);
+
+        wm.handle_command(Command::TogglePause);
+        screens_are(&mut wm, &platform, desk);
+        assert_eq!(sent_to(&platform, 2), fetched_to, "moved in a pause");
+        wm.handle_command(Command::TogglePause);
         assert_eq!(sent_to(&platform, 2), dragged);
     }
 
