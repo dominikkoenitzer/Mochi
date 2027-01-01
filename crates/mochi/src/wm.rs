@@ -2225,6 +2225,12 @@ impl WindowManager {
                 self.arrived_maximized.insert(handle(*id), None);
                 continue;
             }
+            // Put away, as in `finish_redraw`: only under a cloak can it be restored unseen.
+            if self.is_put_away(handle(*id))
+                && record(&self.hidden).behaviour_of(handle(*id)) != Some(HidingBehaviour::Cloak)
+            {
+                continue;
+            }
             self.ask([handle(*id)]);
             let (state, _) = self.restore_state(handle(*id));
             match self.platform.show(handle(*id), state) {
@@ -15329,6 +15335,27 @@ alt + j : focus down
         change(&platform, 1, |w| w.title = "Notes".into());
         wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
         assert!(wm.is_floating(WindowId(1)));
+    }
+
+    #[test]
+    fn a_rule_that_floats_a_maximized_window_on_a_hidden_workspace_leaves_it_off_screen() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            let (mut wm, platform) = manager(vec![window(1, "Notes"), window(2, "Editor")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+            wm.handle_command(Command::ToggleMaximize);
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            assert!(wm.we_hid(Hwnd(1)), "{behaviour:?}");
+
+            wm.push_rule(RuleDecision::Float, titled("Notes"));
+            wm.reapply_rules();
+            assert!(wm.is_floating(WindowId(1)), "{behaviour:?}");
+            let info = platform.window_info(Hwnd(1)).unwrap();
+            assert!(
+                info.minimized || !info.visible,
+                "{behaviour:?}: a window of a workspace not in view came on screen"
+            );
+        }
     }
 
     #[test]
