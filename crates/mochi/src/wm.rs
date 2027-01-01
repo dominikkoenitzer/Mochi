@@ -4524,20 +4524,10 @@ impl WindowManager {
         let Ok(target) = self.core.workspace_mut(monitor, workspace) else {
             return;
         };
-        if let Some(window) = target
-            .containers_mut()
-            .iter_mut()
-            .find_map(|container| container.window_mut(id))
-        {
+        // Through `refresh_window`, which also reaches a monocled or maximized window.
+        if let Some(mut window) = target.window(id).cloned() {
             title.clone_into(&mut window.title);
-            return;
-        }
-        if let Some(window) = target
-            .floating_windows_mut()
-            .iter_mut()
-            .find(|window| window.id == id)
-        {
-            title.clone_into(&mut window.title);
+            target.refresh_window(&window);
         }
     }
 
@@ -12614,6 +12604,22 @@ alt + j : focus down
             "the window was moved to a workspace nobody is looking at and left \
              on screen, and nothing knows it is owed back"
         );
+    }
+
+    #[test]
+    fn a_maximized_or_monocled_window_keeps_its_title_up_to_date() {
+        for command in [Command::ToggleMaximize, Command::ToggleMonocle] {
+            let (mut wm, platform) = manager(vec![window(1, "Inbox"), window(2, "Editor")]);
+            wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+            wm.handle_command(command.clone());
+            platform.windows.lock().unwrap()[0].title = "Report".into();
+            wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
+            assert_eq!(
+                wm.state().window(WindowId(1)).unwrap().title,
+                "Report",
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
