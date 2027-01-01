@@ -2225,6 +2225,16 @@ impl WindowManager {
                 self.arrived_maximized.insert(handle(*id), None);
                 continue;
             }
+            // Put away, as in `finish_redraw`: only under a cloak can it be restored unseen.
+            if self.is_put_away(handle(*id))
+                && record(&self.hidden).behaviour_of(handle(*id)) != Some(HidingBehaviour::Cloak)
+            {
+                // A tile is taken out of its maximize once it is back and laid out.
+                if !self.is_floating(*id) {
+                    self.arrived_maximized.insert(handle(*id), None);
+                }
+                continue;
+            }
             self.ask([handle(*id)]);
             let (state, _) = self.restore_state(handle(*id));
             match self.platform.show(handle(*id), state) {
@@ -4518,20 +4528,10 @@ impl WindowManager {
         let Ok(target) = self.core.workspace_mut(monitor, workspace) else {
             return;
         };
-        if let Some(window) = target
-            .containers_mut()
-            .iter_mut()
-            .find_map(|container| container.window_mut(id))
-        {
+        // Through `refresh_window`, which also reaches a monocled or maximized window.
+        if let Some(mut window) = target.window(id).cloned() {
             title.clone_into(&mut window.title);
-            return;
-        }
-        if let Some(window) = target
-            .floating_windows_mut()
-            .iter_mut()
-            .find(|window| window.id == id)
-        {
-            title.clone_into(&mut window.title);
+            target.refresh_window(&window);
         }
     }
 
@@ -12611,6 +12611,22 @@ alt + j : focus down
     }
 
     #[test]
+    fn a_maximized_or_monocled_window_keeps_its_title_up_to_date() {
+        for command in [Command::ToggleMaximize, Command::ToggleMonocle] {
+            let (mut wm, platform) = manager(vec![window(1, "Inbox"), window(2, "Editor")]);
+            wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+            wm.handle_command(command.clone());
+            platform.windows.lock().unwrap()[0].title = "Report".into();
+            wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
+            assert_eq!(
+                wm.state().window(WindowId(1)).unwrap().title,
+                "Report",
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_window_that_was_not_named_a_reuser_is_left_where_it_is() {
         // The same rename without the rule. A title change is an everyday
         // event and must not move anybody's window on its own.
@@ -15329,6 +15345,62 @@ alt + j : focus down
         change(&platform, 1, |w| w.title = "Notes".into());
         wm.on_window_event(WindowEventKind::NameChange, Hwnd(1));
         assert!(wm.is_floating(WindowId(1)));
+    }
+
+    #[test]
+    fn a_rule_that_floats_a_maximized_window_on_a_hidden_workspace_leaves_it_off_screen() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            let (mut wm, platform) = manager(vec![window(1, "Notes"), window(2, "Editor")]);
+            wm.core.window_hiding_behaviour = behaviour;
+            wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+            wm.handle_command(Command::ToggleMaximize);
+            wm.handle_command(Command::FocusWorkspace { index: 1 });
+            assert!(wm.we_hid(Hwnd(1)), "{behaviour:?}");
+
+            wm.push_rule(RuleDecision::Float, titled("Notes"));
+            wm.reapply_rules();
+            assert!(wm.is_floating(WindowId(1)), "{behaviour:?}");
+            let info = platform.window_info(Hwnd(1)).unwrap();
+            assert!(
+                info.minimized || !info.visible,
+                "{behaviour:?}: a window of a workspace not in view came on screen"
+            );
+        }
+    }
+
+    #[test]
+    fn a_maximize_released_behind_a_stack_is_undone_when_the_window_comes_back() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor")]);
+        wm.core.window_hiding_behaviour = HidingBehaviour::Minimize;
+        wm.core.window_container_behaviour = mochi_core::model::WindowContainerBehaviour::Append;
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleMaximize);
+        platform.windows.lock().unwrap().push(window(2, "Notes"));
+        wm.on_window_event(WindowEventKind::Created, Hwnd(2));
+        // Behind the new window in one stack, so off screen.
+        assert!(platform.window_info(Hwnd(1)).unwrap().minimized);
+
+        platform.shows.lock().unwrap().clear();
+        wm.handle_command(Command::CycleStack {
+            direction: mochi_client::CycleDirection::Next,
+        });
+        wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+        wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+        let restores = platform
+            .shows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(hwnd, state)| {
+                *hwnd == Hwnd(1)
+                    && matches!(state, ShowState::Restore | ShowState::RestoreNoActivate)
+            })
+            .count();
+        // One brings it back from the minimize, which keeps a maximize; one takes it out of that.
+        assert!(
+            restores >= 2,
+            "it came back maximized over its tile: {restores}"
+        );
     }
 
     #[test]
