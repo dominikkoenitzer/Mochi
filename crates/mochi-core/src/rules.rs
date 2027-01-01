@@ -148,7 +148,11 @@ impl IdWithIdentifier {
         }
         let fold = folds_case(self.kind);
         let value = fold_case(raw, fold);
-        let id = fold_case(&self.id, fold);
+        let mut id = fold_case(&self.id, fold);
+        // Windows reports a path with backslashes; a hand written one may have the others.
+        if self.kind == ApplicationIdentifier::Path && id.contains('/') {
+            id = Cow::Owned(id.replace('/', "\\"));
+        }
         let (value, id) = (value.as_ref(), id.as_ref());
         match self.strategy() {
             MatchingStrategy::Equals => value == id,
@@ -1759,6 +1763,33 @@ mod tests {
             "an empty ignore rule must not disable the window manager"
         );
         assert_eq!(sets.validate().len(), 1);
+    }
+
+    #[test]
+    fn a_path_rule_takes_either_slash() {
+        let w = WindowInfo::new("", "", "game.exe", r"C:\Games\Big\game.exe");
+        let hit = |id: &str, strategy| {
+            IdWithIdentifier::new(ApplicationIdentifier::Path, id, strategy).matches(&w)
+        };
+        for (id, strategy) in [
+            ("C:/Games/Big/game.exe", MatchingStrategy::Equals),
+            ("C:/Games/Big/game.exe", MatchingStrategy::Legacy),
+            ("c:/games/", MatchingStrategy::StartsWith),
+            ("/Big/", MatchingStrategy::Contains),
+        ] {
+            assert!(hit(id, strategy), "{strategy:?} missed {id}");
+        }
+        assert!(!hit("C:/Games/", MatchingStrategy::DoesNotStartWith));
+        // A title is text, there a slash is a slash.
+        let title = WindowInfo::new(r"a\b", "", "", "");
+        assert!(
+            !IdWithIdentifier::new(
+                ApplicationIdentifier::Title,
+                "a/b",
+                MatchingStrategy::Equals
+            )
+            .matches(&title)
+        );
     }
 
     #[test]
