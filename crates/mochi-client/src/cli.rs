@@ -1244,6 +1244,69 @@ mod tests {
     }
 
     #[test]
+    fn mochic_alone_prints_the_list_of_commands() {
+        let Err(error) = Cli::try_parse_from(["mochic"]) else {
+            panic!("`mochic` alone parsed");
+        };
+        let text = error.render().to_string();
+        assert!(text.contains("Commands:"), "{text}");
+        assert!(text.contains("focus-workspace"), "{text}");
+    }
+
+    #[test]
+    fn a_checker_knows_which_command_names_a_key_can_carry() {
+        // Names that need arguments do not parse alone and are still bindable.
+        for name in ["focus", "resize-axis", "workspace-rule", "stop", "state"] {
+            assert!(is_bindable_subcommand(name), "{name}");
+        }
+        // `start wt` is the shell launching a terminal, not a broken binding.
+        for name in ["start", "quickstart", "schema", "check", "mcp"] {
+            assert!(!is_bindable_subcommand(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_a_binding_sends_is_a_command_mochic_keeps_to_itself() {
+        assert!(Command::Start.is_client_side());
+        assert!(Command::Quickstart.is_client_side());
+        for line in [
+            "stop",
+            "focus left",
+            "state",
+            "retile",
+            "subscribe-pipe bar",
+        ] {
+            let command = binding(line).unwrap();
+            assert!(!command.is_client_side(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_help_or_version_flag_in_a_binding_is_named_as_one() {
+        for line in ["--help", "-h", "focus --help", "--version", "-V", "--"] {
+            let message = binding(line).unwrap_err();
+            assert!(
+                message.ends_with("not a help or version flag"),
+                "for {line}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_in_a_binding_is_named() {
+        for (line, named) in [
+            ("focus sideways", "invalid value 'sideways'"),
+            ("focus-workspace two", "invalid value 'two'"),
+            ("border-colour 256 0 0", "invalid value '256'"),
+            ("focus left --json", "unexpected argument '--json'"),
+        ] {
+            let message = binding(line).unwrap_err();
+            assert!(message.contains(named), "for {line}: {message}");
+            assert_eq!(message.lines().count(), 1, "for {line}: {message}");
+        }
+    }
+
+    #[test]
     fn a_binding_sends_what_the_command_line_would_send() {
         assert_eq!(
             binding("focus left").unwrap(),
