@@ -11601,6 +11601,35 @@ alt + j : focus down
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
+    /// Both screens change at once, each to the resolution the other had.
+    #[test]
+    fn two_screens_that_trade_sizes_keep_their_own_windows() {
+        let screen = |id: isize, left: i32, (w, h): (i32, i32)| {
+            let area = Rect::new(left, 0, left + w, h);
+            MonitorInfo {
+                id: MonitorId(id),
+                device_name: format!(r"\\.\DISPLAY{id}"),
+                device_description: format!("Model {id}"),
+                size: area,
+                work_area: area,
+                dpi: 96,
+                primary: id == 1,
+            }
+        };
+        let (small, large) = ((1920, 1080), (2560, 1440));
+        let (mut wm, platform) = manager_on(
+            vec![window(1, "One")],
+            vec![screen(1, 0, small), screen(2, 1920, large)],
+        );
+        desk_changes(
+            &mut wm,
+            &platform,
+            &[screen(1, 0, large), screen(2, 2560, small)],
+        );
+        assert_eq!(stacks_on(&wm, &screen(1, 0, large), 0), [vec![Hwnd(1)]]);
+        assert!(stacks_on(&wm, &screen(2, 2560, small), 0).is_empty());
+    }
+
     /// Restores window 7, which Windows puts on the main screen.
     fn restores_7_on(wm: &mut WindowManager, platform: &FakePlatform, main: isize) {
         alters(platform, 7, |w| {
