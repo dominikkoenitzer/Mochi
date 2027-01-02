@@ -161,7 +161,10 @@ pub fn validate_pipe_name(name: &str) -> Result<()> {
         // command) but the worker answering each one with an error nobody reads
         // eventually blocks, and every real subscriber then misses events for
         // the two seconds it takes the write to time out.
-        || name.eq_ignore_ascii_case(crate::PIPE_SUFFIX)
+        // Windows drops trailing dots and spaces, so `mochi.` is that pipe too.
+        || name
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(crate::PIPE_SUFFIX)
         || name.len() > 200
         || name
             .chars()
@@ -227,6 +230,23 @@ mod tests {
         // And an ordinary subscriber name is still fine.
         assert!(validate_pipe_name("mochi-bar").is_ok());
         assert!(validate_pipe_name("my-status-bar").is_ok());
+    }
+
+    #[test]
+    fn a_name_windows_shortens_to_the_daemons_own_pipe_is_refused_too() {
+        // Windows drops trailing dots and spaces from the last part of a
+        // `\\.\pipe\` path, so each of these opens `\\.\pipe\mochi` itself.
+        for alias in ["mochi.", "mochi ", "MOCHI..", "mochi. .", "Mochi  "] {
+            assert!(
+                validate_pipe_name(alias).is_err(),
+                "{alias:?} reaches the daemon's command pipe"
+            );
+        }
+
+        // A dot or a space inside a name, or a longer name, is still fine.
+        assert!(validate_pipe_name("mochi.bar").is_ok());
+        assert!(validate_pipe_name("mochi bar").is_ok());
+        assert!(validate_pipe_name("mochi-bar.").is_ok());
     }
 
     #[test]
