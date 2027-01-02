@@ -2232,6 +2232,7 @@ impl WindowManager {
         for id in &changes.hide {
             self.hide_window(handle(*id));
         }
+        let mut kept_maximized = false;
         for id in &changes.restore {
             // A restore can take it out of its full screen. It is owed one
             // once it lets go of the screen, or it stays maximized over its tile.
@@ -2256,6 +2257,7 @@ impl WindowManager {
                     tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore");
                     // Still maximized, so the model keeps what Windows kept.
                     self.follow_external_maximize(handle(*id));
+                    kept_maximized = true;
                 }
             }
         }
@@ -2277,6 +2279,10 @@ impl WindowManager {
             self.draw();
         }
         for id in &changes.show {
+            // Hidden again behind a maximize that stayed.
+            if kept_maximized && self.core.is_managed(*id) && self.is_put_away(handle(*id)) {
+                continue;
+            }
             self.show_window(handle(*id));
         }
         // And the ones that were still hidden above.
@@ -15684,6 +15690,13 @@ alt + j : focus down
             Some(WindowId(1)),
             "the model gave up a maximize Windows kept"
         );
+        assert!(
+            wm.we_hid(Hwnd(2)),
+            "the tile behind the maximized window came back on screen"
+        );
+        let cloaks = platform.cloaks.lock().unwrap();
+        let last = cloaks.iter().rfind(|(w, _)| *w == Hwnd(2));
+        assert_eq!(last, Some(&(Hwnd(2), true)));
     }
 
     #[test]
