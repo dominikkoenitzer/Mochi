@@ -720,6 +720,8 @@ pub struct WindowManager {
     /// Windows that joined the layout maximized, and when each was told to go
     /// to its tile: `None` until its place is laid out for the first time.
     arrived_maximized: HashMap<Hwnd, Option<Told>>,
+    /// Those of them noted because the model let go of their maximize while they were put away.
+    released: HashSet<Hwnd>,
     /// When a window that was told to come back was last asked in vain.
     asked_again: Option<std::time::Instant>,
     /// The window the user is dragging or resizing, and its frame when the
@@ -935,6 +937,7 @@ impl WindowManager {
             scratchpads_owed: false,
             coming_back: HashMap::new(),
             arrived_maximized: HashMap::new(),
+            released: HashSet::new(),
             asked_again: None,
             drag_start: None,
             unmanaged_by_user: HashSet::new(),
@@ -1846,6 +1849,7 @@ impl WindowManager {
             && self.platform.is_maximized(hwnd)
         {
             self.arrived_maximized.insert(hwnd, None);
+            self.released.remove(&hwnd);
         }
     }
 
@@ -1888,13 +1892,22 @@ impl WindowManager {
                 self.arrived_maximized.remove(&hwnd);
                 continue;
             };
+            // A floating one whose maximize the model let go of needs no tile.
+            let floats = self.released.contains(&hwnd) && self.is_floating(window_id(hwnd));
+            if floats && self.fullscreen.contains_key(&hwnd) {
+                continue;
+            }
             // Switched off since: no tile will come, so its maximize counts.
-            if !self.is_on_tiled_workspace(window_id(hwnd)) {
+            if !floats && !self.is_on_tiled_workspace(window_id(hwnd)) {
                 self.arrived_maximized.remove(&hwnd);
                 continue;
             }
-            let placed = self.placements_for(monitor, workspace);
-            if !placed.iter().any(|(other, _)| *other == hwnd) {
+            if !floats
+                && !self
+                    .placements_for(monitor, workspace)
+                    .iter()
+                    .any(|(other, _)| *other == hwnd)
+            {
                 continue;
             }
             self.ask([hwnd]);
@@ -1909,7 +1922,7 @@ impl WindowManager {
             self.arrived_maximized.insert(hwnd, Some(told));
             self.send_later(DISPLAY_SETTLE, Event::ReturnCheck(hwnd));
             let target = WorkspaceRef::new(monitor, workspace);
-            if !touched.contains(&target) {
+            if !floats && !touched.contains(&target) {
                 touched.push(target);
             }
         }
@@ -2100,6 +2113,7 @@ impl WindowManager {
         self.minimize_unseen.remove(&hwnd);
         self.coming_back.remove(&hwnd);
         self.arrived_maximized.remove(&hwnd);
+        self.released.remove(&hwnd);
         let id = window_id(hwnd);
         // Before the lookup, because the foreground is cached for every window
         // that takes it, managed or not. A window Mochi never managed can be
@@ -2218,6 +2232,7 @@ impl WindowManager {
         for id in &changes.hide {
             self.hide_window(handle(*id));
         }
+        let mut kept_maximized = false;
         for id in &changes.restore {
             // A restore can take it out of its full screen. It is owed one
             // once it lets go of the screen, or it stays maximized over its tile.
@@ -2229,17 +2244,21 @@ impl WindowManager {
             if self.is_put_away(handle(*id))
                 && record(&self.hidden).behaviour_of(handle(*id)) != Some(HidingBehaviour::Cloak)
             {
-                // A tile is taken out of its maximize once it is back and laid out.
-                if !self.is_floating(*id) {
-                    self.arrived_maximized.insert(handle(*id), None);
-                }
+                // A tile is taken out of its maximize once it is back and laid out, a floating one once it is back.
+                self.arrived_maximized.insert(handle(*id), None);
+                self.released.insert(handle(*id));
                 continue;
             }
             self.ask([handle(*id)]);
             let (state, _) = self.restore_state(handle(*id));
             match self.platform.show(handle(*id), state) {
                 Ok(()) => self.note_return(handle(*id), false),
-                Err(e) => tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore"),
+                Err(e) => {
+                    tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore");
+                    // Still maximized, so the model keeps what Windows kept.
+                    self.follow_external_maximize(handle(*id));
+                    kept_maximized = true;
+                }
             }
         }
         // Before the layout: a window that is still maximized takes no tile.
@@ -2260,6 +2279,10 @@ impl WindowManager {
             self.draw();
         }
         for id in &changes.show {
+            // Hidden again behind a maximize that stayed.
+            if kept_maximized && self.core.is_managed(*id) && self.is_put_away(handle(*id)) {
+                continue;
+            }
             self.show_window(handle(*id));
         }
         // And the ones that were still hidden above.
@@ -2269,6 +2292,8 @@ impl WindowManager {
             self.minimized.insert(handle(*id));
             if let Err(e) = self.platform.show(handle(*id), ShowState::Minimize) {
                 tracing::debug!(hwnd = %handle(*id), error = %e, "could not minimize");
+                // Still on screen, so it is back in the layout as after a restore.
+                self.window_restored(handle(*id));
             }
         }
         if let Some(id) = changes.maximize {
@@ -2276,6 +2301,8 @@ impl WindowManager {
             self.arrived_maximized.remove(&handle(id));
             if let Err(e) = self.platform.show(handle(id), ShowState::Maximize) {
                 tracing::debug!(hwnd = %handle(id), error = %e, "could not maximize");
+                // Still at its size, so the model lets go of the maximize.
+                self.follow_external_maximize(handle(id));
             }
         }
         if let Some(id) = changes.close
@@ -7237,6 +7264,8 @@ mod tests {
         button_held: std::sync::atomic::AtomicBool,
         /// Windows that refuse to be hidden.
         unhidable: Mutex<Vec<Hwnd>>,
+        /// Show calls that fail, each for one window and one state.
+        refused_shows: Mutex<Vec<(Hwnd, ShowState)>>,
         /// Windows that stay off screen although the call to show them is Ok.
         stays_hidden: Mutex<Vec<Hwnd>>,
         /// Windows that cannot be uncloaked, the way an elevated one cannot.
@@ -7292,6 +7321,7 @@ mod tests {
                 nobody_in_front: false.into(),
                 button_held: false.into(),
                 unhidable: Mutex::new(Vec::new()),
+                refused_shows: Mutex::new(Vec::new()),
                 stays_hidden: Mutex::new(Vec::new()),
                 unrestorable: Mutex::new(Vec::new()),
                 no_view: Mutex::new(Vec::new()),
@@ -7598,6 +7628,9 @@ mod tests {
             self.watched_record();
             if state == ShowState::Hide && self.unhidable.lock().unwrap().contains(&hwnd) {
                 return Err(anyhow::anyhow!("this window cannot be hidden"));
+            }
+            if self.refused_shows.lock().unwrap().contains(&(hwnd, state)) {
+                return Err(anyhow::anyhow!("ShowWindowAsync failed"));
             }
             let taken_away = matches!(
                 state,
@@ -15496,6 +15529,174 @@ alt + j : focus down
                 "{behaviour:?}: a window of a workspace not in view came on screen"
             );
         }
+    }
+
+    /// A maximized window, floated by a rule while its workspace was left.
+    fn notes_floated_while_away(behaviour: HidingBehaviour) -> (WindowManager, Arc<FakePlatform>) {
+        let (mut wm, platform) = manager(vec![window(1, "Notes"), window(2, "Editor")]);
+        wm.core.window_hiding_behaviour = behaviour;
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleMaximize);
+        platform.user_maximizes(Hwnd(1));
+        wm.handle_command(Command::FocusWorkspace { index: 1 });
+        wm.push_rule(RuleDecision::Float, titled("Notes"));
+        wm.reapply_rules();
+        assert!(wm.is_floating(WindowId(1)), "{behaviour:?}");
+        platform.shows.lock().unwrap().clear();
+        (wm, platform)
+    }
+
+    fn restores_of(platform: &FakePlatform, hwnd: isize) -> usize {
+        platform
+            .shows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(other, state)| {
+                *other == Hwnd(hwnd)
+                    && matches!(state, ShowState::Restore | ShowState::RestoreNoActivate)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_maximize_released_by_a_rule_while_put_away_is_undone_when_the_window_comes_back() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            let (mut wm, platform) = notes_floated_while_away(behaviour);
+            wm.handle_command(Command::FocusWorkspace { index: 0 });
+            wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+            wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+            // Back from a minimize takes a restore that keeps the maximize; back from a hide takes none.
+            let owed = if behaviour == HidingBehaviour::Minimize {
+                2
+            } else {
+                1
+            };
+            assert!(
+                restores_of(&platform, 1) >= owed,
+                "{behaviour:?}: it came back maximized though it floats"
+            );
+            assert!(wm.is_floating(WindowId(1)), "{behaviour:?}");
+        }
+    }
+
+    #[test]
+    fn a_maximize_released_by_a_rule_while_put_away_stays_out_of_the_model_with_the_keyboard() {
+        for behaviour in [HidingBehaviour::Minimize, HidingBehaviour::Hide] {
+            for focus_first in [false, true] {
+                let (mut wm, platform) = notes_floated_while_away(behaviour);
+                if focus_first {
+                    // A click on its taskbar button brings it back and gives it the keyboard.
+                    change(&platform, 1, |w| {
+                        w.minimized = false;
+                        w.visible = true;
+                    });
+                    wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+                    wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+                } else {
+                    wm.handle_command(Command::FocusWorkspace { index: 0 });
+                    wm.on_window_event(WindowEventKind::MinimizeEnd, Hwnd(1));
+                    wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+                }
+                wm.on_window_event(WindowEventKind::LocationChange, Hwnd(1));
+                let maximized = wm
+                    .core
+                    .workspace(0, 0)
+                    .unwrap()
+                    .maximized_window()
+                    .map(|w| w.id);
+                assert_eq!(
+                    maximized, None,
+                    "{behaviour:?}, focus first {focus_first}: the model took the maximize a rule released"
+                );
+                assert!(
+                    wm.is_floating(WindowId(1)),
+                    "{behaviour:?}, focus first {focus_first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimize_windows_refuses_leaves_the_window_in_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform
+            .refused_shows
+            .lock()
+            .unwrap()
+            .push((Hwnd(1), ShowState::Minimize));
+        wm.handle_command(Command::Minimize);
+        assert!(!platform.is_minimized(Hwnd(1)));
+        assert!(
+            wm.state().is_managed(WindowId(1)),
+            "on screen, and its tile went to another"
+        );
+        assert!(
+            !wm.minimized.contains(&Hwnd(1)),
+            "a minimize of its own would read as Mochi's"
+        );
+    }
+
+    #[test]
+    fn a_maximize_windows_refuses_leaves_the_workspace_tiled() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform
+            .refused_shows
+            .lock()
+            .unwrap()
+            .push((Hwnd(1), ShowState::Maximize));
+        wm.handle_command(Command::ToggleMaximize);
+        let maximized = wm
+            .core
+            .workspace(0, 0)
+            .unwrap()
+            .maximized_window()
+            .map(|w| w.id);
+        assert_eq!(
+            maximized, None,
+            "the model holds a maximize Windows refused"
+        );
+        assert!(
+            !wm.we_hid(Hwnd(2)),
+            "hidden behind a maximize that is not there"
+        );
+    }
+
+    #[test]
+    fn a_restore_windows_refuses_leaves_the_maximize_in_the_model() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleMaximize);
+        platform.user_maximizes(Hwnd(1));
+        for state in [ShowState::Restore, ShowState::RestoreNoActivate] {
+            platform
+                .refused_shows
+                .lock()
+                .unwrap()
+                .push((Hwnd(1), state));
+        }
+        wm.handle_command(Command::ToggleMaximize);
+        assert!(platform.is_maximized(Hwnd(1)));
+        let maximized = wm
+            .core
+            .workspace(0, 0)
+            .unwrap()
+            .maximized_window()
+            .map(|w| w.id);
+        assert_eq!(
+            maximized,
+            Some(WindowId(1)),
+            "the model gave up a maximize Windows kept"
+        );
+        assert!(
+            wm.we_hid(Hwnd(2)),
+            "the tile behind the maximized window came back on screen"
+        );
+        let cloaks = platform.cloaks.lock().unwrap();
+        let last = cloaks.iter().rfind(|(w, _)| *w == Hwnd(2));
+        assert_eq!(last, Some(&(Hwnd(2), true)));
     }
 
     #[test]

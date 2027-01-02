@@ -411,6 +411,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_error_answer_counts_as_a_failure() {
+        let answer = |line: &str| serde_json::from_str::<Response>(line).unwrap();
+        let failed = answer(r#"{"response":"error","message":"no such monitor"}"#);
+        assert!(!failed.is_ok(), "an error answer was taken as success");
+        assert_eq!(failed.error_message(), Some("no such monitor"));
+        for line in [
+            r#"{"response":"ok"}"#,
+            r#"{"response":"state","state":{}}"#,
+            r#"{"response":"query","answer":0}"#,
+        ] {
+            assert!(answer(line).is_ok(), "{line} was taken as a failure");
+            assert_eq!(answer(line).error_message(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn enable_and_disable_on_the_wire_turn_a_switch_on_and_off() {
+        let state = |line: &str| match serde_json::from_str::<Command>(line).unwrap() {
+            Command::Border { state } => state.is_enabled(),
+            other => panic!("{other:?}"),
+        };
+        assert!(state(r#"{"cmd":"border","state":"enable"}"#));
+        assert!(!state(r#"{"cmd":"border","state":"disable"}"#));
+    }
+
+    #[test]
     fn notifications_round_trip_and_flatten_the_event() {
         let n = Notification::new(NotificationEvent::Manage {
             window: WindowRef::new(123, "Terminal", "wt.exe"),

@@ -296,6 +296,83 @@ mod tests {
     }
 
     #[test]
+    fn a_state_answer_of_the_documented_8_mib_arrives_whole() {
+        // docs/ipc.md: a line may not exceed 8 MiB, its newline included here.
+        let line_bytes = 8 * 1024 * 1024;
+        let wrapper = r#"{"response":"state","state":""}"#.len() + 1;
+        let answer = Response::State {
+            state: serde_json::Value::String("w".repeat(line_bytes - wrapper)),
+        };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &answer).unwrap();
+        assert_eq!(wire.len(), line_bytes);
+        let got: Response = read_message(&mut std::io::BufReader::new(wire.as_slice()))
+            .expect("an 8 MiB line is within the limit")
+            .unwrap();
+        assert_eq!(got, answer);
+
+        // One byte more is over it.
+        let mut wire = vec![b' '];
+        write_message(&mut wire, &answer).unwrap();
+        let err =
+            read_message::<_, Response>(&mut std::io::BufReader::new(wire.as_slice())).unwrap_err();
+        assert!(err.to_string().contains("maximum line length"), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_line_longer_than_the_read_buffer_is_dropped_whole() {
+        // The rest of the line spans many buffer fills before its newline.
+        let mut raw = vec![b'x'; MAX_MESSAGE_BYTES + 100_000];
+        raw.extend_from_slice(b"\n{\"cmd\":\"retile\"}\n");
+        let mut reader = std::io::BufReader::new(raw.as_slice());
+
+        let err = read_message::<_, Command>(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("maximum line length"), "{err}");
+        assert_eq!(
+            read_message::<_, Command>(&mut reader).unwrap(),
+            Some(Command::Retile),
+            "the command after an over-long line was lost"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_read_while_dropping_an_oversized_line_is_retried() {
+        /// Serves its bytes in small pieces and is interrupted once past the limit.
+        struct Interrupted {
+            bytes: Vec<u8>,
+            at: usize,
+            interrupted: bool,
+        }
+        impl std::io::Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.at > MAX_MESSAGE_BYTES && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(4096).min(self.bytes.len() - self.at);
+                buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+
+        let mut bytes = vec![b'x'; MAX_MESSAGE_BYTES + 20_000];
+        bytes.extend_from_slice(b"\n{\"cmd\":\"retile\"}\n");
+        let mut reader = std::io::BufReader::new(Interrupted {
+            bytes,
+            at: 0,
+            interrupted: false,
+        });
+
+        let err = read_message::<_, Command>(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert_eq!(
+            read_message::<_, Command>(&mut reader).unwrap(),
+            Some(Command::Retile)
+        );
+    }
+
+    #[test]
     fn the_tail_of_an_oversized_line_never_becomes_a_message() {
         // One unterminated line on the wire: padding, then something that looks
         // like a command, then the only newline. A reader that starts a fresh

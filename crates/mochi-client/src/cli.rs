@@ -837,12 +837,20 @@ fn one_line(error: &clap::Error) -> String {
     }
 
     let rendered = error.render().to_string();
-    let first = rendered
+    let mut lines = rendered
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("could not be parsed");
-    first.strip_prefix("error: ").unwrap_or(first).to_owned()
+        .skip_while(|line| line.is_empty());
+    let first = lines.next().unwrap_or("could not be parsed");
+    let mut message = first.strip_prefix("error: ").unwrap_or(first).to_owned();
+    // A line ending in a colon is a list header; its items are the lines up to the next blank one.
+    if message.ends_with(':') {
+        for item in lines.take_while(|line| !line.is_empty()) {
+            message.push(' ');
+            message.push_str(item);
+        }
+    }
+    message
 }
 
 #[cfg(test)]
@@ -1236,6 +1244,69 @@ mod tests {
     }
 
     #[test]
+    fn mochic_alone_prints_the_list_of_commands() {
+        let Err(error) = Cli::try_parse_from(["mochic"]) else {
+            panic!("`mochic` alone parsed");
+        };
+        let text = error.render().to_string();
+        assert!(text.contains("Commands:"), "{text}");
+        assert!(text.contains("focus-workspace"), "{text}");
+    }
+
+    #[test]
+    fn a_checker_knows_which_command_names_a_key_can_carry() {
+        // Names that need arguments do not parse alone and are still bindable.
+        for name in ["focus", "resize-axis", "workspace-rule", "stop", "state"] {
+            assert!(is_bindable_subcommand(name), "{name}");
+        }
+        // `start wt` is the shell launching a terminal, not a broken binding.
+        for name in ["start", "quickstart", "schema", "check", "mcp"] {
+            assert!(!is_bindable_subcommand(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_a_binding_sends_is_a_command_mochic_keeps_to_itself() {
+        assert!(Command::Start.is_client_side());
+        assert!(Command::Quickstart.is_client_side());
+        for line in [
+            "stop",
+            "focus left",
+            "state",
+            "retile",
+            "subscribe-pipe bar",
+        ] {
+            let command = binding(line).unwrap();
+            assert!(!command.is_client_side(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_help_or_version_flag_in_a_binding_is_named_as_one() {
+        for line in ["--help", "-h", "focus --help", "--version", "-V", "--"] {
+            let message = binding(line).unwrap_err();
+            assert!(
+                message.ends_with("not a help or version flag"),
+                "for {line}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_in_a_binding_is_named() {
+        for (line, named) in [
+            ("focus sideways", "invalid value 'sideways'"),
+            ("focus-workspace two", "invalid value 'two'"),
+            ("border-colour 256 0 0", "invalid value '256'"),
+            ("focus left --json", "unexpected argument '--json'"),
+        ] {
+            let message = binding(line).unwrap_err();
+            assert!(message.contains(named), "for {line}: {message}");
+            assert_eq!(message.lines().count(), 1, "for {line}: {message}");
+        }
+    }
+
+    #[test]
     fn a_binding_sends_what_the_command_line_would_send() {
         assert_eq!(
             binding("focus left").unwrap(),
@@ -1293,6 +1364,24 @@ mod tests {
                 .unwrap_err()
                 .contains("needs a command")
         );
+    }
+
+    #[test]
+    fn a_binding_that_leaves_out_an_argument_says_which_one() {
+        // clap lists the missing arguments on the lines after the first, which
+        // is all a configuration error keeps.
+        for (line, missing) in [
+            ("focus", &["<DIRECTION>"][..]),
+            ("resize-axis horizontal", &["<SIZING>"]),
+            ("resize-axis", &["<AXIS>", "<SIZING>"]),
+            ("workspace-rule exe app.exe", &["<MONITOR>", "<WORKSPACE>"]),
+        ] {
+            let message = binding(line).unwrap_err();
+            assert_eq!(message.lines().count(), 1, "for {line}: {message}");
+            for name in missing {
+                assert!(message.contains(name), "for {line}: {message}");
+            }
+        }
     }
 
     /// Every subcommand with a `--json` switch, by name.
