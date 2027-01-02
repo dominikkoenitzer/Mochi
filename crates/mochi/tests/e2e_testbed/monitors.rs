@@ -502,6 +502,82 @@ fn a_monitor_that_goes_and_comes_back_is_tiled_again() {
     steps.finish(&log);
 }
 
+/// The main monitor is gone for a moment. Windows moves the portrait one to the
+/// origin and calls it the first, and puts the main one beside it before both
+/// go back to their places.
+#[test]
+fn a_main_screen_that_drops_out_gets_its_windows_back() {
+    skip_unless_allowed!("a_main_screen_that_drops_out_gets_its_windows_back");
+
+    let file = write_json(
+        "monitors-dropout.json",
+        &Value::Array(vec![portrait(), landscape()]),
+    );
+    let daemon = start_on("dropout", &desk_config(), &file);
+    let log = daemon.log();
+    let pid = daemon.child.id();
+
+    let tall = spawn_on(PORTRAIT, 1);
+    let wide = spawn_on(LANDSCAPE_WORK, 2);
+
+    let alone = Rect::new(0, 0, 1080, 1920);
+    let beside = Rect::new(1080, 0, 4920, 2160);
+    let left = monitor(r"\\.\DISPLAY1", alone, alone);
+
+    let home = || {
+        let sorted = |mut frames: Vec<Rect>| {
+            frames.sort_by_key(|f| (f.left, f.top));
+            frames
+        };
+        for (screen, own) in [(PORTRAIT, &tall), (LANDSCAPE_WORK, &wide)] {
+            let count = if screen == PORTRAIT { 1 } else { 2 };
+            let there = sorted(wait_for_tiling_on(screen, count)?);
+            let own = sorted(visible_frames(own));
+            check(
+                own == there,
+                format!("{own:?} belong on {screen}, {there:?} are on it"),
+            )?;
+        }
+        Ok(())
+    };
+
+    let mut steps = Steps::default();
+
+    steps.step("each screen holds its own windows", || {
+        wait_for(Duration::from_secs(10), || managed_count() == 3)
+            .map_err(|_| format!("state shows {} managed windows", managed_count()))?;
+        home()
+    });
+
+    steps.step("the portrait screen left alone takes them all", || {
+        change_monitors(pid, &file, std::slice::from_ref(&left))?;
+        wait_for_tiling_on(alone, 3).map(|_| ())
+    });
+
+    steps.step("back at once, the main screen has its windows", || {
+        change_monitors(pid, &file, &[portrait(), landscape()])?;
+        home()
+    });
+
+    steps.step(
+        "back beside the portrait screen first, it has them too",
+        || {
+            change_monitors(pid, &file, std::slice::from_ref(&left))?;
+            wait_for_tiling_on(alone, 3)?;
+            let main = monitor(r"\\.\DISPLAY2", beside, beside);
+            change_monitors(pid, &file, &[left.clone(), main])?;
+            wait_for_tiling_on(beside, 2)?;
+            change_monitors(pid, &file, &[portrait(), landscape()])?;
+            home()
+        },
+    );
+
+    drop(wide);
+    drop(tall);
+    drop(daemon);
+    steps.finish(&log);
+}
+
 #[test]
 fn a_workspace_switch_on_one_monitor_leaves_the_other_alone() {
     skip_unless_allowed!("a_workspace_switch_on_one_monitor_leaves_the_other_alone");

@@ -80,14 +80,15 @@ pub fn forget_oldest(lost: &mut Vec<LostScreen>) {
 ///
 /// Geometry is what survives. Two monitors cannot occupy the same rectangle of
 /// the virtual desktop, so the rectangle identifies a screen exactly, and it is
-/// unchanged by a renegotiation that only renames things. The name and the
-/// handle are still tried afterwards, because a screen whose resolution changed
-/// or that was moved in the display settings has a new rectangle and has to be
+/// unchanged by a renegotiation that only renames things. A screen that moved
+/// is known by its size if no other has that size. The name and the handle are
+/// still tried afterwards, because a screen whose resolution changed has to be
 /// recognised by something.
 ///
 /// A lost screen is known by its rectangle too, whatever its model says: it is
 /// the same place on the desk, and Windows can name a screen differently after
-/// it slept. At another resolution its name and model have to agree. The name
+/// it slept. Anywhere else its model has to agree, and its size or its name: it
+/// can come back beside the screen that was left and only then move. The name
 /// alone would hand the windows of one desk to whatever is plugged in at the
 /// next.
 ///
@@ -123,6 +124,10 @@ pub fn match_screens(ring: &[Monitor], lost: &[LostScreen], infos: &[MonitorInfo
     let same_name =
         |m: &Monitor, info: &MonitorInfo| !m.device.is_empty() && m.device == info.device_name;
 
+    let same_size = |m: &Monitor, info: &MonitorInfo| {
+        (m.size.width(), m.size.height()) == (info.size.width(), info.size.height())
+    };
+
     from_ring(&mut origins, &same_place);
     // With no screen more than before, a new rectangle is a new resolution of
     // one that is here, whoever had that rectangle once.
@@ -130,6 +135,13 @@ pub fn match_screens(ring: &[Monitor], lost: &[LostScreen], infos: &[MonitorInfo
         from_lost(&mut origins, &same_place);
     }
     let returned = origins.iter().any(|o| matches!(o, Origin::Lost(_)));
+    // Two that move at once can swap their names, so the size comes first
+    // where it tells them apart.
+    from_ring(&mut origins, &|m, info| {
+        same_size(m, info)
+            && ring.iter().filter(|m| same_size(m, info)).count() == 1
+            && infos.iter().filter(|info| same_size(m, info)).count() == 1
+    });
     from_ring(&mut origins, &same_name);
     from_ring(&mut origins, &|m, info| m.id == info.id.0);
     // The screen that was left alone when the other went had moved to the
@@ -145,7 +157,9 @@ pub fn match_screens(ring: &[Monitor], lost: &[LostScreen], infos: &[MonitorInfo
     }
     from_lost(&mut origins, &same_place);
     from_lost(&mut origins, &|m, info| {
-        same_name(m, info) && !m.device_id.is_empty() && m.device_id == info.device_description
+        (same_name(m, info) || same_size(m, info))
+            && !m.device_id.is_empty()
+            && m.device_id == info.device_description
     });
     origins
 }

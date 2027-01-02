@@ -11488,6 +11488,19 @@ alt + j : focus down
         let stacks = stacks_on(&wm, &smaller, 0);
         assert_eq!(stacks, [vec![Hwnd(3), Hwnd(4)], vec![Hwnd(5)]]);
 
+        // Of the same size but another model, in another place: a stranger.
+        let stranger = MonitorInfo {
+            device_name: r"\\.\DISPLAY3".into(),
+            device_description: "Another model".into(),
+            size: Rect::new(-1080, 0, 0, 1920),
+            work_area: Rect::new(-1080, 0, 0, 1920),
+            ..portrait_screen()
+        };
+        let (mut wm, platform) = full_desk();
+        desk_changes(&mut wm, &platform, &[main_screen()]);
+        desk_changes(&mut wm, &platform, &[main_screen(), stranger.clone()]);
+        assert!(stacks_on(&wm, &stranger, 0).is_empty());
+
         // Another model that stands exactly where the lost one stood takes its
         // part. Windows can name one screen differently after it slept.
         let successor = MonitorInfo {
@@ -11498,6 +11511,94 @@ alt + j : focus down
         desk_changes(&mut wm, &platform, &[main_screen()]);
         desk_changes(&mut wm, &platform, &[main_screen(), successor]);
         assert_desk(&wm);
+    }
+
+    /// The left-over portrait screen stands at the origin as the first one while
+    /// the main screen is away, and Windows puts the two back in steps.
+    #[test]
+    fn a_main_screen_that_drops_out_gets_its_windows_back() {
+        let at = |of: MonitorInfo, name: &str, left: i32, top: i32, primary: bool| {
+            let (w, h) = (of.size.width(), of.size.height());
+            let work = of.work_area.height();
+            MonitorInfo {
+                device_name: name.into(),
+                size: Rect::new(left, top, left + w, top + h),
+                work_area: Rect::new(left, top, left + w, top + work),
+                primary,
+                ..of
+            }
+        };
+        let (d1, d2) = (r"\\.\DISPLAY1", r"\\.\DISPLAY2");
+        let small = MonitorInfo {
+            size: Rect::new(0, 0, 1024, 768),
+            work_area: Rect::new(0, 0, 1024, 768),
+            ..main_screen()
+        };
+        let bare = MonitorInfo {
+            work_area: main_screen().size,
+            ..main_screen()
+        };
+        let mut failed = Vec::new();
+        for alone in [d1, d2] {
+            let left = at(portrait_screen(), alone, 0, 0, true);
+            let beside = if alone == d1 { d2 } else { d1 };
+            for (step, between) in [
+                ("at once", vec![]),
+                ("taskbar later", vec![bare.clone(), portrait_screen()]),
+                (
+                    "first beside the portrait one",
+                    vec![left.clone(), at(main_screen(), beside, 1080, 0, false)],
+                ),
+                (
+                    "first at the origin, the portrait one still there by name",
+                    vec![
+                        at(main_screen(), beside, 0, 0, true),
+                        at(portrait_screen(), alone, 3840, 0, false),
+                    ],
+                ),
+                (
+                    "first at a low resolution",
+                    vec![small.clone(), at(portrait_screen(), d2, 1024, 0, false)],
+                ),
+            ] {
+                let (mut wm, platform) = manager_on(
+                    vec![window(1, "One"), window(2, "Two")],
+                    vec![portrait_screen(), main_screen()],
+                );
+                let on = |wm: &WindowManager, screen: &MonitorInfo| {
+                    let idx = wm.state().monitors().position(|m| m.size == screen.size);
+                    let mut ids: Vec<isize> = idx
+                        .and_then(|i| wm.state().workspace(i, 0).ok())
+                        .map(|w| w.all_windows().map(|w| w.id.0).collect())
+                        .unwrap_or_default();
+                    ids.sort_unstable();
+                    ids
+                };
+                let tall = window_on_portrait(3, "Three");
+                platform.windows.lock().unwrap().push(tall.clone());
+                wm.manage(&tall);
+                assert_eq!(on(&wm, &main_screen()), [1, 2]);
+                assert_eq!(on(&wm, &portrait_screen()), [3]);
+
+                let mut change = |screens: Vec<MonitorInfo>| {
+                    platform.set_monitors(screens);
+                    wm.on_monitor_event(MonitorEventKind::DisplayChange);
+                };
+                change(vec![left.clone()]);
+                change(vec![left.clone()]);
+                if !between.is_empty() {
+                    change(between.clone());
+                    change(between);
+                }
+                change(vec![portrait_screen(), main_screen()]);
+                change(vec![portrait_screen(), main_screen()]);
+                let now = (on(&wm, &main_screen()), on(&wm, &portrait_screen()));
+                if now != (vec![1, 2], vec![3]) {
+                    failed.push(format!("{step}, alone as {alone}: {now:?}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// Restores window 7, which Windows puts on the main screen.
