@@ -837,12 +837,20 @@ fn one_line(error: &clap::Error) -> String {
     }
 
     let rendered = error.render().to_string();
-    let first = rendered
+    let mut lines = rendered
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("could not be parsed");
-    first.strip_prefix("error: ").unwrap_or(first).to_owned()
+        .skip_while(|line| line.is_empty());
+    let first = lines.next().unwrap_or("could not be parsed");
+    let mut message = first.strip_prefix("error: ").unwrap_or(first).to_owned();
+    // A line ending in a colon is a list header; its items are the lines up to the next blank one.
+    if message.ends_with(':') {
+        for item in lines.take_while(|line| !line.is_empty()) {
+            message.push(' ');
+            message.push_str(item);
+        }
+    }
+    message
 }
 
 #[cfg(test)]
@@ -1293,6 +1301,24 @@ mod tests {
                 .unwrap_err()
                 .contains("needs a command")
         );
+    }
+
+    #[test]
+    fn a_binding_that_leaves_out_an_argument_says_which_one() {
+        // clap lists the missing arguments on the lines after the first, which
+        // is all a configuration error keeps.
+        for (line, missing) in [
+            ("focus", &["<DIRECTION>"][..]),
+            ("resize-axis horizontal", &["<SIZING>"]),
+            ("resize-axis", &["<AXIS>", "<SIZING>"]),
+            ("workspace-rule exe app.exe", &["<MONITOR>", "<WORKSPACE>"]),
+        ] {
+            let message = binding(line).unwrap_err();
+            assert_eq!(message.lines().count(), 1, "for {line}: {message}");
+            for name in missing {
+                assert!(message.contains(name), "for {line}: {message}");
+            }
+        }
     }
 
     /// Every subcommand with a `--json` switch, by name.
