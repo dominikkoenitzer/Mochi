@@ -2282,6 +2282,8 @@ impl WindowManager {
             self.minimized.insert(handle(*id));
             if let Err(e) = self.platform.show(handle(*id), ShowState::Minimize) {
                 tracing::debug!(hwnd = %handle(*id), error = %e, "could not minimize");
+                // Still on screen, so it is back in the layout as after a restore.
+                self.window_restored(handle(*id));
             }
         }
         if let Some(id) = changes.maximize {
@@ -7250,6 +7252,8 @@ mod tests {
         button_held: std::sync::atomic::AtomicBool,
         /// Windows that refuse to be hidden.
         unhidable: Mutex<Vec<Hwnd>>,
+        /// Show calls that fail, each for one window and one state.
+        refused_shows: Mutex<Vec<(Hwnd, ShowState)>>,
         /// Windows that stay off screen although the call to show them is Ok.
         stays_hidden: Mutex<Vec<Hwnd>>,
         /// Windows that cannot be uncloaked, the way an elevated one cannot.
@@ -7305,6 +7309,7 @@ mod tests {
                 nobody_in_front: false.into(),
                 button_held: false.into(),
                 unhidable: Mutex::new(Vec::new()),
+                refused_shows: Mutex::new(Vec::new()),
                 stays_hidden: Mutex::new(Vec::new()),
                 unrestorable: Mutex::new(Vec::new()),
                 no_view: Mutex::new(Vec::new()),
@@ -7611,6 +7616,9 @@ mod tests {
             self.watched_record();
             if state == ShowState::Hide && self.unhidable.lock().unwrap().contains(&hwnd) {
                 return Err(anyhow::anyhow!("this window cannot be hidden"));
+            }
+            if self.refused_shows.lock().unwrap().contains(&(hwnd, state)) {
+                return Err(anyhow::anyhow!("ShowWindowAsync failed"));
             }
             let taken_away = matches!(
                 state,
@@ -15595,6 +15603,27 @@ alt + j : focus down
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_minimize_windows_refuses_leaves_the_window_in_the_layout() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform
+            .refused_shows
+            .lock()
+            .unwrap()
+            .push((Hwnd(1), ShowState::Minimize));
+        wm.handle_command(Command::Minimize);
+        assert!(!platform.is_minimized(Hwnd(1)));
+        assert!(
+            wm.state().is_managed(WindowId(1)),
+            "on screen, and its tile went to another"
+        );
+        assert!(
+            !wm.minimized.contains(&Hwnd(1)),
+            "a minimize of its own would read as Mochi's"
+        );
     }
 
     #[test]
