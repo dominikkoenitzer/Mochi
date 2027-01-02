@@ -112,7 +112,7 @@ anything, and it names the line and the column. Run it after every edit.
 | `scratchpads` | array | `[]` | Windows kept out of the layout and shown by name with one key, see below. |
 | `fullscreen_passthrough_ignore_rules` | rule array | `[]` | Windows that are tiled like any other even when they go fullscreen. |
 | `monitors` | array | `[]` | Per monitor settings in physical order, see below. |
-| `work_area_offset` | offset object | none | Pixels taken off every monitor's work area, to leave room for something else on screen. |
+| `work_area_offset` | offset object | none | Pixels taken off every monitor's work area, to leave room for something else on screen. One that leaves no room for windows is ignored. |
 | `global_work_area_offset` | offset object | none | The other spelling the existing config format uses for the same thing. `work_area_offset` wins when both are present. |
 | `unmanaged_window_operation_behaviour` | `Op`, `NoOp` | `Op` | Whether commands still act when the focused window is not managed. |
 | `monitor_index_preferences` | object | none | Monitor index to rect, pins an entry to the screen at that position. See below. |

@@ -136,7 +136,7 @@ pub fn try_load_hotkeys(path: &Path) -> Result<(mochi_hotkey::Bindings, Vec<Stri
         return Ok((way_out(), Vec::new()));
     }
 
-    let text = match std::fs::read_to_string(path) {
+    let text = match while_held(|| std::fs::read_to_string(path)) {
         Ok(text) => text,
         Err(e) => {
             let message = if e.kind() == std::io::ErrorKind::InvalidData {
@@ -174,6 +174,23 @@ pub fn try_load_hotkeys(path: &Path) -> Result<(mochi_hotkey::Bindings, Vec<Stri
 /// The bindings of [`mochi_hotkey::WAY_OUT`], which the tests hold to the grammar.
 pub fn way_out() -> mochi_hotkey::Bindings {
     mochi_hotkey::Bindings::parse(mochi_hotkey::WAY_OUT).unwrap_or_default()
+}
+
+/// Runs `read` again for up to half a second while another program holds the file, as no later event reports it.
+fn while_held(read: impl Fn() -> std::io::Result<String>) -> std::io::Result<String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match read() {
+            // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+            Err(e)
+                if matches!(e.raw_os_error(), Some(32 | 33))
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The user profile directory, the home of `mochi.json`.
@@ -329,7 +346,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
         return Ok(Loaded::default());
     }
 
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let text = while_held(|| std::fs::read_to_string(path)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidData {
             anyhow::anyhow!(
                 "{} is not UTF-8 text, so Mochi cannot read it: save it as UTF-8.",
@@ -353,7 +370,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
 
     if let Some(raw) = loaded.config.app_specific_configuration_path.clone() {
         let app_path = PathBuf::from(expand_env(&raw.to_string_lossy()));
-        match std::fs::read_to_string(&app_path) {
+        match while_held(|| std::fs::read_to_string(&app_path)) {
             Ok(text) => match load_app_specific_configuration(&text) {
                 Ok(rules) => {
                     tracing::info!(
@@ -998,6 +1015,31 @@ mod tests {
             expand_env("%MOCHI_NOT_SET_ANYWHERE%USERPROFILE%/x"),
             format!("%MOCHI_NOT_SET_ANYWHERE{profile}/x")
         );
+    }
+
+    #[test]
+    fn a_file_another_program_holds_for_a_moment_is_still_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mochi-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mochi.json");
+        std::fs::write(&path, r#"{ "default_workspace_padding": 7 }"#).unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        let loaded = load(&path).unwrap();
+        release.join().unwrap();
+        assert_eq!(loaded.config.default_workspace_padding, Some(7));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

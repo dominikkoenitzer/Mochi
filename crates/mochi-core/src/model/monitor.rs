@@ -236,19 +236,28 @@ impl Monitor {
     ///
     /// `scale` converts the offsets from the logical pixels they are written in
     /// to the physical pixels the layout works in, exactly as the paddings are
-    /// converted. Pass 1.0 to apply them raw.
+    /// converted. Pass 1.0 to apply them raw. An offset that leaves no area is
+    /// ignored: the tiles would go where the screen is not.
     #[must_use]
     pub fn work_area_for(&self, idx: usize, global_offset: Option<Offset>, scale: f32) -> Rect {
+        let shrink = |area: Rect, offset: Offset| {
+            let rest = offset.scaled(scale).apply(area);
+            if rest.left < rest.right && rest.top < rest.bottom {
+                rest
+            } else {
+                area
+            }
+        };
         let mut area = self.work_area;
         if let Some(offset) = self.work_area_offset.or(global_offset) {
-            area = offset.scaled(scale).apply(area);
+            area = shrink(area, offset);
         }
         if let Some(workspace) = self.workspaces.get(idx)
             && workspace.apply_window_based_work_area_offset
             && workspace.containers().len() <= self.window_based_work_area_offset_limit
             && let Some(offset) = self.window_based_work_area_offset
         {
-            area = offset.scaled(scale).apply(area);
+            area = shrink(area, offset);
         }
         area
     }
@@ -397,6 +406,31 @@ mod tests {
             m.work_area_for(0, Some(Offset::new(0, 400, 0, 0)), 1.0),
             Rect::new(10, 10, 3830, 2110),
             "the monitor offset overrides the global one"
+        );
+    }
+
+    #[test]
+    fn an_offset_larger_than_the_screen_is_ignored() {
+        let mut m = monitor();
+        for offset in [
+            Offset::new(5000, 0, 0, 0),
+            Offset::new(0, 0, 0, 5000),
+            Offset::new(2000, 0, 2000, 0),
+            Offset::new(i32::MAX, 0, i32::MAX, 0),
+        ] {
+            assert_eq!(m.work_area_for(0, Some(offset), 1.0), WORK_AREA);
+        }
+
+        // Each is fine alone, the second leaves nothing of what the first left.
+        m.work_area_offset = Some(Offset::new(2000, 0, 0, 0));
+        m.window_based_work_area_offset = Some(Offset::new(0, 0, 2000, 0));
+        m.workspaces_mut()
+            .get_mut(0)
+            .unwrap()
+            .apply_window_based_work_area_offset = true;
+        assert_eq!(
+            m.work_area_for(0, None, 1.0),
+            Rect::new(2000, 0, 3840, 2120)
         );
     }
 
