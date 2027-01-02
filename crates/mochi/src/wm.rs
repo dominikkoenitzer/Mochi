@@ -2252,7 +2252,11 @@ impl WindowManager {
             let (state, _) = self.restore_state(handle(*id));
             match self.platform.show(handle(*id), state) {
                 Ok(()) => self.note_return(handle(*id), false),
-                Err(e) => tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore"),
+                Err(e) => {
+                    tracing::debug!(hwnd = %handle(*id), error = %e, "could not restore");
+                    // Still maximized, so the model keeps what Windows kept.
+                    self.follow_external_maximize(handle(*id));
+                }
             }
         }
         // Before the layout: a window that is still maximized takes no tile.
@@ -2291,6 +2295,8 @@ impl WindowManager {
             self.arrived_maximized.remove(&handle(id));
             if let Err(e) = self.platform.show(handle(id), ShowState::Maximize) {
                 tracing::debug!(hwnd = %handle(id), error = %e, "could not maximize");
+                // Still at its size, so the model lets go of the maximize.
+                self.follow_external_maximize(handle(id));
             }
         }
         if let Some(id) = changes.close
@@ -15623,6 +15629,60 @@ alt + j : focus down
         assert!(
             !wm.minimized.contains(&Hwnd(1)),
             "a minimize of its own would read as Mochi's"
+        );
+    }
+
+    #[test]
+    fn a_maximize_windows_refuses_leaves_the_workspace_tiled() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        platform
+            .refused_shows
+            .lock()
+            .unwrap()
+            .push((Hwnd(1), ShowState::Maximize));
+        wm.handle_command(Command::ToggleMaximize);
+        let maximized = wm
+            .core
+            .workspace(0, 0)
+            .unwrap()
+            .maximized_window()
+            .map(|w| w.id);
+        assert_eq!(
+            maximized, None,
+            "the model holds a maximize Windows refused"
+        );
+        assert!(
+            !wm.we_hid(Hwnd(2)),
+            "hidden behind a maximize that is not there"
+        );
+    }
+
+    #[test]
+    fn a_restore_windows_refuses_leaves_the_maximize_in_the_model() {
+        let (mut wm, platform) = manager(vec![window(1, "Editor"), window(2, "Notes")]);
+        wm.on_window_event(WindowEventKind::Foreground, Hwnd(1));
+        wm.handle_command(Command::ToggleMaximize);
+        platform.user_maximizes(Hwnd(1));
+        for state in [ShowState::Restore, ShowState::RestoreNoActivate] {
+            platform
+                .refused_shows
+                .lock()
+                .unwrap()
+                .push((Hwnd(1), state));
+        }
+        wm.handle_command(Command::ToggleMaximize);
+        assert!(platform.is_maximized(Hwnd(1)));
+        let maximized = wm
+            .core
+            .workspace(0, 0)
+            .unwrap()
+            .maximized_window()
+            .map(|w| w.id);
+        assert_eq!(
+            maximized,
+            Some(WindowId(1)),
+            "the model gave up a maximize Windows kept"
         );
     }
 
